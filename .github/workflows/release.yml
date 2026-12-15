@@ -23,9 +23,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
             runner: ubuntu-24.04
             run_tests: true
           - target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
             runner: ubuntu-24.04-arm
             run_tests: false
     runs-on: ${{ matrix.runner }}
@@ -50,22 +52,51 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package release tarball and checksum
+      - name: Package raw binary, tarball, .deb, and checksums
         run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$VERSION" ]; then
+            echo "Failed to parse version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ] && [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${VERSION}" >&2
+            exit 1
+          fi
+
           mkdir -p dist/stage/assets dist/stage/examples
-          cp "target/${{ matrix.target }}/release/rusty-vpnclient" dist/stage/rusty-vpnclient
-          strip dist/stage/rusty-vpnclient
+          RAW_BIN="dist/rusty-vpnclient-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/rusty-vpnclient" "$RAW_BIN"
+          strip "$RAW_BIN"
+          chmod 0755 "$RAW_BIN"
+
+          cp "$RAW_BIN" dist/stage/rusty-vpnclient
           cp README.md LICENSE dist/stage/
           cp assets/logo.svg dist/stage/assets/logo.svg
           cp examples/config.toml dist/stage/examples/config.toml
           tar -C dist/stage -czf "dist/rusty-vpnclient-${{ matrix.target }}.tar.gz" .
-          (cd dist && sha256sum "rusty-vpnclient-${{ matrix.target }}.tar.gz" > "rusty-vpnclient-${{ matrix.target }}.tar.gz.sha256")
+          rm -rf dist/stage
 
-      - name: Upload build artifact
+          sh -n packaging/build-deb.sh
+          shellcheck -s sh packaging/build-deb.sh
+          sh packaging/build-deb.sh "$RAW_BIN" "$VERSION" "${{ matrix.deb_arch }}" dist
+
+          (
+            cd dist
+            sha256sum \
+              "rusty-vpnclient-${{ matrix.target }}" \
+              "rusty-vpnclient-${{ matrix.target }}.tar.gz" \
+              "rusty-vpnclient_${VERSION}_${{ matrix.deb_arch }}.deb" \
+              > "SHA256SUMS-${{ matrix.target }}.txt"
+          )
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
-          path: dist/rusty-vpnclient-${{ matrix.target }}.tar.gz*
+          path: |
+            dist/rusty-vpnclient-*
+            dist/SHA256SUMS-*.txt
 
   release:
     name: Publish GitHub Release
@@ -94,13 +125,17 @@ jobs:
           shellcheck -s sh install.sh
           cp install.sh release-assets/install.sh
           chmod +x release-assets/install.sh
-          cat release-assets/*.sha256 | sort -k2 > release-assets/SHA256SUMS.txt
-          rm -f release-assets/*.sha256
+          cat release-assets/SHA256SUMS-*.txt | sort -k2 > release-assets/SHA256SUMS.txt
+          rm -f release-assets/SHA256SUMS-*.txt
+          ls -la release-assets
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: release-assets/rusty-vpnclient-*.tar.gz
+          subject-path: |
+            release-assets/rusty-vpnclient-*.tar.gz
+            release-assets/rusty-vpnclient-*-linux-gnu
+            release-assets/rusty-vpnclient_*.deb
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
@@ -109,5 +144,7 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             release-assets/rusty-vpnclient-*.tar.gz
+            release-assets/rusty-vpnclient-*-linux-gnu
+            release-assets/rusty-vpnclient_*.deb
             release-assets/SHA256SUMS.txt
             release-assets/install.sh
