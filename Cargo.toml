@@ -1,0 +1,45 @@
+[package]
+name = "rusty-vpnclient"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust multi-provider Linux VPN client (FortiGate, WireGuard, AnyConnect, GlobalProtect, F5) with per-app cgroup v2 policy routing"
+license = "MIT"
+
+[lib]
+name = "rusty_vpnclient"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rusty-vpnclient"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+boringtun = "0.7"
+clap = { version = "4", features = ["derive", "env"] }
+directories = "5"
+eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "clipboard"] }
+hex = "0.4"
+ksni = { version = "0.3", features = ["tokio", "ayatana"] }
+libc = "0.2"
+oo7 = "0.7"
+quick-xml = "0.37"
+rand = "0.8"
+rpassword = "7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+rcgen = "0.13"

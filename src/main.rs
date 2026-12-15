@@ -1,0 +1,992 @@
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use tracing_subscriber::EnvFilter;
+
+use rusty_vpnclient::config::{
+    default_user_config_path, init_config_file, invoking_user_identity, load_config,
+    resolve_config_path, select_profile, uid_gid_for_username, DnsCaptureMode, VpnProvider,
+    DEFAULT_CGROUP, DEFAULT_FWMARK, DEFAULT_IFACE, DEFAULT_SOCKET_PATH, DEFAULT_TABLE,
+    DEFAULT_WG_MTU,
+};
+use rusty_vpnclient::daemon::{run_daemon, DaemonRunOptions};
+use rusty_vpnclient::ipc::{send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo};
+use rusty_vpnclient::net::cgroup::pid_cgroup_path;
+use rusty_vpnclient::net::cleanup_stale;
+use rusty_vpnclient::providers::wireguard::config_parser::{
+    apply_parsed_conf_to_profile, parse_wireguard_conf,
+};
+use rusty_vpnclient::service::{run_persistent_daemon, ServiceOptions};
+use rusty_vpnclient::systemd::{
+    install_all, install_daemon, uninstall_all, uninstall_daemon, DEFAULT_INSTALL_BIN,
+};
+use rusty_vpnclient::ui::desktop::{
+    install_desktop_entry, install_tray_autostart, uninstall_tray_autostart,
+};
+use rusty_vpnclient::ui::tray::run_tray;
+use rusty_vpnclient::ui::{run_ui, UiTab};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "rusty-vpnclient",
+    version,
+    about = "Pure-Rust multi-provider Linux VPN client with per-app cgroup v2 isolation"
+)]
+struct Cli {
+    /// Path to TOML config file (default: ~/.config/rusty-vpnclient/config.toml)
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Config profile name
+    #[arg(short, long, global = true, value_name = "NAME")]
+    profile: Option<String>,
+
+    /// Override Unix control socket path
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    /// Enable verbose debug logging
+    #[arg(short, long, global = true)]
+    verbose: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Install binary, persistent daemon (`rusty-vpnclient.service`), desktop UI launcher, and GNOME top-bar tray widget
+    Install(InstallDaemonArgs),
+
+    /// Remove daemon, desktop UI launcher, top-bar tray autostart, and installed binary
+    Uninstall(UninstallArgs),
+
+    /// Launch the native desktop GUI to manage profiles, providers, credentials, and VPN apps
+    Ui(UiArgs),
+
+    /// Run the Ubuntu GNOME top-bar system tray indicator to connect profiles & launch apps
+    Tray,
+
+    /// Install a desktop launcher (.desktop) and icon for `rusty-vpnclient ui`
+    InstallDesktop,
+
+    /// Enable automatic startup of the top-bar tray widget on desktop login
+    InstallTrayAutostart,
+
+    /// Disable automatic startup of the top-bar tray widget on desktop login
+    UninstallTrayAutostart,
+
+    /// Run persistent background control daemon with auto-reconnect (used by systemd, requires root)
+    Daemon(DaemonArgs),
+
+    /// Install and enable the persistent systemd daemon (`rusty-vpnclient.service`) for passwordless UI control
+    InstallDaemon(InstallDaemonArgs),
+
+    /// Stop, disable, and remove the persistent systemd daemon (`rusty-vpnclient.service`)
+    UninstallDaemon,
+
+    /// Connect to a VPN gateway/peer and start per-app isolation daemon (requires sudo)
+    Up(Box<UpArgs>),
+
+    /// Launch a command inside the isolated VPN cgroup (no sudo required)
+    Run(RunArgs),
+
+    /// Move an existing PID (and its child processes by default) into the VPN cgroup
+    Attach(AttachArgs),
+
+    /// Move an existing PID (and its child processes by default) out of the VPN cgroup
+    Detach(DetachArgs),
+
+    /// List processes currently inside the VPN cgroup
+    Ps,
+
+    /// Show active tunnel status, provider, IP, DNS, and byte counters
+    Status,
+
+    /// Gracefully disconnect and tear down the running rusty-vpnclient daemon
+    Down,
+
+    /// Idempotently clean stale nftables/ip-rule/route/TUN/cgroup after an unclean kill (requires sudo)
+    Cleanup(CleanupArgs),
+
+    /// Create a starter ~/.config/rusty-vpnclient/config.toml (permissions 0600)
+    Init(InitArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ProviderArg {
+    Fortinet,
+    Wireguard,
+    Anyconnect,
+    Globalprotect,
+    F5,
+}
+
+impl From<ProviderArg> for VpnProvider {
+    fn from(v: ProviderArg) -> Self {
+        match v {
+            ProviderArg::Fortinet => VpnProvider::Fortinet,
+            ProviderArg::Wireguard => VpnProvider::WireGuard,
+            ProviderArg::Anyconnect => VpnProvider::AnyConnect,
+            ProviderArg::Globalprotect => VpnProvider::GlobalProtect,
+            ProviderArg::F5 => VpnProvider::F5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum DnsCaptureArg {
+    Resolv,
+    All,
+    None,
+}
+
+impl From<DnsCaptureArg> for DnsCaptureMode {
+    fn from(v: DnsCaptureArg) -> Self {
+        match v {
+            DnsCaptureArg::Resolv => DnsCaptureMode::Resolv,
+            DnsCaptureArg::All => DnsCaptureMode::All,
+            DnsCaptureArg::None => DnsCaptureMode::None,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct UpArgs {
+    /// VPN provider protocol (overrides config profile)
+    #[arg(long, value_enum)]
+    provider: Option<ProviderArg>,
+
+    /// VPN gateway / WireGuard endpoint host[:port] (overrides config profile)
+    #[arg(value_name = "GATEWAY")]
+    gateway: Option<String>,
+
+    /// VPN gateway / WireGuard endpoint host[:port]
+    #[arg(long, value_name = "HOST[:PORT]")]
+    host: Option<String>,
+
+    /// Import WireGuard settings & keys directly from a `.conf` file
+    #[arg(long, value_name = "PATH")]
+    wg_conf: Option<PathBuf>,
+
+    /// WireGuard local interface IPv4 address/CIDR (e.g. 10.66.0.2/32)
+    #[arg(long, value_name = "CIDR")]
+    wg_address: Option<String>,
+
+    /// WireGuard peer public key (Base64)
+    #[arg(long, value_name = "BASE64")]
+    wg_peer_public_key: Option<String>,
+
+    /// WireGuard private key (Base64)
+    #[arg(long, env = "RUSTY_VPNCLIENT_WG_PRIVATE_KEY")]
+    wg_private_key: Option<String>,
+
+    /// Optional WireGuard preshared key (Base64)
+    #[arg(long, env = "RUSTY_VPNCLIENT_WG_PRESHARED_KEY")]
+    wg_preshared_key: Option<String>,
+
+    /// WireGuard DNS IPv4 server (repeatable)
+    #[arg(long = "wg-dns", value_name = "IP")]
+    wg_dns: Vec<String>,
+
+    /// WireGuard AllowedIPs IPv4 CIDR (repeatable)
+    #[arg(long = "wg-allowed-ip", value_name = "CIDR")]
+    wg_allowed_ips: Vec<String>,
+
+    /// WireGuard persistent keepalive interval in seconds
+    #[arg(long, value_name = "SECS")]
+    wg_keepalive: Option<u16>,
+
+    /// VPN username
+    #[arg(short, long, env = "RUSTY_VPNCLIENT_USERNAME")]
+    username: Option<String>,
+
+    /// VPN password (omit to prompt securely)
+    #[arg(long, env = "RUSTY_VPNCLIENT_PASSWORD")]
+    password: Option<String>,
+
+    /// Optional FortiGate realm, AnyConnect group, or GlobalProtect domain
+    #[arg(long)]
+    realm: Option<String>,
+
+    /// Optional 2FA / OTP token code (omit to prompt on challenge)
+    #[arg(long)]
+    otp: Option<String>,
+
+    /// Pre-obtained session cookie / token (skips interactive login)
+    #[arg(long, env = "RUSTY_VPNCLIENT_COOKIE")]
+    cookie: Option<String>,
+
+    /// Expected SHA-256 hex fingerprint of gateway TLS certificate
+    #[arg(long, value_name = "SHA256")]
+    trusted_cert: Option<String>,
+
+    /// Skip TLS certificate verification (NOT recommended)
+    #[arg(long)]
+    insecure: bool,
+
+    /// Linux TUN interface name
+    #[arg(long)]
+    iface: Option<String>,
+
+    /// Linux cgroup v2 name under /sys/fs/cgroup/
+    #[arg(long)]
+    cgroup: Option<String>,
+
+    /// Dedicated Linux policy routing table ID
+    #[arg(long)]
+    table: Option<u32>,
+
+    /// Packet fwmark (hex e.g. 0x5650 or decimal)
+    #[arg(long, value_parser = parse_u32_hex_or_dec)]
+    fwmark: Option<u32>,
+
+    /// Policy ip rule priority
+    #[arg(long)]
+    rule_prio: Option<u32>,
+
+    /// DNS capture mode for isolated apps
+    #[arg(long, value_enum)]
+    dns_capture: Option<DnsCaptureArg>,
+
+    /// Route the entire PC through the VPN instead of only selected apps
+    #[arg(long)]
+    all_traffic: bool,
+
+    /// Only route VPN subnets/routes through the VPN for isolated apps (default: full-tunnel for isolated apps)
+    #[arg(long)]
+    split: bool,
+
+    /// Additional IPv4 CIDR route to push via VPN in split mode (repeatable)
+    #[arg(long = "route", value_name = "CIDR")]
+    routes: Vec<String>,
+
+    /// IPv4 CIDR or IP routed through VPN for ALL host apps (repeatable, e.g. 10.10.0.0/16)
+    #[arg(long = "map-cidr", value_name = "CIDR")]
+    map_cidrs: Vec<String>,
+
+    /// Allow IPv6 traffic & AAAA queries instead of blocking IPv6 leaks
+    #[arg(long)]
+    allow_ipv6: bool,
+
+    /// Tunnel MTU
+    #[arg(long)]
+    mtu: Option<u16>,
+
+    /// Internal JSON-line bridge over stdin/stdout for `rusty-vpnclient ui`
+    #[arg(long, hide = true)]
+    ui_bridge: bool,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Command and arguments to execute inside the VPN cgroup
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    cmd: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct AttachArgs {
+    /// Target process ID
+    pid: u32,
+
+    /// Only move the specified PID (do not include descendant processes)
+    #[arg(long)]
+    no_tree: bool,
+}
+
+#[derive(Debug, Args)]
+struct DetachArgs {
+    /// Target process ID
+    pid: u32,
+
+    /// Only move the specified PID (do not include descendant processes)
+    #[arg(long)]
+    no_tree: bool,
+}
+
+#[derive(Debug, Args)]
+struct CleanupArgs {
+    #[arg(long)]
+    iface: Option<String>,
+    #[arg(long)]
+    cgroup: Option<String>,
+    #[arg(long)]
+    table: Option<u32>,
+    #[arg(long, value_parser = parse_u32_hex_or_dec)]
+    fwmark: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    /// Output path (defaults to ~/.config/rusty-vpnclient/config.toml)
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+
+    /// Overwrite existing config file
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct DaemonArgs {
+    /// UID allowed to control the daemon over the Unix socket
+    #[arg(long)]
+    allowed_uid: Option<u32>,
+
+    /// GID for socket ownership
+    #[arg(long)]
+    allowed_gid: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+struct InstallDaemonArgs {
+    /// Desktop username or numeric UID allowed to control the daemon (defaults to invoking sudo/pkexec user)
+    #[arg(long)]
+    user: Option<String>,
+
+    /// Target binary path referenced by the systemd unit
+    #[arg(long, default_value = DEFAULT_INSTALL_BIN)]
+    binary: PathBuf,
+
+    /// Do not copy the current executable to --binary (use --binary as-is)
+    #[arg(long)]
+    no_copy_binary: bool,
+}
+
+#[derive(Debug, Args)]
+struct UninstallArgs {
+    /// Desktop username or numeric UID whose desktop/autostart entries should be removed (defaults to invoking sudo/pkexec user)
+    #[arg(long)]
+    user: Option<String>,
+
+    /// Installed binary path to remove
+    #[arg(long, default_value = DEFAULT_INSTALL_BIN)]
+    binary: PathBuf,
+
+    /// Keep the installed binary on disk while removing service, UI launcher, and tray autostart
+    #[arg(long)]
+    keep_binary: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum UiTabArg {
+    Connection,
+    Apps,
+    Status,
+}
+
+impl From<UiTabArg> for UiTab {
+    fn from(v: UiTabArg) -> Self {
+        match v {
+            UiTabArg::Connection => UiTab::Connection,
+            UiTabArg::Apps => UiTab::Apps,
+            UiTabArg::Status => UiTab::StatusLogs,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct UiArgs {
+    /// Initial tab to display (internal/automation)
+    #[arg(long, hide = true, value_enum)]
+    tab: Option<UiTabArg>,
+}
+
+fn resolve_target_user(user_arg: Option<&str>) -> Result<(u32, u32)> {
+    match user_arg {
+        Some(u) => {
+            if let Ok(uid) = u.parse::<u32>() {
+                let gid = unsafe {
+                    let pw = libc::getpwuid(uid as libc::uid_t);
+                    if pw.is_null() {
+                        uid
+                    } else {
+                        (*pw).pw_gid
+                    }
+                };
+                Ok((uid, gid))
+            } else {
+                uid_gid_for_username(u)
+            }
+        }
+        None => {
+            let (uid, gid, _) = invoking_user_identity();
+            Ok((uid, gid))
+        }
+    }
+}
+
+fn parse_u32_hex_or_dec(s: &str) -> std::result::Result<u32, String> {
+    let t = s.trim();
+    if let Some(hex_s) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex_s, 16).map_err(|e| format!("invalid hex integer '{s}': {e}"))
+    } else {
+        t.parse::<u32>()
+            .map_err(|e| format!("invalid integer '{s}': {e}"))
+    }
+}
+
+fn init_logging(verbose: bool) {
+    let default_level = if verbose { "debug" } else { "info" };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+fn load_selected_profile(cli: &Cli) -> Result<rusty_vpnclient::config::ProfileConfig> {
+    if let Some(path) = resolve_config_path(cli.config.as_deref()) {
+        let cfg = load_config(&path)?;
+        select_profile(&cfg, cli.profile.as_deref())
+    } else {
+        if let Some(cfg_path) = &cli.config {
+            bail!("config file {} not found", cfg_path.display());
+        }
+        if let Some(ref p) = cli.profile {
+            bail!("profile '{p}' requested, but no config file was found");
+        }
+        Ok(rusty_vpnclient::config::ProfileConfig::default())
+    }
+}
+
+fn resolve_socket_path(cli: &Cli) -> PathBuf {
+    if let Some(ref s) = cli.socket {
+        return s.clone();
+    }
+    if let Ok(prof) = load_selected_profile(cli) {
+        return PathBuf::from(prof.socket_path);
+    }
+    PathBuf::from(DEFAULT_SOCKET_PATH)
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    init_logging(cli.verbose);
+
+    if let Commands::Ui(args) = &cli.command {
+        let cfg_path = match cli.config.clone().or_else(|| resolve_config_path(None)) {
+            Some(p) => p,
+            None => default_user_config_path()?,
+        };
+        let rt = Arc::new(tokio::runtime::Runtime::new()?);
+        return run_ui(
+            rt,
+            cfg_path,
+            cli.profile.clone(),
+            args.tab.map(Into::into),
+        );
+    }
+
+    if matches!(cli.command, Commands::InstallDesktop) {
+        let (desktop_path, icon_path) = install_desktop_entry()?;
+        println!(
+            "Installed desktop launcher:\n  Desktop entry: {}\n  Icon         : {}",
+            desktop_path.display(),
+            icon_path.display()
+        );
+        return Ok(());
+    }
+
+    if matches!(cli.command, Commands::InstallTrayAutostart) {
+        let path = install_tray_autostart()?;
+        println!(
+            "Enabled top-bar tray login autostart:\n  Desktop entry: {}",
+            path.display()
+        );
+        return Ok(());
+    }
+
+    if matches!(cli.command, Commands::UninstallTrayAutostart) {
+        if uninstall_tray_autostart()? {
+            println!("Disabled top-bar tray login autostart.");
+        } else {
+            println!("Top-bar tray login autostart was not enabled.");
+        }
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
+    match &cli.command {
+        Commands::Ui(_)
+        | Commands::InstallDesktop
+        | Commands::InstallTrayAutostart
+        | Commands::UninstallTrayAutostart => unreachable!(),
+
+        Commands::Tray => {
+            let cfg_path = match cli.config.clone().or_else(|| resolve_config_path(None)) {
+                Some(p) => p,
+                None => default_user_config_path()?,
+            };
+            run_tray(cfg_path, cli.socket.clone()).await
+        }
+
+        Commands::Daemon(args) => {
+            let (def_uid, def_gid, _) = invoking_user_identity();
+            let allowed_uid = args.allowed_uid.unwrap_or(def_uid);
+            let allowed_gid = args.allowed_gid.unwrap_or(def_gid);
+            let socket_path = resolve_socket_path(&cli);
+            run_persistent_daemon(ServiceOptions {
+                socket_path,
+                allowed_uid,
+                allowed_gid,
+            })
+            .await
+        }
+
+        Commands::Install(args) => {
+            let (allowed_uid, allowed_gid) = resolve_target_user(args.user.as_deref())?;
+            let socket_path = resolve_socket_path(&cli);
+            let sock_str = socket_path.to_string_lossy().into_owned();
+            let report = install_all(
+                &args.binary,
+                !args.no_copy_binary,
+                allowed_uid,
+                allowed_gid,
+                &sock_str,
+            )?;
+            println!("Installed Rusty VPNClient (Daemon + Desktop UI + Top-Bar Tray):");
+            println!("  Binary         : {}", report.binary.display());
+            println!(
+                "  Systemd daemon : rusty-vpnclient.service (socket={}, allowed_uid={})",
+                report.socket_path, report.allowed_uid
+            );
+            println!(
+                "  Desktop UI     : {} (icon: {})",
+                report.desktop_entry.display(),
+                report.icon_path.display()
+            );
+            println!("  Tray autostart : {}", report.tray_autostart.display());
+            if report.tray_started {
+                println!("  Top-bar tray   : running in your GNOME session");
+            } else {
+                println!("  Top-bar tray   : autostart enabled (run `rusty-vpnclient tray &` to start now if headless)");
+            }
+            Ok(())
+        }
+
+        Commands::Uninstall(args) => {
+            let (allowed_uid, allowed_gid) = resolve_target_user(args.user.as_deref())?;
+            uninstall_all(&args.binary, !args.keep_binary, allowed_uid, allowed_gid)?;
+            println!(
+                "Removed Rusty VPNClient daemon, desktop UI launcher, top-bar tray autostart{}.",
+                if args.keep_binary {
+                    ""
+                } else {
+                    ", and installed binary"
+                }
+            );
+            Ok(())
+        }
+
+        Commands::InstallDaemon(args) => {
+            let (allowed_uid, allowed_gid) = resolve_target_user(args.user.as_deref())?;
+            let socket_path = resolve_socket_path(&cli);
+            let sock_str = socket_path.to_string_lossy().into_owned();
+            install_daemon(
+                &args.binary,
+                !args.no_copy_binary,
+                allowed_uid,
+                allowed_gid,
+                &sock_str,
+            )?;
+            println!(
+                "Installed and started rusty-vpnclient.service (binary={}, socket={}, allowed_uid={allowed_uid}).",
+                args.binary.display(),
+                sock_str
+            );
+            Ok(())
+        }
+
+        Commands::UninstallDaemon => {
+            uninstall_daemon()?;
+            println!("Stopped, disabled, and removed rusty-vpnclient.service.");
+            Ok(())
+        }
+
+        Commands::Init(args) => {
+            let path = match &args.output {
+                Some(p) => p.clone(),
+                None => default_user_config_path()?,
+            };
+            init_config_file(&path, args.force)?;
+            println!("Created config template at {} (mode 0600)", path.display());
+            Ok(())
+        }
+
+        Commands::Up(args) => {
+            let mut prof = load_selected_profile(&cli)?;
+            if let Some(ref wg_path) = args.wg_conf {
+                let raw = std::fs::read_to_string(wg_path).with_context(|| {
+                    format!("failed reading WireGuard config {}", wg_path.display())
+                })?;
+                let parsed = parse_wireguard_conf(&raw)?;
+                apply_parsed_conf_to_profile(&parsed, &mut prof);
+                prof.wireguard.private_key = Some(parsed.private_key);
+                prof.wireguard.preshared_key = parsed.preshared_key;
+            }
+            if let Some(p) = args.provider {
+                let new_p: VpnProvider = p.into();
+                if prof.provider != new_p {
+                    if prof.port == prof.provider.default_port() {
+                        prof.port = new_p.default_port();
+                    }
+                    if prof.mtu == prof.provider.default_mtu() {
+                        prof.mtu = new_p.default_mtu();
+                    }
+                    prof.provider = new_p;
+                }
+            }
+            if let Some(ref s) = cli.socket {
+                prof.socket_path = s.to_string_lossy().into_owned();
+            }
+            if let Some(gw) = args.host.as_ref().or(args.gateway.as_ref()) {
+                prof.host = Some(gw.clone());
+            }
+            if let Some(ref a) = args.wg_address {
+                prof.wireguard.address = Some(a.clone());
+            }
+            if let Some(ref pk) = args.wg_peer_public_key {
+                prof.wireguard.peer_public_key = Some(pk.clone());
+            }
+            if let Some(ref privk) = args.wg_private_key {
+                prof.wireguard.private_key = Some(privk.clone());
+            }
+            if let Some(ref psk) = args.wg_preshared_key {
+                prof.wireguard.preshared_key = Some(psk.clone());
+            }
+            if !args.wg_dns.is_empty() {
+                prof.wireguard.dns_servers = args.wg_dns.clone();
+            }
+            if !args.wg_allowed_ips.is_empty() {
+                prof.wireguard.allowed_ips = args.wg_allowed_ips.clone();
+            }
+            if let Some(ka) = args.wg_keepalive {
+                prof.wireguard.persistent_keepalive = Some(ka);
+            }
+            if let Some(ref u) = args.username {
+                prof.username = Some(u.clone());
+            }
+            if let Some(ref p) = args.password {
+                prof.password = Some(p.clone());
+            }
+            if let Some(ref r) = args.realm {
+                prof.realm = Some(r.clone());
+            }
+            if let Some(ref cert) = args.trusted_cert {
+                prof.trusted_cert = Some(cert.clone());
+            }
+            if args.insecure {
+                prof.insecure = true;
+            }
+            if let Some(ref iface) = args.iface {
+                prof.iface = iface.clone();
+            }
+            if let Some(ref cg) = args.cgroup {
+                prof.cgroup = cg.clone();
+            }
+            if let Some(t) = args.table {
+                prof.table = t;
+            }
+            if let Some(m) = args.fwmark {
+                prof.fwmark = m;
+            }
+            if let Some(prio) = args.rule_prio {
+                prof.rule_prio = prio;
+            }
+            if let Some(dc) = args.dns_capture {
+                prof.dns_capture = dc.into();
+            }
+            if args.all_traffic {
+                prof.route_all_host = true;
+            }
+            if args.split {
+                prof.split_tunnel = true;
+            }
+            if !args.routes.is_empty() {
+                prof.extra_routes.extend(args.routes.iter().cloned());
+            }
+            if !args.map_cidrs.is_empty() {
+                prof.mapped_cidrs.extend(args.map_cidrs.iter().cloned());
+            }
+            if args.allow_ipv6 {
+                prof.allow_ipv6 = true;
+            }
+            if let Some(mtu) = args.mtu {
+                prof.mtu = mtu;
+            } else if prof.provider == VpnProvider::WireGuard && args.wg_conf.is_none() && prof.mtu == 1354 {
+                prof.mtu = DEFAULT_WG_MTU;
+            }
+
+            let profile_name = if let Some(ref p) = cli.profile {
+                p.clone()
+            } else if let Some(path) = resolve_config_path(cli.config.as_deref()) {
+                load_config(&path)
+                    .ok()
+                    .and_then(|c| c.default_profile)
+                    .unwrap_or_else(|| "default".to_string())
+            } else {
+                "default".to_string()
+            };
+
+            run_daemon(DaemonRunOptions {
+                profile_name,
+                profile: prof,
+                otp: args.otp.clone(),
+                pre_cookie: args.cookie.clone(),
+                ui_bridge: args.ui_bridge,
+            })
+            .await
+        }
+
+        Commands::Run(args) => {
+            let socket_path = resolve_socket_path(&cli);
+            match send_ipc_request(&socket_path, &IpcRequest::JoinCgroup).await? {
+                IpcResponse::Ok => {}
+                IpcResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected IPC response: {other:?}"),
+            }
+
+            let prog = &args.cmd[0];
+            let err = Command::new(prog).args(&args.cmd[1..]).exec();
+            Err(anyhow::Error::new(err)).with_context(|| format!("failed executing '{prog}'"))
+        }
+
+        Commands::Attach(args) => {
+            let socket_path = resolve_socket_path(&cli);
+            match send_ipc_request(
+                &socket_path,
+                &IpcRequest::Attach {
+                    pid: args.pid,
+                    tree: !args.no_tree,
+                },
+            )
+            .await?
+            {
+                IpcResponse::Ok => {
+                    println!("Attached PID {} to VPN cgroup.", args.pid);
+                    Ok(())
+                }
+                IpcResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected IPC response: {other:?}"),
+            }
+        }
+
+        Commands::Detach(args) => {
+            let socket_path = resolve_socket_path(&cli);
+            let my_cgroup = pid_cgroup_path(std::process::id()).unwrap_or_default();
+            match send_ipc_request(
+                &socket_path,
+                &IpcRequest::Detach {
+                    pid: args.pid,
+                    tree: !args.no_tree,
+                    target_cgroup: my_cgroup,
+                },
+            )
+            .await?
+            {
+                IpcResponse::Ok => {
+                    println!("Detached PID {} from VPN cgroup.", args.pid);
+                    Ok(())
+                }
+                IpcResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected IPC response: {other:?}"),
+            }
+        }
+
+        Commands::Ps => {
+            let socket_path = resolve_socket_path(&cli);
+            match send_ipc_request(&socket_path, &IpcRequest::ListProcs).await? {
+                IpcResponse::Procs(procs) => {
+                    if procs.is_empty() {
+                        println!("No processes currently in VPN cgroup.");
+                    } else {
+                        println!("{:<8} {:<18} CMDLINE", "PID", "COMM");
+                        for p in procs {
+                            println!("{:<8} {:<18} {}", p.pid, p.comm, p.cmdline);
+                        }
+                    }
+                    Ok(())
+                }
+                IpcResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected IPC response: {other:?}"),
+            }
+        }
+
+        Commands::Status => {
+            let socket_path = resolve_socket_path(&cli);
+            match send_ipc_request(&socket_path, &IpcRequest::DaemonState).await? {
+                IpcResponse::DaemonState(snap) => {
+                    let daemon_tag = if snap.persistent {
+                        "persistent daemon"
+                    } else {
+                        "foreground daemon"
+                    };
+                    match snap.phase {
+                        ConnectionPhase::Idle => {
+                            println!("rusty-vpnclient: idle ({daemon_tag} ready)");
+                        }
+                        ConnectionPhase::Connecting {
+                            profile_name,
+                            gateway,
+                        } => {
+                            println!(
+                                "rusty-vpnclient: connecting ({profile_name} -> {gateway}, {daemon_tag})"
+                            );
+                        }
+                        ConnectionPhase::OtpRequired {
+                            profile_name,
+                            prompt,
+                            ..
+                        } => {
+                            println!("rusty-vpnclient: awaiting 2FA ({profile_name}): {prompt}");
+                        }
+                        ConnectionPhase::CertUntrusted {
+                            profile_name,
+                            fingerprint,
+                            ..
+                        } => {
+                            println!(
+                                "rusty-vpnclient: untrusted gateway cert ({profile_name}): {fingerprint}"
+                            );
+                        }
+                        ConnectionPhase::Reconnecting {
+                            profile_name,
+                            gateway,
+                            attempt,
+                            next_retry_secs,
+                            last_error,
+                        } => {
+                            println!(
+                                "rusty-vpnclient: reconnecting ({profile_name} -> {gateway}, attempt #{attempt}, retry in {next_retry_secs}s)"
+                            );
+                            println!("  Last error: {last_error}");
+                            println!(
+                                "  Kill-switch: active ({} processes in cgroup)",
+                                snap.procs.len()
+                            );
+                        }
+                        ConnectionPhase::Error {
+                            profile_name,
+                            message,
+                        } => {
+                            println!("rusty-vpnclient: error ({profile_name}): {message}");
+                        }
+                        ConnectionPhase::Connected(s) => {
+                            print_status_info(&s, snap.reconnect_count, snap.auto_reconnect);
+                        }
+                    }
+                    Ok(())
+                }
+                IpcResponse::Status(s) => {
+                    print_status_info(&s, 0, false);
+                    Ok(())
+                }
+                IpcResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected IPC response: {other:?}"),
+            }
+        }
+
+        Commands::Down => {
+            let socket_path = resolve_socket_path(&cli);
+            match send_ipc_request(&socket_path, &IpcRequest::Disconnect).await? {
+                IpcResponse::Ok => {
+                    println!("Disconnect signal sent to rusty-vpnclient daemon.");
+                    Ok(())
+                }
+                IpcResponse::Error { message } => bail!("{message}"),
+                other => bail!("unexpected IPC response: {other:?}"),
+            }
+        }
+
+        Commands::Cleanup(args) => {
+            if unsafe { libc::geteuid() } != 0 {
+                bail!("`rusty-vpnclient cleanup` requires root privileges (use `sudo rusty-vpnclient cleanup`)");
+            }
+            let prof = load_selected_profile(&cli).unwrap_or_default();
+            let iface = args.iface.as_deref().unwrap_or(if prof.iface.is_empty() {
+                DEFAULT_IFACE
+            } else {
+                &prof.iface
+            });
+            let cgroup = args.cgroup.as_deref().unwrap_or(if prof.cgroup.is_empty() {
+                DEFAULT_CGROUP
+            } else {
+                &prof.cgroup
+            });
+            let table = args.table.unwrap_or(if prof.table == 0 {
+                DEFAULT_TABLE
+            } else {
+                prof.table
+            });
+            let fwmark = args.fwmark.unwrap_or(if prof.fwmark == 0 {
+                DEFAULT_FWMARK
+            } else {
+                prof.fwmark
+            });
+            let sock = cli
+                .socket
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(prof.socket_path);
+
+            let (uid, _, _) = invoking_user_identity();
+            cleanup_stale(iface, cgroup, table, fwmark, &sock, uid)?;
+            println!("Cleaned up stale rusty-vpnclient resources (nftables, ip rule/table {table}, iface {iface}, cgroup {cgroup}).");
+            Ok(())
+        }
+    }
+}
+
+fn print_status_info(s: &StatusInfo, reconnect_count: u32, auto_reconnect: bool) {
+    println!("rusty-vpnclient: connected");
+    if !s.provider.is_empty() {
+        println!("  Provider  : {}", s.provider);
+    }
+    println!("  Gateway   : {}", s.gateway);
+    println!(
+        "  Interface : {} ({} -> {}, MTU {})",
+        s.iface, s.local_ip, s.peer_ip, s.mtu
+    );
+    println!("  Mode      : {}", s.mode);
+    if !s.mapped_cidrs.is_empty() {
+        println!(
+            "  Mapped    : {} (all host apps)",
+            s.mapped_cidrs.join(", ")
+        );
+    }
+    println!(
+        "  DNS       : [{}] via 127.0.0.1:{}",
+        if s.dns_servers.is_empty() {
+            "fallback 1.1.1.1, 8.8.8.8".to_string()
+        } else {
+            s.dns_servers.join(", ")
+        },
+        s.dns_port
+    );
+    println!(
+        "  Cgroup    : /sys/fs/cgroup/{} ({} processes)",
+        s.cgroup, s.proc_count
+    );
+    println!(
+        "  Uptime    : {}s (auto-reconnect: {}, reconnects: {})",
+        s.uptime_secs,
+        if auto_reconnect { "on" } else { "off" },
+        reconnect_count
+    );
+    println!(
+        "  Traffic   : TX {} bytes ({} pkts) | RX {} bytes ({} pkts)",
+        s.tx_bytes, s.tx_packets, s.rx_bytes, s.rx_packets
+    );
+}

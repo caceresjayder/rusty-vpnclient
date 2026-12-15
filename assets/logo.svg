@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Rounded dark slate badge -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="#0f172a"/>
+  <rect x="14" y="14" width="228" height="228" rx="50" fill="none" stroke="#334155" stroke-width="4"/>
+
+  <!-- Original geometric shield: outer rust-orange rim, inner amber highlight, dark core -->
+  <path d="M128 34 L206 66 V128 C206 177 172 208 128 224 C84 208 50 177 50 128 V66 Z"
+        fill="#ea580c"/>
+  <path d="M128 46 L194 73 V128 C194 170 165 197 128 211 C91 197 62 170 62 128 V73 Z"
+        fill="#fb923c"/>
+  <path d="M128 56 L184 80 V128 C184 164 159 188 128 200 C97 188 72 164 72 128 V80 Z"
+        fill="#1e293b"/>
+
+  <!-- Selective split-routing branches (pure polygons + circles for universal SVG compatibility) -->
+  <path d="M92 110 L100 100 L132 123 L124 133 Z" fill="#38bdf8"/>
+  <path d="M164 110 L156 100 L124 123 L132 133 Z" fill="#38bdf8"/>
+  <rect x="122" y="128" width="12" height="38" rx="6" fill="#10b981"/>
+
+  <circle cx="94" cy="104" r="12" fill="#38bdf8" stroke="#0f172a" stroke-width="4"/>
+  <circle cx="162" cy="104" r="12" fill="#38bdf8" stroke="#0f172a" stroke-width="4"/>
+  <circle cx="128" cy="128" r="13" fill="#f8fafc" stroke="#0f172a" stroke-width="4"/>
+  <circle cx="128" cy="166" r="13" fill="#10b981" stroke="#0f172a" stroke-width="4"/>
+</svg>

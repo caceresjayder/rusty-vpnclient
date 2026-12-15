@@ -1,0 +1,69 @@
+# Example Rusty VPNClient configuration (~/.config/rusty-vpnclient/config.toml)
+# Supported providers: "fortinet" | "wireguard" | "anyconnect" | "globalprotect" | "f5"
+# Passwords and WireGuard keys are stored securely in the System Keyring, never here.
+
+default_profile = "work"
+
+[profiles.work]
+provider = "fortinet"
+host = "vpn.example.com"
+port = 443
+username = "alice"
+# realm = "optional-fortigate-realm"
+# trusted_cert = "sha256-hex-fingerprint"
+insecure = false
+iface = "rvpn0"
+cgroup = "rusty-vpnclient"
+table = 220
+fwmark = 22096          # 0x5650 (avoids Tailscale 0x80000 and Surfshark 0x493e0)
+rule_prio = 100
+dns_capture = "resolv"  # "resolv" | "all" | "none"
+route_all_host = false  # false = selected apps + mapped_cidrs; true = entire PC via VPN
+split_tunnel = false    # false = full-tunnel; true = VPN subnets only
+extra_routes = []
+mapped_cidrs = []       # IPv4 subnets/IPs routed via VPN for ALL host apps (e.g. ["10.10.0.0/16"])
+allow_ipv6 = false
+mtu = 1354
+socket_path = "/run/rusty-vpnclient/control.sock"
+auto_reconnect = true
+
+[profiles.mullvad]
+provider = "wireguard"
+host = "198.51.100.10"
+port = 51820
+mtu = 1420
+route_all_host = false
+
+[profiles.mullvad.wireguard]
+address = "10.66.0.2/32"
+peer_public_key = "Base64ServerPublicKeyHere="
+dns_servers = ["10.64.0.1"]
+allowed_ips = ["0.0.0.0/0"]
+persistent_keepalive = 25
+
+[profiles.cisco_eu]
+provider = "anyconnect"
+host = "vpn.eu.example.com"
+port = 443
+username = "alice"
+realm = "Employees"
+
+[profiles.gp_us]
+provider = "globalprotect"
+host = "gp.example.com"
+port = 443
+username = "alice"
+
+[profiles.f5_corp]
+provider = "f5"
+host = "bigip.example.com"
+port = 443
+username = "alice"
+
+[[saved_apps]]
+name = "Firefox (VPN profile)"
+command = "firefox --no-remote -P vpn"
+
+[[saved_apps]]
+name = "Chrome (VPN profile)"
+command = "google-chrome --user-data-dir=/tmp/chrome-vpn"
