@@ -181,7 +181,7 @@ fn create_hicon(size: i32, state: TrayIconState) -> HICON {
         bgra[base + 3] = px[3];
     }
 
-    let mut bmi = BITMAPINFO {
+    let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: s,

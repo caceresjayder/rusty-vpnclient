@@ -1067,8 +1067,11 @@ extra_routes = ["10.20.0.0/16"]
         assert!(!raw.contains(&wg_priv_b64));
         assert!(!raw.contains(&wg_psk_b64));
 
-        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let reloaded = load_config(&cfg_path).unwrap();
         assert_eq!(reloaded.default_profile.as_deref(), Some("work"));
