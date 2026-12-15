@@ -94,8 +94,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
+          if-no-files-found: error
           path: |
             dist/rusty-vpnclient-*
+            dist/rusty-vpnclient_*.deb
             dist/SHA256SUMS-*.txt
 
   release:
