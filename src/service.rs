@@ -6,8 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{oneshot, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -17,12 +15,14 @@ use crate::config::{
     ProfileConfig, VpnProvider, DEFAULT_CGROUP,
 };
 use crate::ipc::{
-    attach_pid_checked, bind_control_socket, detach_pid_checked, get_peer_cred, ConnectionPhase,
-    DaemonMetrics, DaemonStateSnapshot, IpcRequest, IpcResponse, PeerCred, StatusInfo,
+    attach_pid_checked, bind_control_socket, detach_pid_checked, ConnectionPhase, ControlListener,
+    ControlStream, DaemonMetrics, DaemonStateSnapshot, IpcRequest, IpcResponse, PeerCred,
+    StatusInfo,
 };
 use crate::net::cgroup::{add_pid, list_pids, list_procs};
 use crate::net::tun::TunDevice;
 use crate::net::{cleanup_stale_network, format_dns_list, NetGuard, NetSetupParams};
+use crate::platform::{is_elevated, wait_for_shutdown_signal};
 use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
 use crate::providers::{AuthChallenge, ConnectContext, VpnSession};
 
@@ -238,10 +238,21 @@ impl ServiceManager {
 }
 
 pub async fn run_persistent_daemon(opts: ServiceOptions) -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
+    run_persistent_daemon_with_shutdown(opts, None).await
+}
+
+pub async fn run_persistent_daemon_with_shutdown(
+    opts: ServiceOptions,
+    mut external_shutdown: Option<watch::Receiver<bool>>,
+) -> Result<()> {
+    if !is_elevated() {
+        #[cfg(unix)]
         bail!("`rusty-vpnclient daemon` requires root privileges");
+        #[cfg(windows)]
+        bail!("`rusty-vpnclient daemon` requires Administrator / System privileges");
     }
 
+    #[cfg(target_os = "linux")]
     if !std::path::Path::new("/dev/net/tun").exists() {
         bail!("/dev/net/tun does not exist; ensure the Linux `tun` kernel module is loaded");
     }
@@ -252,7 +263,7 @@ pub async fn run_persistent_daemon(opts: ServiceOptions) -> Result<()> {
         opts.allowed_uid,
         opts.allowed_gid,
         shutdown_tx.clone(),
-        true,
+        cfg!(target_os = "linux"),
     ));
 
     mgr.push_log(format!(
@@ -268,32 +279,43 @@ pub async fn run_persistent_daemon(opts: ServiceOptions) -> Result<()> {
         shutdown_rx.clone(),
     ));
 
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut shutdown_wait = shutdown_rx;
 
     tokio::select! {
-        _ = sigint.recv() => {
-            info!("rusty-vpnclient daemon received SIGINT");
-        }
-        _ = sigterm.recv() => {
-            info!("rusty-vpnclient daemon received SIGTERM");
+        sig = wait_for_shutdown_signal() => {
+            let name = sig.unwrap_or("signal");
+            info!("rusty-vpnclient daemon received {name}");
         }
         _ = shutdown_wait.changed() => {
             info!("rusty-vpnclient daemon received IPC shutdown");
+        }
+        _ = async {
+            match external_shutdown.as_mut() {
+                Some(rx) => {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            info!("rusty-vpnclient daemon received external service stop");
         }
     }
 
     let _ = shutdown_tx.send(true);
     mgr.stop_active_session().await;
     ipc_task.abort();
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&opts.socket_path);
     info!("rusty-vpnclient daemon stopped cleanly.");
     Ok(())
 }
 
 pub async fn run_service_ipc_loop(
-    listener: UnixListener,
+    mut listener: ControlListener,
     mgr: Arc<ServiceManager>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -306,10 +328,10 @@ pub async fn run_service_ipc_loop(
             }
             res = listener.accept() => {
                 match res {
-                    Ok((stream, _)) => {
+                    Ok((stream, cred)) => {
                         let mgr_c = Arc::clone(&mgr);
                         tokio::spawn(async move {
-                            if let Err(e) = handle_service_client(stream, mgr_c).await {
+                            if let Err(e) = handle_service_client(stream, cred, mgr_c).await {
                                 debug!("service IPC client closed: {e:#}");
                             }
                         });
@@ -323,15 +345,14 @@ pub async fn run_service_ipc_loop(
     }
 }
 
-async fn handle_service_client(stream: UnixStream, mgr: Arc<ServiceManager>) -> Result<()> {
-    let cred = get_peer_cred(&stream)?;
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
+async fn handle_service_client(
+    mut stream: ControlStream,
+    cred: PeerCred,
+    mgr: Arc<ServiceManager>,
+) -> Result<()> {
+    let Some(line) = stream.read_request_line().await? else {
         return Ok(());
-    }
+    };
 
     let resp = if cred.uid != mgr.allowed_uid && cred.uid != 0 {
         IpcResponse::Error {
@@ -349,11 +370,7 @@ async fn handle_service_client(stream: UnixStream, mgr: Arc<ServiceManager>) -> 
         }
     };
 
-    let mut json = serde_json::to_string(&resp)?;
-    json.push('\n');
-    write_half.write_all(json.as_bytes()).await?;
-    write_half.flush().await?;
-    Ok(())
+    stream.write_response(&resp).await
 }
 
 async fn dispatch_service_request(

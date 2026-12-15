@@ -1,6 +1,7 @@
 pub mod config_parser;
 
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -17,7 +18,9 @@ use tracing::{debug, info, warn};
 use crate::config::{parse_ipv4_interface_addr, validate_base64_key32};
 use crate::ipc::DaemonMetrics;
 use crate::net::tun::TunDevice;
-use crate::providers::tls::{self, set_socket_mark};
+#[cfg(target_os = "linux")]
+use crate::providers::tls::set_socket_mark;
+use crate::providers::tls::{self};
 use crate::providers::{ConnectContext, SplitTunnelRoute, TunnelConfig};
 
 const WG_BUF_SIZE: usize = 65536;
@@ -114,9 +117,12 @@ impl WireGuardSession {
         };
         let std_sock = std::net::UdpSocket::bind(bind_addr)
             .with_context(|| format!("failed binding WireGuard UDP socket on {bind_addr}"))?;
+        #[cfg(target_os = "linux")]
         if let Some(mark) = ctx.bypass_mark {
             set_socket_mark(std_sock.as_raw_fd(), mark)?;
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = &ctx.bypass_mark;
         std_sock
             .set_nonblocking(true)
             .context("failed setting WireGuard UDP socket non-blocking")?;

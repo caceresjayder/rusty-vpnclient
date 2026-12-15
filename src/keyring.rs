@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(target_os = "linux")]
 use oo7::{Keyring, Secret};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,10 +73,12 @@ pub fn password_label(profile: &str, username: &str, host: &str) -> String {
 }
 
 /// System keyring storage backed by FreeDesktop Secret Service (GNOME Keyring / KWallet) via `oo7`.
+#[cfg(target_os = "linux")]
 pub struct SystemKeyring {
     inner: Keyring,
 }
 
+#[cfg(target_os = "linux")]
 impl SystemKeyring {
     pub async fn connect() -> Result<Self> {
         let inner = Keyring::new().await.context(
@@ -199,6 +204,229 @@ impl SystemKeyring {
 
     pub async fn delete_password(&self, profile: &str) -> Result<()> {
         self.delete_secret(profile, SecretKind::Password).await
+    }
+}
+
+#[cfg(windows)]
+fn windows_cred_target(profile: &str, kind: SecretKind) -> String {
+    format!("rusty-vpnclient:{profile}:{}", kind.as_attr())
+}
+
+/// System keyring storage backed by Windows Credential Manager (`advapi32.dll`).
+#[cfg(windows)]
+pub struct SystemKeyring;
+
+#[cfg(windows)]
+impl SystemKeyring {
+    pub async fn connect() -> Result<Self> {
+        Ok(Self)
+    }
+
+    pub async fn save_secret(
+        &self,
+        profile: &str,
+        kind: SecretKind,
+        username: &str,
+        host: &str,
+        value: &str,
+    ) -> Result<()> {
+        use windows_sys::Win32::Security::Credentials::{
+            CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+        };
+
+        let mut target_w = crate::platform::to_wide_nul(&windows_cred_target(profile, kind));
+        let user_str = if username.trim().is_empty() {
+            "rusty-vpnclient"
+        } else {
+            username.trim()
+        };
+        let mut user_w = crate::platform::to_wide_nul(user_str);
+        let mut comment_w =
+            crate::platform::to_wide_nul(&secret_label(profile, kind, username, host));
+        let mut blob = value.as_bytes().to_vec();
+
+        let cred = CREDENTIALW {
+            Flags: 0,
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target_w.as_mut_ptr(),
+            Comment: comment_w.as_mut_ptr(),
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: user_w.as_mut_ptr(),
+            ..Default::default()
+        };
+
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error()).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed storing {} for profile '{profile}' in Windows Credential Manager: {e}",
+                    kind.display_noun()
+                )
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn load_secret(&self, profile: &str, kind: SecretKind) -> Result<Option<String>> {
+        use anyhow::Context;
+        use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+        use windows_sys::Win32::Security::Credentials::{
+            CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
+        };
+
+        let target_w = crate::platform::to_wide_nul(&windows_cred_target(profile, kind));
+        let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+        let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                return Ok(None);
+            }
+            return Err(err).with_context(|| {
+                format!("failed reading credential for profile '{profile}' from Windows Credential Manager")
+            });
+        }
+        if cred_ptr.is_null() {
+            return Ok(None);
+        }
+
+        let res = unsafe {
+            let len = (*cred_ptr).CredentialBlobSize as usize;
+            let bytes = if len == 0 || (*cred_ptr).CredentialBlob.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts((*cred_ptr).CredentialBlob, len).to_vec()
+            };
+            CredFree(cred_ptr as *const core::ffi::c_void);
+            String::from_utf8(bytes).context("stored Windows credential is not valid UTF-8")
+        };
+        res.map(Some)
+    }
+
+    pub async fn has_secret(&self, profile: &str, kind: SecretKind) -> Result<bool> {
+        use windows_sys::Win32::Security::Credentials::{
+            CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
+        };
+
+        let target_w = crate::platform::to_wide_nul(&windows_cred_target(profile, kind));
+        let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+        let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 {
+            return Ok(false);
+        }
+        if !cred_ptr.is_null() {
+            unsafe {
+                CredFree(cred_ptr as *const core::ffi::c_void);
+            }
+        }
+        Ok(true)
+    }
+
+    pub async fn delete_secret(&self, profile: &str, kind: SecretKind) -> Result<()> {
+        use anyhow::Context;
+        use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+        use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
+
+        let target_w = crate::platform::to_wide_nul(&windows_cred_target(profile, kind));
+        let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed deleting Windows credential {} for '{profile}'",
+                        kind.display_noun()
+                    )
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_all_profile_secrets(&self, profile: &str) -> Result<()> {
+        for kind in [
+            SecretKind::Password,
+            SecretKind::WireGuardPrivateKey,
+            SecretKind::WireGuardPresharedKey,
+        ] {
+            let _ = self.delete_secret(profile, kind).await;
+        }
+        Ok(())
+    }
+
+    pub async fn save_password(
+        &self,
+        profile: &str,
+        username: &str,
+        host: &str,
+        password: &str,
+    ) -> Result<()> {
+        self.save_secret(profile, SecretKind::Password, username, host, password)
+            .await
+    }
+
+    pub async fn load_password(&self, profile: &str) -> Result<Option<String>> {
+        self.load_secret(profile, SecretKind::Password).await
+    }
+
+    pub async fn has_password(&self, profile: &str) -> Result<bool> {
+        self.has_secret(profile, SecretKind::Password).await
+    }
+
+    pub async fn delete_password(&self, profile: &str) -> Result<()> {
+        self.delete_secret(profile, SecretKind::Password).await
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+pub struct SystemKeyring;
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+impl SystemKeyring {
+    pub async fn connect() -> Result<Self> {
+        anyhow::bail!("system keyring is not implemented on this platform")
+    }
+    pub async fn save_secret(
+        &self,
+        _profile: &str,
+        _kind: SecretKind,
+        _username: &str,
+        _host: &str,
+        _value: &str,
+    ) -> Result<()> {
+        anyhow::bail!("system keyring is not implemented on this platform")
+    }
+    pub async fn load_secret(&self, _profile: &str, _kind: SecretKind) -> Result<Option<String>> {
+        Ok(None)
+    }
+    pub async fn has_secret(&self, _profile: &str, _kind: SecretKind) -> Result<bool> {
+        Ok(false)
+    }
+    pub async fn delete_secret(&self, _profile: &str, _kind: SecretKind) -> Result<()> {
+        Ok(())
+    }
+    pub async fn delete_all_profile_secrets(&self, _profile: &str) -> Result<()> {
+        Ok(())
+    }
+    pub async fn save_password(
+        &self,
+        _profile: &str,
+        _username: &str,
+        _host: &str,
+        _password: &str,
+    ) -> Result<()> {
+        anyhow::bail!("system keyring is not implemented on this platform")
+    }
+    pub async fn load_password(&self, _profile: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    pub async fn has_password(&self, _profile: &str) -> Result<bool> {
+        Ok(false)
+    }
+    pub async fn delete_password(&self, _profile: &str) -> Result<()> {
+        Ok(())
     }
 }
 

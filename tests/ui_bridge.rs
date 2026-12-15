@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use rusty_vpnclient::config::{
@@ -109,6 +110,7 @@ fn test_save_config_never_writes_passwords_and_persists_apps() {
     save_config(&path, &cfg).unwrap();
     let raw = fs::read_to_string(&path).unwrap();
     assert!(!raw.contains("do-not-save-me"));
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600

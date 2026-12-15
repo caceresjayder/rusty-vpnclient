@@ -14,9 +14,11 @@ use crate::config::{
     parse_host_port, ProfileConfig, VpnProvider,
 };
 use crate::ipc::{bind_control_socket, run_ipc_server, DaemonMetrics, IpcServerContext};
+#[cfg(target_os = "linux")]
 use crate::net::cgroup::pid_cgroup_path;
 use crate::net::tun::TunDevice;
 use crate::net::{format_dns_list, NetGuard, NetSetupParams};
+use crate::platform::{is_elevated, wait_for_shutdown_signal};
 use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
 use crate::providers::{AuthChallenge, ConnectContext, TunnelConfig, VpnSession};
 
@@ -116,8 +118,11 @@ pub async fn run_daemon(opts: DaemonRunOptions) -> Result<()> {
 }
 
 async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
+    if !is_elevated() {
+        #[cfg(unix)]
         bail!("`rusty-vpnclient up` requires root privileges (use `sudo rusty-vpnclient up ...`)");
+        #[cfg(windows)]
+        bail!("`rusty-vpnclient up` requires Administrator privileges");
     }
 
     opts.profile.validate()?;
@@ -144,6 +149,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     let (allowed_uid, allowed_gid, _) = invoking_user_identity();
     let fallback_cgroup = detect_invoking_cgroup(allowed_uid);
 
+    #[cfg(target_os = "linux")]
     if !std::path::Path::new("/dev/net/tun").exists() {
         bail!("/dev/net/tun does not exist; ensure the Linux `tun` kernel module is loaded");
     }
@@ -386,7 +392,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         mapped_cidrs: canonical_mapped.clone(),
         metrics: Arc::clone(&metrics),
         shutdown_tx: shutdown_tx.clone(),
-        allow_cgroup_ops: true,
+        allow_cgroup_ops: cfg!(target_os = "linux"),
     };
 
     let ipc_task = tokio::spawn(run_ipc_server(ipc_listener, ipc_ctx, shutdown_rx.clone()));
@@ -429,21 +435,13 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     let mut pump_task =
         tokio::spawn(async move { session.pump(tun_c, metrics_c, &mut pump_disc_rx).await });
 
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-
     let exit_reason = tokio::select! {
-        _ = sigint.recv() => {
-            info!("Received SIGINT; shutting down...");
+        sig = wait_for_shutdown_signal() => {
+            let sig_name = sig.unwrap_or("signal");
+            info!("Received {sig_name}; shutting down...");
             let _ = pump_disc_tx.send(true);
             let _ = pump_task.await;
-            "VPN disconnected (SIGINT)".to_string()
-        }
-        _ = sigterm.recv() => {
-            info!("Received SIGTERM; shutting down...");
-            let _ = pump_disc_tx.send(true);
-            let _ = pump_task.await;
-            "VPN disconnected (SIGTERM)".to_string()
+            format!("VPN disconnected ({sig_name})")
         }
         _ = shutdown_rx.changed() => {
             info!("Shutdown requested; tearing down...");
@@ -459,6 +457,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     let _ = shutdown_tx.send(true);
     ipc_task.abort();
     net_guard.teardown();
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&socket_path);
     info!("rusty-vpnclient stopped cleanly; host network remains untouched.");
     if ui_bridge {
@@ -470,6 +469,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn detect_invoking_cgroup(allowed_uid: u32) -> Option<String> {
     let ppid = unsafe { libc::getppid() } as u32;
     if let Some(p) = pid_cgroup_path(ppid) {
@@ -484,6 +484,11 @@ fn detect_invoking_cgroup(allowed_uid: u32) -> Option<String> {
     {
         return Some(user_slice);
     }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_invoking_cgroup(_allowed_uid: u32) -> Option<String> {
     None
 }
 
