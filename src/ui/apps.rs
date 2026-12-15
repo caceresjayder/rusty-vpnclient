@@ -169,7 +169,8 @@ pub fn list_attachable_user_processes(exclude_pids: &[u32]) -> Vec<UserProcess> 
 
 pub fn launch_command_in_vpn(socket_path: &Path, command_line: &str) -> Result<()> {
     let argv = split_command_line(command_line)?;
-    let exe = std::env::current_exe().context("failed resolving current rusty-vpnclient executable")?;
+    let exe =
+        std::env::current_exe().context("failed resolving current rusty-vpnclient executable")?;
 
     let mut cmd = Command::new(exe);
     cmd.arg("run")

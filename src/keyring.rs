@@ -76,9 +76,9 @@ pub struct SystemKeyring {
 
 impl SystemKeyring {
     pub async fn connect() -> Result<Self> {
-        let inner = Keyring::new()
-            .await
-            .context("failed connecting to system Secret Service keyring (org.freedesktop.secrets)")?;
+        let inner = Keyring::new().await.context(
+            "failed connecting to system Secret Service keyring (org.freedesktop.secrets)",
+        )?;
         if inner.is_locked().await.unwrap_or(false) {
             inner
                 .unlock()
@@ -158,15 +158,12 @@ impl SystemKeyring {
 
     pub async fn delete_secret(&self, profile: &str, kind: SecretKind) -> Result<()> {
         let attrs = secret_attributes(profile, kind);
-        self.inner
-            .delete(&attrs)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed deleting keyring {} for '{profile}'",
-                    kind.display_noun()
-                )
-            })?;
+        self.inner.delete(&attrs).await.with_context(|| {
+            format!(
+                "failed deleting keyring {} for '{profile}'",
+                kind.display_noun()
+            )
+        })?;
         Ok(())
     }
 
@@ -301,7 +298,12 @@ mod tests {
         let wg_attrs = secret_attributes("mullvad", SecretKind::WireGuardPrivateKey);
         assert_eq!(wg_attrs[2].1, "wg_private_key");
         assert_eq!(
-            secret_label("mullvad", SecretKind::WireGuardPrivateKey, "", "198.51.100.1"),
+            secret_label(
+                "mullvad",
+                SecretKind::WireGuardPrivateKey,
+                "",
+                "198.51.100.1"
+            ),
             "Rusty VPNClient: mullvad (WireGuard key @ 198.51.100.1)"
         );
     }
@@ -314,11 +316,17 @@ mod tests {
 
         store.save_password("work", "s3cr3t!").unwrap();
         assert!(store.has_password("work").unwrap());
-        assert_eq!(store.load_password("work").unwrap().as_deref(), Some("s3cr3t!"));
+        assert_eq!(
+            store.load_password("work").unwrap().as_deref(),
+            Some("s3cr3t!")
+        );
 
         // Replace existing
         store.save_password("work", "updated").unwrap();
-        assert_eq!(store.load_password("work").unwrap().as_deref(), Some("updated"));
+        assert_eq!(
+            store.load_password("work").unwrap().as_deref(),
+            Some("updated")
+        );
 
         store
             .save_secret("mullvad", SecretKind::WireGuardPrivateKey, "priv==")

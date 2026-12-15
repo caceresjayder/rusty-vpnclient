@@ -84,7 +84,8 @@ pub fn install_daemon(
     }
 
     if copy_binary {
-        let current = std::env::current_exe().context("failed locating current rusty-vpnclient binary")?;
+        let current =
+            std::env::current_exe().context("failed locating current rusty-vpnclient binary")?;
         let current_canon = fs::canonicalize(&current).unwrap_or(current);
         let target_canon = fs::canonicalize(target_bin).ok();
 
@@ -93,7 +94,8 @@ pub fn install_daemon(
                 fs::create_dir_all(parent)
                     .with_context(|| format!("failed creating {}", parent.display()))?;
             }
-            let tmp_bin = target_bin.with_file_name(format!(".rusty-vpnclient.new.{}", std::process::id()));
+            let tmp_bin =
+                target_bin.with_file_name(format!(".rusty-vpnclient.new.{}", std::process::id()));
             fs::copy(&current_canon, &tmp_bin).with_context(|| {
                 format!(
                     "failed copying {} to {}",
@@ -103,9 +105,8 @@ pub fn install_daemon(
             })?;
             fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))
                 .context("failed setting 0755 permissions on installed binary")?;
-            fs::rename(&tmp_bin, target_bin).with_context(|| {
-                format!("failed installing binary to {}", target_bin.display())
-            })?;
+            fs::rename(&tmp_bin, target_bin)
+                .with_context(|| format!("failed installing binary to {}", target_bin.display()))?;
         }
     }
 
@@ -172,7 +173,13 @@ pub fn install_all(
         bail!("`rusty-vpnclient install` requires root privileges (use `sudo rusty-vpnclient install`)");
     }
 
-    install_daemon(target_bin, copy_binary, allowed_uid, allowed_gid, socket_path)?;
+    install_daemon(
+        target_bin,
+        copy_binary,
+        allowed_uid,
+        allowed_gid,
+        socket_path,
+    )?;
 
     let home = user_home_for_uid(allowed_uid)
         .or_else(|| invoking_user_identity().2)
@@ -180,8 +187,7 @@ pub fn install_all(
 
     let (desktop_entry, icon_path) =
         install_desktop_entry_for(&home, allowed_uid, allowed_gid, target_bin)?;
-    let tray_autostart =
-        install_tray_autostart_for(&home, allowed_uid, allowed_gid, target_bin)?;
+    let tray_autostart = install_tray_autostart_for(&home, allowed_uid, allowed_gid, target_bin)?;
     let tray_started =
         restart_user_tray_session(target_bin, allowed_uid, allowed_gid, &home).unwrap_or(false);
 
@@ -216,8 +222,9 @@ pub fn uninstall_all(
     }
 
     if remove_binary && target_bin.exists() {
-        fs::remove_file(target_bin)
-            .with_context(|| format!("failed removing installed binary {}", target_bin.display()))?;
+        fs::remove_file(target_bin).with_context(|| {
+            format!("failed removing installed binary {}", target_bin.display())
+        })?;
     }
 
     Ok(())

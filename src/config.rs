@@ -154,7 +154,11 @@ pub struct WireGuardProfileConfig {
 
 impl WireGuardProfileConfig {
     pub fn is_empty(&self) -> bool {
-        self.address.as_deref().map(str::trim).unwrap_or("").is_empty()
+        self.address
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
             && self
                 .peer_public_key
                 .as_deref()
@@ -527,9 +531,9 @@ pub fn validate_ipv4_cidr(cidr: &str) -> Result<(Ipv4Addr, u8)> {
         let network = Ipv4Addr::from(u32::from(ip) & mask);
         Ok((network, prefix))
     } else {
-        let ip: Ipv4Addr = trimmed
-            .parse()
-            .with_context(|| format!("expected IPv4 CIDR (e.g. 10.10.0.0/16) or IPv4 address, got '{trimmed}'"))?;
+        let ip: Ipv4Addr = trimmed.parse().with_context(|| {
+            format!("expected IPv4 CIDR (e.g. 10.10.0.0/16) or IPv4 address, got '{trimmed}'")
+        })?;
         Ok((ip, 32))
     }
 }
@@ -606,8 +610,7 @@ pub fn invoking_user_identity() -> (u32, u32, Option<PathBuf>) {
 }
 
 pub fn uid_gid_for_username(username: &str) -> Result<(u32, u32)> {
-    let c_user =
-        std::ffi::CString::new(username).context("username contains invalid NUL byte")?;
+    let c_user = std::ffi::CString::new(username).context("username contains invalid NUL byte")?;
     unsafe {
         let pw = libc::getpwnam(c_user.as_ptr());
         if pw.is_null() {
@@ -828,10 +831,19 @@ mod tests {
     #[test]
     fn test_vpn_provider_parsing_and_defaults() {
         assert_eq!(VpnProvider::default(), VpnProvider::Fortinet);
-        assert_eq!(VpnProvider::from_str("fortigate").unwrap(), VpnProvider::Fortinet);
+        assert_eq!(
+            VpnProvider::from_str("fortigate").unwrap(),
+            VpnProvider::Fortinet
+        );
         assert_eq!(VpnProvider::from_str("wg").unwrap(), VpnProvider::WireGuard);
-        assert_eq!(VpnProvider::from_str("cisco").unwrap(), VpnProvider::AnyConnect);
-        assert_eq!(VpnProvider::from_str("gp").unwrap(), VpnProvider::GlobalProtect);
+        assert_eq!(
+            VpnProvider::from_str("cisco").unwrap(),
+            VpnProvider::AnyConnect
+        );
+        assert_eq!(
+            VpnProvider::from_str("gp").unwrap(),
+            VpnProvider::GlobalProtect
+        );
         assert_eq!(VpnProvider::from_str("big-ip").unwrap(), VpnProvider::F5);
         assert!(VpnProvider::from_str("unknown").is_err());
 
@@ -942,8 +954,10 @@ extra_routes = ["10.20.0.0/16"]
             ..Default::default()
         };
 
-        let wg_priv_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [13u8; 32]);
-        let wg_psk_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [29u8; 32]);
+        let wg_priv_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [13u8; 32]);
+        let wg_psk_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [29u8; 32]);
         let wg_prof = ProfileConfig {
             provider: VpnProvider::WireGuard,
             host: Some("198.51.100.10".into()),
@@ -1006,7 +1020,8 @@ extra_routes = ["10.20.0.0/16"]
         prof.wireguard.peer_public_key = Some("not-base64!!!".into());
         assert!(prof.validate().is_err());
 
-        prof.wireguard.peer_public_key = Some(base64::engine::general_purpose::STANDARD.encode([1u8; 32]));
+        prof.wireguard.peer_public_key =
+            Some(base64::engine::general_purpose::STANDARD.encode([1u8; 32]));
         prof.wireguard.address = Some("999.0.0.1/32".into());
         assert!(prof.validate().is_err());
     }
@@ -1014,7 +1029,10 @@ extra_routes = ["10.20.0.0/16"]
     #[test]
     fn test_cidr_normalization_and_mapped_cidrs() {
         assert_eq!(normalize_ipv4_cidr("10.10.1.0/16").unwrap(), "10.10.0.0/16");
-        assert_eq!(normalize_ipv4_cidr("10.10.1.226").unwrap(), "10.10.1.226/32");
+        assert_eq!(
+            normalize_ipv4_cidr("10.10.1.226").unwrap(),
+            "10.10.1.226/32"
+        );
         assert!(validate_mapped_cidr("0.0.0.0/0").is_err());
         assert!(validate_mapped_cidr("10.10.1.0/33").is_err());
         assert!(validate_mapped_cidr("not-an-ip").is_err());

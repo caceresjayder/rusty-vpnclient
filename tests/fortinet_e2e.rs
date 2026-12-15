@@ -10,7 +10,9 @@ use tokio_rustls::TlsAcceptor;
 
 use rusty_vpnclient::providers::fortinet::framing::{read_frame, write_frame};
 use rusty_vpnclient::providers::fortinet::{FortiConnectOptions, FortiSession};
-use rusty_vpnclient::providers::ppp::{decode_ppp_frame, encode_ppp_frame, PppEngine, PPP_IP, PPP_IPCP, PPP_LCP};
+use rusty_vpnclient::providers::ppp::{
+    decode_ppp_frame, encode_ppp_frame, PppEngine, PPP_IP, PPP_IPCP, PPP_LCP,
+};
 use rusty_vpnclient::providers::tls::{ring_provider, TlsVerifyMode};
 use rusty_vpnclient::providers::SplitTunnelRoute;
 
@@ -22,8 +24,9 @@ struct MockState {
 }
 
 fn create_self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>, [u8; 32]) {
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
-        .unwrap();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .unwrap();
     let der = cert.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
     let mut fp = [0u8; 32];
@@ -31,7 +34,9 @@ fn create_self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>, [u8
     (der, key, fp)
 }
 
-async fn start_mock_fortigate(state: Arc<MockState>) -> (u16, [u8; 32], tokio::task::JoinHandle<()>) {
+async fn start_mock_fortigate(
+    state: Arc<MockState>,
+) -> (u16, [u8; 32], tokio::task::JoinHandle<()>) {
     let (cert, key, fp) = create_self_signed();
     let provider = ring_provider();
     let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -118,7 +123,10 @@ where
     }
 
     if req_line.starts_with("POST /remote/logincheck") {
-        if state.require_2fa && body_str.contains("credential=super%26secret%2B1") && !body_str.contains("code=") {
+        if state.require_2fa
+            && body_str.contains("credential=super%26secret%2B1")
+            && !body_str.contains("code=")
+        {
             let payload = "ret=3,reqid=4242,polid=1-2-abc,grp=VPNUsers,portal=full,magic=mag-777,tokeninfo=alice@corp.local,chal_msg=Enter Token";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
@@ -441,10 +449,15 @@ async fn test_fortigate_e2e_plain_and_2fa_and_ppp_tunnel() {
     );
 
     // Send a dummy IPv4 packet inside 0x5050 frame and handle peer's Echo-Request + echoed IP packet
-    let dummy_ipv4 = vec![0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 1, 0, 0, 10, 212, 134, 200, 10, 20, 0, 1];
-    write_frame(&mut session.stream, &PppEngine::encode_ip_packet(&dummy_ipv4))
-        .await
-        .unwrap();
+    let dummy_ipv4 = vec![
+        0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 1, 0, 0, 10, 212, 134, 200, 10, 20, 0, 1,
+    ];
+    write_frame(
+        &mut session.stream,
+        &PppEngine::encode_ip_packet(&dummy_ipv4),
+    )
+    .await
+    .unwrap();
 
     let mut buf = Vec::new();
     let mut got_ip_echo = false;

@@ -35,7 +35,9 @@ impl ConfigAuthResponse {
     pub fn challenge_field_name(&self) -> Option<&str> {
         self.fields
             .iter()
-            .find(|f| f.field_type != "hidden" && f.field_type != "submit" && f.field_type != "select")
+            .find(|f| {
+                f.field_type != "hidden" && f.field_type != "submit" && f.field_type != "select"
+            })
             .map(|f| f.name.as_str())
     }
 }
@@ -49,7 +51,10 @@ pub fn build_init_xml(group: Option<&str>) -> String {
            <group-access>/</group-access>\n",
     );
     if let Some(g) = group.map(str::trim).filter(|s| !s.is_empty()) {
-        xml.push_str(&format!("  <group-select>{}</group-select>\n", xml_escape(g)));
+        xml.push_str(&format!(
+            "  <group-select>{}</group-select>\n",
+            xml_escape(g)
+        ));
     }
     xml.push_str("</config-auth>\n");
     xml
@@ -67,19 +72,17 @@ pub fn build_auth_reply_xml(
            <device-id>linux-64</device-id>\n",
     );
     if let Some(g) = group.map(str::trim).filter(|s| !s.is_empty()) {
-        xml.push_str(&format!("  <group-select>{}</group-select>\n", xml_escape(g)));
+        xml.push_str(&format!(
+            "  <group-select>{}</group-select>\n",
+            xml_escape(g)
+        ));
     }
     if let Some(op) = opaque_inner.filter(|s| !s.trim().is_empty()) {
         xml.push_str(&format!("  <opaque is-for=\"sg\">{op}</opaque>\n"));
     }
     xml.push_str("  <auth>\n");
     for (k, v) in inputs {
-        xml.push_str(&format!(
-            "    <{}>{}</{}>\n",
-            k,
-            xml_escape(v),
-            k
-        ));
+        xml.push_str(&format!("    <{}>{}</{}>\n", k, xml_escape(v), k));
     }
     xml.push_str("  </auth>\n</config-auth>\n");
     xml
@@ -105,7 +108,10 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
                 for a in e.attributes() {
                     let a = a.context("invalid XML attribute")?;
                     let k = String::from_utf8_lossy(a.key.as_ref()).to_string();
-                    let v = a.unescape_value().context("invalid attr value")?.to_string();
+                    let v = a
+                        .unescape_value()
+                        .context("invalid attr value")?
+                        .to_string();
                     attrs.push((k, v));
                 }
                 let get = |k: &str| {
@@ -147,7 +153,10 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
                 for a in e.attributes() {
                     let a = a.context("invalid XML attribute")?;
                     let k = String::from_utf8_lossy(a.key.as_ref()).to_string();
-                    let v = a.unescape_value().context("invalid attr value")?.to_string();
+                    let v = a
+                        .unescape_value()
+                        .context("invalid attr value")?
+                        .to_string();
                     attrs.push((k, v));
                 }
                 let get = |k: &str| {

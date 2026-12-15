@@ -385,7 +385,9 @@ mod tests {
         let s = render_ruleset(&cfg).unwrap();
         assert!(s.contains("delete table inet rusty_vpnclient"));
         assert!(s.contains("socket cgroupv2 level 1 \"rusty-vpnclient\" ip daddr { 127.0.0.53, 127.0.0.54 } udp dport 53 dnat ip to 127.0.0.1:53531"));
-        assert!(s.contains("meta nfproto ipv6 ip6 daddr != ::1 reject with icmpv6 admin-prohibited"));
+        assert!(
+            s.contains("meta nfproto ipv6 ip6 daddr != ::1 reject with icmpv6 admin-prohibited")
+        );
         assert!(!s.contains("reject with icmp host-unreachable"));
         assert!(s.contains("meta mark 0x5650 oifname != { \"lo\", \"rvpn0\" } drop"));
         assert!(s.contains("ct mark 0x5650 oifname != { \"lo\", \"rvpn0\" } drop"));
@@ -496,7 +498,9 @@ mod tests {
         };
         let s = render_ruleset(&cfg).unwrap();
 
-        let bypass_pos = s.find("meta mark 0x5651 ct mark set 0x5651 return").unwrap();
+        let bypass_pos = s
+            .find("meta mark 0x5651 ct mark set 0x5651 return")
+            .unwrap();
         let dns_mark_pos = s
             .find("meta nfproto ipv4 meta mark 0x5650 ct mark set 0x5650 return")
             .unwrap();

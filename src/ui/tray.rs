@@ -292,7 +292,10 @@ impl VpnTray {
                     s.profile_name.trim()
                 };
                 let full_tag = if s.route_all_host { " [Full PC]" } else { "" };
-                (format!("Connected: {name} ({}){full_tag}", s.local_ip), false)
+                (
+                    format!("Connected: {name} ({}){full_tag}", s.local_ip),
+                    false,
+                )
             }
             Some(ConnectionPhase::Error {
                 profile_name,
@@ -763,8 +766,7 @@ fn point_in_poly(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     for i in 0..poly.len() {
         let (xi, yi) = poly[i];
         let (xj, yj) = poly[j];
-        let intersect =
-            ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        let intersect = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
         if intersect {
             inside = !inside;
         }
@@ -897,7 +899,14 @@ fn spawn_ui_detached(config_path: &Path, profile: Option<&str>) {
 
 fn send_desktop_notification(summary: &str, body: &str) {
     let _ = Command::new("notify-send")
-        .args(["-a", "Rusty VPNClient", "-i", "rusty-vpnclient", summary, body])
+        .args([
+            "-a",
+            "Rusty VPNClient",
+            "-i",
+            "rusty-vpnclient",
+            summary,
+            body,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -941,27 +950,25 @@ async fn connect_profile_from_tray(
         .await
         .context("System Keyring unavailable — open Rusty VPNClient UI to connect")?;
 
-    let (password, wg_private_key, wg_preshared_key) =
-        if profile.provider == VpnProvider::WireGuard {
-            let priv_key = kr
-                .load_secret(profile_name, SecretKind::WireGuardPrivateKey)
-                .await?
-                .with_context(|| {
-                    format!("No saved WireGuard private key for '{profile_name}'")
-                })?;
-            let psk = kr
-                .load_secret(profile_name, SecretKind::WireGuardPresharedKey)
-                .await
-                .ok()
-                .flatten();
-            (None, Some(priv_key), psk)
-        } else {
-            let pw = kr
-                .load_password(profile_name)
-                .await?
-                .with_context(|| format!("No saved keyring password for '{profile_name}'"))?;
-            (Some(pw), None, None)
-        };
+    let (password, wg_private_key, wg_preshared_key) = if profile.provider == VpnProvider::WireGuard
+    {
+        let priv_key = kr
+            .load_secret(profile_name, SecretKind::WireGuardPrivateKey)
+            .await?
+            .with_context(|| format!("No saved WireGuard private key for '{profile_name}'"))?;
+        let psk = kr
+            .load_secret(profile_name, SecretKind::WireGuardPresharedKey)
+            .await
+            .ok()
+            .flatten();
+        (None, Some(priv_key), psk)
+    } else {
+        let pw = kr
+            .load_password(profile_name)
+            .await?
+            .with_context(|| format!("No saved keyring password for '{profile_name}'"))?;
+        (Some(pw), None, None)
+    };
 
     match send_ipc_request(
         &sock,
@@ -1220,7 +1227,10 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                 profile_name,
                 prompt,
                 ..
-            }) => Some((format!("otp:{profile_name}:{prompt}"), Some(profile_name.clone()))),
+            }) => Some((
+                format!("otp:{profile_name}:{prompt}"),
+                Some(profile_name.clone()),
+            )),
             Some(ConnectionPhase::CertUntrusted {
                 profile_name,
                 fingerprint,
@@ -1309,8 +1319,8 @@ mod tests {
             assert_eq!(icon24.width, 24);
             assert_eq!(icon24.height, 24);
             assert_eq!(icon24.data.len(), 24 * 24 * 4);
-            assert!(icon24.data.chunks_exact(4).any(|px| px[0] > 0));
-            assert!(icon24.data.chunks_exact(4).any(|px| px[0] == 0));
+            assert!(icon24.data.as_chunks::<4>().0.iter().any(|px| px[0] > 0));
+            assert!(icon24.data.as_chunks::<4>().0.iter().any(|px| px[0] == 0));
 
             let icon48 = render_tray_icon(48, state);
             assert_eq!(icon48.width, 48);
@@ -1322,7 +1332,9 @@ mod tests {
         let connected = render_tray_icon(24, TrayIconState::Connected);
         let has_emerald = connected
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 200 && px[2] > px[1] && px[2] > px[3]);
         assert!(has_emerald);
     }
@@ -1365,13 +1377,15 @@ mod tests {
         // When disconnected: apps disabled, neither profile checked, no Disconnect item, Start on Login checked
         let disc_labels = menu_labels(&tray.menu());
         assert!(!disc_labels.iter().any(|(l, _, _)| l == "Disconnect"));
-        assert!(disc_labels.iter().any(|(l, en, _)| l == "Chrome__VPN" && !en));
         assert!(disc_labels
             .iter()
-            .any(|(l, _, chk)| l == "work__prod [FortiGate] (vpn.company.com)" && *chk == Some(false)));
-        assert!(disc_labels
-            .iter()
-            .any(|(l, _, chk)| l == "mullvad__se [WireGuard] (198.51.100.10) [Full PC]" && *chk == Some(false)));
+            .any(|(l, en, _)| l == "Chrome__VPN" && !en));
+        assert!(disc_labels.iter().any(|(l, _, chk)| l
+            == "work__prod [FortiGate] (vpn.company.com)"
+            && *chk == Some(false)));
+        assert!(disc_labels.iter().any(|(l, _, chk)| l
+            == "mullvad__se [WireGuard] (198.51.100.10) [Full PC]"
+            && *chk == Some(false)));
         assert!(disc_labels
             .iter()
             .any(|(l, _, chk)| l == "Route Entire PC (All Traffic)" && *chk == Some(false)));
@@ -1403,13 +1417,17 @@ mod tests {
         }));
         assert_eq!(tray.x_ayatana_label(), "work_prod");
         let conn_labels = menu_labels(&tray.menu());
-        assert!(conn_labels.iter().any(|(l, en, _)| l == "Disconnect" && *en));
-        assert!(conn_labels.iter().any(|(l, en, _)| l == "Chrome__VPN" && *en));
         assert!(conn_labels
             .iter()
-            .any(|(l, _, chk)| l == "work__prod [FortiGate] (vpn.company.com)" && *chk == Some(true)));
+            .any(|(l, en, _)| l == "Disconnect" && *en));
         assert!(conn_labels
             .iter()
-            .any(|(l, _, chk)| l == "mullvad__se [WireGuard] (198.51.100.10) [Full PC]" && *chk == Some(false)));
+            .any(|(l, en, _)| l == "Chrome__VPN" && *en));
+        assert!(conn_labels.iter().any(|(l, _, chk)| l
+            == "work__prod [FortiGate] (vpn.company.com)"
+            && *chk == Some(true)));
+        assert!(conn_labels.iter().any(|(l, _, chk)| l
+            == "mullvad__se [WireGuard] (198.51.100.10) [Full PC]"
+            && *chk == Some(false)));
     }
 }

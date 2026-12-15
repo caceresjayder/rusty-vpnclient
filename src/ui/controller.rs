@@ -16,9 +16,7 @@ use crate::config::{
     ProfileConfig, SavedApp, VpnProvider, DEFAULT_SOCKET_PATH,
 };
 use crate::daemon::{UiBridgeEvent, UiBridgeInbound};
-use crate::ipc::{
-    send_ipc_request, DaemonStateSnapshot, IpcRequest, IpcResponse, StatusInfo,
-};
+use crate::ipc::{send_ipc_request, DaemonStateSnapshot, IpcRequest, IpcResponse, StatusInfo};
 use crate::keyring::{SecretKind, SystemKeyring};
 use crate::net::cgroup::{pid_cgroup_path, ProcInfo};
 use crate::ui::apps::{
@@ -453,9 +451,7 @@ async fn handle_command(
                                 &ctx,
                                 UiEvent::Notice {
                                     is_error: true,
-                                    text: format!(
-                                        "Profile saved, but keyring write failed: {e:#}"
-                                    ),
+                                    text: format!("Profile saved, but keyring write failed: {e:#}"),
                                 },
                             );
                             return;
@@ -832,7 +828,8 @@ async fn handle_command(
 
         UiCommand::RefreshUserProcesses => {
             let sock = state.active_socket.read().await.clone();
-            let active_pids: Vec<u32> = match send_ipc_request(&sock, &IpcRequest::ListProcs).await {
+            let active_pids: Vec<u32> = match send_ipc_request(&sock, &IpcRequest::ListProcs).await
+            {
                 Ok(IpcResponse::Procs(p)) => p.into_iter().map(|x| x.pid).collect(),
                 _ => Vec::new(),
             };
@@ -924,7 +921,8 @@ async fn handle_command(
         UiCommand::LaunchTray => {
             let cfg_path = state.config_path.read().await.clone();
             let res: Result<()> = (|| {
-                let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
+                let exe = std::env::current_exe()
+                    .context("failed locating rusty-vpnclient executable")?;
                 let mut cmd = std::process::Command::new(exe);
                 if !cfg_path.as_os_str().is_empty() {
                     cmd.arg("--config").arg(&cfg_path);
@@ -962,7 +960,8 @@ async fn handle_command(
                 install_tray_autostart()
                     .map(|p| format!("Enabled top-bar widget login autostart ({}).", p.display()))
             } else {
-                uninstall_tray_autostart().map(|_| "Disabled top-bar widget login autostart.".to_string())
+                uninstall_tray_autostart()
+                    .map(|_| "Disabled top-bar widget login autostart.".to_string())
             };
             match res {
                 Ok(msg) => {
@@ -1034,14 +1033,12 @@ async fn resolve_secret_for_connect(
                     kind.display_noun()
                 )
             })?;
-            kr.load_secret(profile_name, kind)
-                .await?
-                .with_context(|| {
-                    format!(
-                        "No {} entered or saved in System Keyring for this profile",
-                        kind.display_noun()
-                    )
-                })
+            kr.load_secret(profile_name, kind).await?.with_context(|| {
+                format!(
+                    "No {} entered or saved in System Keyring for this profile",
+                    kind.display_noun()
+                )
+            })
         }
     }
 }
@@ -1255,7 +1252,12 @@ async fn connect_via_pkexec(
         .arg(&profile.socket_path);
 
     if profile.provider == VpnProvider::WireGuard {
-        if let Some(addr) = profile.wireguard.address.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(addr) = profile
+            .wireguard
+            .address
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             cmd.arg("--wg-address").arg(addr.trim());
         }
         if let Some(pk) = profile
@@ -1318,10 +1320,7 @@ async fn connect_via_pkexec(
         .spawn()
         .context("failed launching `pkexec rusty-vpnclient up --ui-bridge`")?;
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("failed capturing child stdin")?;
+    let mut stdin = child.stdin.take().context("failed capturing child stdin")?;
     let stdout = child
         .stdout
         .take()
@@ -1379,7 +1378,11 @@ async fn connect_via_pkexec(
                     emit(&ev_out, &ctx_out, UiEvent::Connecting { gateway });
                 }
                 UiBridgeEvent::OtpRequired { prompt, tokeninfo } => {
-                    emit(&ev_out, &ctx_out, UiEvent::OtpRequested { prompt, tokeninfo });
+                    emit(
+                        &ev_out,
+                        &ctx_out,
+                        UiEvent::OtpRequested { prompt, tokeninfo },
+                    );
                 }
                 UiBridgeEvent::CertUntrusted {
                     fingerprint,

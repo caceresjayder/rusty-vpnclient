@@ -377,9 +377,7 @@ pub async fn handle_dns_query(
                     0
                 };
                 if rcode == 0 && ancount > 0 {
-                    if let Some(rewritten) =
-                        rewrite_suffix_response(query, &q, &expanded, &resp)
-                    {
+                    if let Some(rewritten) = rewrite_suffix_response(query, &q, &expanded, &resp) {
                         return Ok(rewritten);
                     }
                 }
@@ -466,9 +464,12 @@ async fn forward_tcp(
     stream.flush().await?;
 
     let mut rlen_buf = [0u8; 2];
-    tokio::time::timeout(Duration::from_millis(2500), stream.read_exact(&mut rlen_buf))
-        .await
-        .with_context(|| format!("TCP DNS read timeout talking to {target}"))??;
+    tokio::time::timeout(
+        Duration::from_millis(2500),
+        stream.read_exact(&mut rlen_buf),
+    )
+    .await
+    .with_context(|| format!("TCP DNS read timeout talking to {target}"))??;
     let rlen = u16::from_be_bytes(rlen_buf) as usize;
     if !(12..=65535).contains(&rlen) {
         bail!("invalid TCP DNS response length {rlen}");
@@ -562,7 +563,7 @@ mod tests {
         up[3] = 0x80;
         up[6] = 0;
         up[7] = 1; // ANCOUNT=1
-        // Answer using compressed pointer 0xc00c to QNAME
+                   // Answer using compressed pointer 0xc00c to QNAME
         up.extend_from_slice(&[0xc0, 0x0c]);
         up.extend_from_slice(&1u16.to_be_bytes()); // A
         up.extend_from_slice(&1u16.to_be_bytes()); // IN

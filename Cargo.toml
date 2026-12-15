@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "Pure-Rust multi-provider Linux VPN client (FortiGate, WireGuard, AnyConnect, GlobalProtect, F5) with per-app cgroup v2 policy routing"
 license = "MIT"
+rust-version = "1.88"
+repository = "https://github.com/caceresjayder/rusty-vpnclient"
+homepage = "https://github.com/caceresjayder/rusty-vpnclient"
+readme = "README.md"
+keywords = ["vpn", "linux", "wireguard", "fortinet", "split-tunnel"]
+categories = ["network-programming", "command-line-utilities"]
 
 [lib]
 name = "rusty_vpnclient"
@@ -43,3 +49,7 @@ webpki-roots = "0.26"
 
 [dev-dependencies]
 rcgen = "0.13"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

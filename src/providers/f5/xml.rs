@@ -38,7 +38,11 @@ pub fn parse_f5_vpn_xml(xml: &str) -> Result<F5VpnConfig> {
                 if let Some(tag) = stack.last() {
                     match tag.as_str() {
                         "DNS" | "DNS_PRIMARY" | "DNS_SECONDARY" => {
-                            for part in text.split([',', ' ', ';']).map(str::trim).filter(|s| !s.is_empty()) {
+                            for part in text
+                                .split([',', ' ', ';'])
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
                                 if let Ok(ip) = part.parse::<Ipv4Addr>() {
                                     if !ip.is_unspecified() && !cfg.dns_servers.contains(&ip) {
                                         cfg.dns_servers.push(ip);
@@ -61,7 +65,11 @@ pub fn parse_f5_vpn_xml(xml: &str) -> Result<F5VpnConfig> {
                             }
                         }
                         "LAN" | "split_tunneling" => {
-                            for token in text.split([',', ' ', ';']).map(str::trim).filter(|s| !s.is_empty()) {
+                            for token in text
+                                .split([',', ' ', ';'])
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
                                 if let Some((ip_s, mask_s)) = token.split_once('/') {
                                     if let Ok(r) = SplitTunnelRoute::from_ip_mask(ip_s, mask_s) {
                                         if !cfg.split_routes.contains(&r) {
@@ -75,7 +83,10 @@ pub fn parse_f5_vpn_xml(xml: &str) -> Result<F5VpnConfig> {
                                 }
                             }
                         }
-                        "name" if stack.iter().any(|s| s == "favorite") && cfg.resource_name.is_none() => {
+                        "name"
+                            if stack.iter().any(|s| s == "favorite")
+                                && cfg.resource_name.is_none() =>
+                        {
                             cfg.resource_name = Some(text);
                         }
                         _ => {}

@@ -113,8 +113,7 @@ pub fn uninstall_desktop_entry_for(home: &Path) -> Result<bool> {
     let mut removed = false;
     for path in [&desktop_path, &icon_path] {
         if path.exists() {
-            fs::remove_file(path)
-                .with_context(|| format!("failed removing {}", path.display()))?;
+            fs::remove_file(path).with_context(|| format!("failed removing {}", path.display()))?;
             removed = true;
         }
     }
@@ -128,9 +127,7 @@ pub fn tray_autostart_path() -> Result<PathBuf> {
 }
 
 pub fn is_tray_autostart_enabled() -> bool {
-    tray_autostart_path()
-        .map(|p| p.exists())
-        .unwrap_or(false)
+    tray_autostart_path().map(|p| p.exists()).unwrap_or(false)
 }
 
 pub fn render_tray_autostart_entry(exe_path: &Path) -> String {
@@ -173,8 +170,12 @@ pub fn install_tray_autostart() -> Result<PathBuf> {
 pub fn uninstall_tray_autostart_for(home: &Path) -> Result<bool> {
     let autostart_path = home.join(".config/autostart/rusty-vpnclient-tray.desktop");
     if autostart_path.exists() {
-        fs::remove_file(&autostart_path)
-            .with_context(|| format!("failed removing autostart entry {}", autostart_path.display()))?;
+        fs::remove_file(&autostart_path).with_context(|| {
+            format!(
+                "failed removing autostart entry {}",
+                autostart_path.display()
+            )
+        })?;
         Ok(true)
     } else {
         Ok(false)
@@ -277,12 +278,7 @@ pub fn stop_user_tray_session(uid: u32, gid: u32, home: &Path) {
 
 /// Best-effort starts or restarts `rusty-vpnclient tray` inside the user's active graphical session
 /// via `systemd-run --user` so it inherits `DISPLAY`, `WAYLAND_DISPLAY`, and D-Bus env vars.
-pub fn restart_user_tray_session(
-    exe_path: &Path,
-    uid: u32,
-    gid: u32,
-    home: &Path,
-) -> Result<bool> {
+pub fn restart_user_tray_session(exe_path: &Path, uid: u32, gid: u32, home: &Path) -> Result<bool> {
     let bus_path = format!("/run/user/{uid}/bus");
     if !Path::new(&bus_path).exists() {
         return Ok(false);
@@ -343,8 +339,7 @@ mod tests {
         let gid = unsafe { libc::getgid() };
         let bin = Path::new("/usr/local/bin/rusty-vpnclient");
 
-        let (desktop_path, icon_path) =
-            install_desktop_entry_for(&home, uid, gid, bin).unwrap();
+        let (desktop_path, icon_path) = install_desktop_entry_for(&home, uid, gid, bin).unwrap();
         assert!(desktop_path.exists());
         assert!(icon_path.exists());
         assert!(fs::read_to_string(&desktop_path)

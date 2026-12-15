@@ -78,7 +78,10 @@ pub fn parse_vpn_xml(xml: &str) -> Result<VpnXmlConfig> {
                 current_tag = None;
             }
             Ok(Event::Eof) => break,
-            Err(e) => bail!("XML parse error at position {}: {e}", reader.error_position()),
+            Err(e) => bail!(
+                "XML parse error at position {}: {e}",
+                reader.error_position()
+            ),
             _ => {}
         }
         buf.clear();
@@ -98,7 +101,10 @@ fn handle_element_attrs(
     for a in e.attributes() {
         let a = a.context("invalid XML attribute")?;
         let k = String::from_utf8_lossy(a.key.as_ref()).to_string();
-        let v = a.unescape_value().context("invalid XML attr value")?.to_string();
+        let v = a
+            .unescape_value()
+            .context("invalid XML attr value")?
+            .to_string();
         attrs.push((k, v));
     }
 
@@ -231,7 +237,10 @@ mod tests {
 
     #[test]
     fn test_netmask_to_prefix_rejects_non_contiguous() {
-        assert_eq!(netmask_to_prefix(Ipv4Addr::new(255, 255, 240, 0)).unwrap(), 20);
+        assert_eq!(
+            netmask_to_prefix(Ipv4Addr::new(255, 255, 240, 0)).unwrap(),
+            20
+        );
         assert_eq!(netmask_to_prefix(Ipv4Addr::new(0, 0, 0, 0)).unwrap(), 0);
         assert!(netmask_to_prefix(Ipv4Addr::new(255, 0, 255, 0)).is_err());
     }

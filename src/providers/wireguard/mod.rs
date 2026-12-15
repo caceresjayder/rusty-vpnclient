@@ -122,9 +122,9 @@ impl WireGuardSession {
             .context("failed setting WireGuard UDP socket non-blocking")?;
         let udp = UdpSocket::from_std(std_sock)
             .context("failed registering WireGuard UDP socket with tokio")?;
-        udp.connect(resolved_addr)
-            .await
-            .with_context(|| format!("failed connecting WireGuard UDP socket to {resolved_addr}"))?;
+        udp.connect(resolved_addr).await.with_context(|| {
+            format!("failed connecting WireGuard UDP socket to {resolved_addr}")
+        })?;
 
         let keepalive = ctx.profile.wireguard.persistent_keepalive.or(Some(25));
         let rand_idx: u32 = rand::random();
@@ -149,7 +149,9 @@ impl WireGuardSession {
             TunnResult::Err(e) => {
                 bail!("WireGuard handshake init error: {e:?}");
             }
-            TunnResult::Done | TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {}
+            TunnResult::Done
+            | TunnResult::WriteToTunnelV4(_, _)
+            | TunnResult::WriteToTunnelV6(_, _) => {}
         }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

@@ -256,7 +256,9 @@ pub async fn read_http_response(stream: &mut TlsStream<TcpStream>) -> Result<Htt
 
 /// Reads HTTP response headers only without consuming stream bytes beyond header terminator,
 /// leaving the remainder of `stream` ready for binary tunnel framing (CSTP / F5 / GP).
-pub async fn read_http_upgrade_headers(stream: &mut TlsStream<TcpStream>) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+pub async fn read_http_upgrade_headers(
+    stream: &mut TlsStream<TcpStream>,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(2048);
     let mut byte = [0u8; 1];
     loop {
@@ -294,10 +296,7 @@ pub async fn read_http_upgrade_headers(stream: &mut TlsStream<TcpStream>) -> Res
     Ok((status, headers, Vec::new()))
 }
 
-async fn read_chunked_body(
-    stream: &mut TlsStream<TcpStream>,
-    mut raw: Vec<u8>,
-) -> Result<Vec<u8>> {
+async fn read_chunked_body(stream: &mut TlsStream<TcpStream>, mut raw: Vec<u8>) -> Result<Vec<u8>> {
     let mut tmp = [0u8; 2048];
     let mut decoded = Vec::new();
     let mut cursor = 0usize;

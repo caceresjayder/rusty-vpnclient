@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a bug or connection issue in Rusty VPNClient
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thanks for reporting an issue! Please ensure all passwords, WireGuard keys, cookies,
+        internal hostnames, and personal IP addresses are redacted before submitting.
+  - type: dropdown
+    id: provider
+    attributes:
+      label: VPN Provider
+      options:
+        - FortiGate SSL-VPN (fortinet)
+        - WireGuard (wireguard)
+        - Cisco AnyConnect (anyconnect)
+        - Palo Alto GlobalProtect (globalprotect)
+        - F5 BIG-IP APM (f5)
+        - Other / General
+    validations:
+      required: true
+  - type: dropdown
+    id: routing_mode
+    attributes:
+      label: Routing Scope
+      options:
+        - Selected apps only (per-app cgroup v2)
+        - Mapped VPN subnets (mapped_cidrs)
+        - Entire PC (route_all_host)
+        - N/A
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Linux Distribution, Kernel & Desktop Environment
+      placeholder: "e.g. Ubuntu 24.04, kernel 6.8, GNOME Wayland"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Rusty VPNClient Version
+      placeholder: "e.g. v0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce & Expected vs Actual Behavior
+      placeholder: "1. Configure profile...\n2. Click Connect...\nExpected: ...\nActual: ..."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs (`rusty-vpnclient status` or `journalctl -u rusty-vpnclient`)
+      render: text
+      placeholder: "Paste sanitized logs here (redact passwords, keys, cookies, and corporate IPs)."
+  - type: checkboxes
+    id: sanitized_confirm
+    attributes:
+      label: Security & Privacy Confirmation
+      options:
+        - label: I confirm passwords, WireGuard keys, cookies, and sensitive corporate IPs have been removed.
+          required: true

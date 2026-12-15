@@ -24,7 +24,10 @@ pub struct CstpFrame {
 
 pub fn encode_cstp_frame(pkt_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > MAX_CSTP_PAYLOAD {
-        bail!("CSTP payload too large ({} > {MAX_CSTP_PAYLOAD})", payload.len());
+        bail!(
+            "CSTP payload too large ({} > {MAX_CSTP_PAYLOAD})",
+            payload.len()
+        );
     }
     let len = payload.len() as u16;
     let mut out = Vec::with_capacity(CSTP_HEADER_LEN + payload.len());
@@ -156,8 +159,12 @@ mod tests {
     async fn test_cstp_frame_roundtrip_and_headers() {
         let (mut client, mut server) = duplex(1024);
         let pkt = vec![0x45, 0x00, 0x00, 0x14, 1, 2, 3, 4];
-        write_cstp_frame(&mut client, CSTP_DATA, &pkt).await.unwrap();
-        write_cstp_frame(&mut client, CSTP_DPD_REQ, &[]).await.unwrap();
+        write_cstp_frame(&mut client, CSTP_DATA, &pkt)
+            .await
+            .unwrap();
+        write_cstp_frame(&mut client, CSTP_DPD_REQ, &[])
+            .await
+            .unwrap();
 
         let f1 = read_cstp_frame(&mut server).await.unwrap();
         assert_eq!(f1.pkt_type, CSTP_DATA);
@@ -170,7 +177,10 @@ mod tests {
         let hdrs = vec![
             ("X-CSTP-Address".into(), "10.50.0.10".into()),
             ("X-CSTP-DNS".into(), "10.50.0.1".into()),
-            ("X-CSTP-Split-Include".into(), "10.50.0.0/255.255.0.0".into()),
+            (
+                "X-CSTP-Split-Include".into(),
+                "10.50.0.0/255.255.0.0".into(),
+            ),
             ("X-CSTP-MTU".into(), "1300".into()),
             ("X-CSTP-DPD".into(), "30".into()),
             ("X-CSTP-Default-Domain".into(), "corp.local".into()),

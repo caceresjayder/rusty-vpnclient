@@ -17,10 +17,7 @@ pub struct GpLoginTokens {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpLoginOutcome {
     Authenticated(GpLoginTokens),
-    Challenge {
-        prompt: String,
-        input_field: String,
-    },
+    Challenge { prompt: String, input_field: String },
 }
 
 #[derive(Debug, Clone, Default)]
