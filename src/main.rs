@@ -14,7 +14,9 @@ use rusty_vpnclient::config::{
     DEFAULT_WG_MTU,
 };
 use rusty_vpnclient::daemon::{run_daemon, DaemonRunOptions};
-use rusty_vpnclient::ipc::{send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo};
+use rusty_vpnclient::ipc::{
+    send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo,
+};
 use rusty_vpnclient::net::cgroup::pid_cgroup_path;
 use rusty_vpnclient::net::cleanup_stale;
 use rusty_vpnclient::providers::wireguard::config_parser::{
@@ -477,12 +479,7 @@ fn main() -> Result<()> {
             None => default_user_config_path()?,
         };
         let rt = Arc::new(tokio::runtime::Runtime::new()?);
-        return run_ui(
-            rt,
-            cfg_path,
-            cli.profile.clone(),
-            args.tab.map(Into::into),
-        );
+        return run_ui(rt, cfg_path, cli.profile.clone(), args.tab.map(Into::into));
     }
 
     if matches!(cli.command, Commands::InstallDesktop) {
@@ -725,7 +722,10 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
             if let Some(mtu) = args.mtu {
                 prof.mtu = mtu;
-            } else if prof.provider == VpnProvider::WireGuard && args.wg_conf.is_none() && prof.mtu == 1354 {
+            } else if prof.provider == VpnProvider::WireGuard
+                && args.wg_conf.is_none()
+                && prof.mtu == 1354
+            {
                 prof.mtu = DEFAULT_WG_MTU;
             }
 

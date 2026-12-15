@@ -16,7 +16,10 @@ use rusty_vpnclient::systemd::render_systemd_unit;
 
 #[tokio::test]
 async fn test_persistent_ipc_daemon_lifecycle() {
-    let dir = std::env::temp_dir().join(format!("rusty-vpnclient-service-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "rusty-vpnclient-service-test-{}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).unwrap();
     let sock_path = dir.join("control.sock");
 
@@ -25,11 +28,22 @@ async fn test_persistent_ipc_daemon_lifecycle() {
     let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mgr = Arc::new(ServiceManager::new(my_uid, my_gid, shutdown_tx.clone(), false));
-    let srv = tokio::spawn(run_service_ipc_loop(listener, Arc::clone(&mgr), shutdown_rx));
+    let mgr = Arc::new(ServiceManager::new(
+        my_uid,
+        my_gid,
+        shutdown_tx.clone(),
+        false,
+    ));
+    let srv = tokio::spawn(run_service_ipc_loop(
+        listener,
+        Arc::clone(&mgr),
+        shutdown_rx,
+    ));
 
     // Ping -> Pong { persistent: true }
-    let pong = send_ipc_request(&sock_path, &IpcRequest::Ping).await.unwrap();
+    let pong = send_ipc_request(&sock_path, &IpcRequest::Ping)
+        .await
+        .unwrap();
     assert!(matches!(pong, IpcResponse::Pong { persistent: true }));
 
     // Initial DaemonState -> Idle

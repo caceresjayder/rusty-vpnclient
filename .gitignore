@@ -1,5 +1,14 @@
 /target
+dist/
 **/*.rs.bk
 *.swp
+*~
 .DS_Store
 .env
+.env.*
+*.ovpn
+*.wg.conf
+*.pem
+*.key
+.vscode/
+.idea/

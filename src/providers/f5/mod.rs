@@ -171,10 +171,7 @@ impl F5Session {
         .context("F5 failed fetching /vdesk/vpn/index.php3")?;
 
         if cfg_resp.status >= 400 {
-            bail!(
-                "F5 /vdesk/vpn/index.php3 returned HTTP {}",
-                cfg_resp.status
-            );
+            bail!("F5 /vdesk/vpn/index.php3 returned HTTP {}", cfg_resp.status);
         }
 
         let f5_xml = xml::parse_f5_vpn_xml(&String::from_utf8_lossy(&cfg_resp.body))?;
@@ -185,13 +182,9 @@ impl F5Session {
         };
         let framing_param = if f5_xml.hdlc_framing { "yes" } else { "no" };
 
-        let mut stream = connect_tls_addr_marked(
-            resolved_addr,
-            &ctx.host,
-            &ctx.tls_mode,
-            ctx.bypass_mark,
-        )
-        .await?;
+        let mut stream =
+            connect_tls_addr_marked(resolved_addr, &ctx.host, &ctx.tls_mode, ctx.bypass_mark)
+                .await?;
 
         let myvpn_path = format!(
             "/myvpn?sess={}&hdlc_framing={framing_param}&ipv4=1&ipv6=0&Z=none&hostname=rusty-vpnclient",
@@ -403,7 +396,8 @@ impl F5Session {
                                 for f in frames {
                                     let _ = out_tx_r.send(f).await;
                                 }
-                                let _ = drop_r.send("F5 gateway sent PPP Terminate-Request".to_string());
+                                let _ = drop_r
+                                    .send("F5 gateway sent PPP Terminate-Request".to_string());
                                 break;
                             }
                             Ok(PppOutcome::None) => {}
@@ -462,7 +456,8 @@ impl F5Session {
                     (missed, frame)
                 };
                 if missed >= 3 {
-                    let _ = drop_k.send("F5 LCP keepalive timed out (3 missed replies)".to_string());
+                    let _ =
+                        drop_k.send("F5 LCP keepalive timed out (3 missed replies)".to_string());
                     break;
                 }
                 if out_tx_k.send(echo_frame).await.is_err() {

@@ -121,11 +121,9 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     }
 
     opts.profile.validate()?;
-    let raw_host = opts
-        .profile
-        .host
-        .as_deref()
-        .context("VPN gateway host is required (pass gateway argument, --host, or set in config.toml)")?;
+    let raw_host = opts.profile.host.as_deref().context(
+        "VPN gateway host is required (pass gateway argument, --host, or set in config.toml)",
+    )?;
     let (host, port) = parse_host_port(raw_host, opts.profile.port)?;
     let host_header = if port == 443 {
         host.clone()
@@ -224,7 +222,12 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
             None,
         )
     } else {
-        let user = match opts.profile.username.clone().filter(|u| !u.trim().is_empty()) {
+        let user = match opts
+            .profile
+            .username
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+        {
             Some(u) => u,
             None => {
                 if ui_bridge {
@@ -372,7 +375,11 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         local_ip: tunnel_cfg.local_ip.to_string(),
         peer_ip: tunnel_cfg.peer_ip.to_string(),
         mtu: tunnel_cfg.mtu,
-        dns_servers: tunnel_cfg.dns_servers.iter().map(ToString::to_string).collect(),
+        dns_servers: tunnel_cfg
+            .dns_servers
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         dns_port: net_guard.dns_port,
         mode: mode_label.clone(),
         route_all_host: opts.profile.route_all_host,
@@ -393,7 +400,11 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
             local_ip: tunnel_cfg.local_ip.to_string(),
             peer_ip: tunnel_cfg.peer_ip.to_string(),
             mtu: tunnel_cfg.mtu,
-            dns_servers: tunnel_cfg.dns_servers.iter().map(ToString::to_string).collect(),
+            dns_servers: tunnel_cfg
+                .dns_servers
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             dns_port: net_guard.dns_port,
             cgroup: opts.profile.cgroup.clone(),
             mode: mode_label.clone(),
@@ -415,9 +426,8 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     let (pump_disc_tx, mut pump_disc_rx) = watch::channel(false);
     let tun_c = Arc::clone(&tun);
     let metrics_c = Arc::clone(&metrics);
-    let mut pump_task = tokio::spawn(async move {
-        session.pump(tun_c, metrics_c, &mut pump_disc_rx).await
-    });
+    let mut pump_task =
+        tokio::spawn(async move { session.pump(tun_c, metrics_c, &mut pump_disc_rx).await });
 
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

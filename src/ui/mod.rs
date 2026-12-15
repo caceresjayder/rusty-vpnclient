@@ -345,13 +345,14 @@ impl RustyVpnClientApp {
             .parse::<u32>()
             .map_err(|_| "Routing table must be a positive integer".to_string())?;
         let fw_s = self.draft_fwmark_str.trim();
-        self.draft.fwmark = if let Some(h) = fw_s.strip_prefix("0x").or_else(|| fw_s.strip_prefix("0X")) {
-            u32::from_str_radix(h, 16)
-                .map_err(|_| "Fwmark must be hex (e.g. 0x5650) or decimal".to_string())?
-        } else {
-            fw_s.parse::<u32>()
-                .map_err(|_| "Fwmark must be hex (e.g. 0x5650) or decimal".to_string())?
-        };
+        self.draft.fwmark =
+            if let Some(h) = fw_s.strip_prefix("0x").or_else(|| fw_s.strip_prefix("0X")) {
+                u32::from_str_radix(h, 16)
+                    .map_err(|_| "Fwmark must be hex (e.g. 0x5650) or decimal".to_string())?
+            } else {
+                fw_s.parse::<u32>()
+                    .map_err(|_| "Fwmark must be hex (e.g. 0x5650) or decimal".to_string())?
+            };
         self.draft.rule_prio = self
             .draft_prio_str
             .trim()
@@ -391,15 +392,14 @@ impl RustyVpnClientApp {
                 .filter(|s| !s.is_empty())
                 .collect();
             let ka_trimmed = self.draft_wg_keepalive_str.trim();
-            self.draft.wireguard.persistent_keepalive = if ka_trimmed.is_empty() {
-                None
-            } else {
-                Some(
-                    ka_trimmed
-                        .parse::<u16>()
-                        .map_err(|_| "Persistent keepalive must be an integer (seconds)".to_string())?,
-                )
-            };
+            self.draft.wireguard.persistent_keepalive =
+                if ka_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(ka_trimmed.parse::<u16>().map_err(|_| {
+                        "Persistent keepalive must be an integer (seconds)".to_string()
+                    })?)
+                };
         }
 
         self.draft.validate().map_err(|e| format!("{e:#}"))?;
@@ -428,7 +428,8 @@ impl RustyVpnClientApp {
                         .filter(|p| self.app_config.profiles.contains_key(p))
                         .or_else(|| self.app_config.default_profile.clone())
                         .or_else(|| {
-                            let mut keys: Vec<_> = self.app_config.profiles.keys().cloned().collect();
+                            let mut keys: Vec<_> =
+                                self.app_config.profiles.keys().cloned().collect();
                             keys.sort();
                             keys.into_iter().next()
                         });
@@ -447,7 +448,9 @@ impl RustyVpnClientApp {
                     has_wg_psk,
                     message,
                 } => {
-                    self.app_config.profiles.insert(name.clone(), self.draft.clone());
+                    self.app_config
+                        .profiles
+                        .insert(name.clone(), self.draft.clone());
                     if self.set_as_default || self.app_config.default_profile.is_none() {
                         self.app_config.default_profile = Some(name.clone());
                     }
@@ -693,12 +696,12 @@ impl RustyVpnClientApp {
         } else {
             SecretAction::KeepExisting
         };
-        let wg_private_key_action =
-            if !self.draft_wg_private_key.is_empty() && self.remember_secret {
-                SecretAction::Save(self.draft_wg_private_key.trim().to_string())
-            } else {
-                SecretAction::KeepExisting
-            };
+        let wg_private_key_action = if !self.draft_wg_private_key.is_empty() && self.remember_secret
+        {
+            SecretAction::Save(self.draft_wg_private_key.trim().to_string())
+        } else {
+            SecretAction::KeepExisting
+        };
         let wg_preshared_key_action =
             if !self.draft_wg_preshared_key.is_empty() && self.remember_secret {
                 SecretAction::Save(self.draft_wg_preshared_key.trim().to_string())
@@ -1023,7 +1026,10 @@ impl eframe::App for RustyVpnClientApp {
                         });
                     }
                     ui.separator();
-                    let can_delete = self.app_config.profiles.contains_key(&self.selected_profile);
+                    let can_delete = self
+                        .app_config
+                        .profiles
+                        .contains_key(&self.selected_profile);
                     if ui
                         .add_enabled(can_delete, egui::Button::new("Delete Selected Profile"))
                         .clicked()
@@ -2013,7 +2019,10 @@ impl RustyVpnClientApp {
                         ));
                         ui.end_row();
                         ui.label("Cgroup / Processes:");
-                        ui.label(format!("/sys/fs/cgroup/{} ({} procs)", s.cgroup, s.proc_count));
+                        ui.label(format!(
+                            "/sys/fs/cgroup/{} ({} procs)",
+                            s.cgroup, s.proc_count
+                        ));
                         ui.end_row();
                         ui.label("Uptime / Reconnects:");
                         ui.label(format!(
@@ -2024,7 +2033,12 @@ impl RustyVpnClientApp {
                         ui.label("Traffic:");
                         ui.label(format!(
                             "TX {} B ({} pkts, {:.1} KB/s) | RX {} B ({} pkts, {:.1} KB/s)",
-                            s.tx_bytes, s.tx_packets, self.tx_kbps, s.rx_bytes, s.rx_packets, self.rx_kbps
+                            s.tx_bytes,
+                            s.tx_packets,
+                            self.tx_kbps,
+                            s.rx_bytes,
+                            s.rx_packets,
+                            self.rx_kbps
                         ));
                         ui.end_row();
                     });
@@ -2059,10 +2073,16 @@ impl RustyVpnClientApp {
                     profile: self.draft.clone(),
                 });
             }
-            if ui.button("Install / Update App (Daemon + UI + Tray)").clicked() {
+            if ui
+                .button("Install / Update App (Daemon + UI + Tray)")
+                .clicked()
+            {
                 self.controller.send(UiCommand::InstallDaemon);
             }
-            if ui.button("Install Desktop App Launcher (.desktop)").clicked() {
+            if ui
+                .button("Install Desktop App Launcher (.desktop)")
+                .clicked()
+            {
                 self.controller.send(UiCommand::InstallDesktop);
             }
         });
@@ -2077,7 +2097,8 @@ impl RustyVpnClientApp {
                 .changed()
             {
                 self.tray_autostart_enabled = autostart;
-                self.controller.send(UiCommand::ToggleTrayAutostart(autostart));
+                self.controller
+                    .send(UiCommand::ToggleTrayAutostart(autostart));
             }
         });
 

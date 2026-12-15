@@ -208,11 +208,7 @@ impl NetGuard {
         if let Some(h) = self.dns_handle.take() {
             h.shutdown();
         }
-        teardown_routing(
-            self.params.table_id,
-            self.params.fwmark,
-            &self.params.iface,
-        );
+        teardown_routing(self.params.table_id, self.params.fwmark, &self.params.iface);
         let _ = cgroup::remove_cgroup(
             &self.params.cgroup,
             self.params.fallback_cgroup.as_deref(),

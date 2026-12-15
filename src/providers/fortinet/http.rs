@@ -48,11 +48,7 @@ pub fn build_login_step1_body(creds: &Credentials) -> String {
     )
 }
 
-pub fn build_login_step2_body(
-    creds: &Credentials,
-    chal: &OtpChallenge,
-    code: &str,
-) -> String {
+pub fn build_login_step2_body(creds: &Credentials, chal: &OtpChallenge, code: &str) -> String {
     let realm = creds.realm.as_deref().unwrap_or("");
     // Keep `magic` as the final parameter for FortiGate push/token workflows
     format!(
@@ -216,7 +212,10 @@ pub async fn login_step2_otp(
     .await?;
 
     if resp.status >= 400 {
-        bail!("FortiGate 2FA /remote/logincheck returned HTTP {}", resp.status);
+        bail!(
+            "FortiGate 2FA /remote/logincheck returned HTTP {}",
+            resp.status
+        );
     }
 
     let resp_cookies = resp.set_cookies();
@@ -272,7 +271,10 @@ pub async fn fetch_vpn_xml(
         );
     }
     if resp.status >= 400 {
-        bail!("FortiGate /remote/fortisslvpn_xml returned HTTP {}", resp.status);
+        bail!(
+            "FortiGate /remote/fortisslvpn_xml returned HTTP {}",
+            resp.status
+        );
     }
 
     let xml_str = String::from_utf8_lossy(&resp.body);
@@ -287,8 +289,7 @@ pub async fn open_tunnel_stream(
     cookie: &str,
     bypass_mark: Option<u32>,
 ) -> Result<TlsStream<TcpStream>> {
-    let mut stream =
-        connect_tls_addr_marked(resolved_addr, host, tls_mode, bypass_mark).await?;
+    let mut stream = connect_tls_addr_marked(resolved_addr, host, tls_mode, bypass_mark).await?;
     let req = format!(
         "GET /remote/sslvpn-tunnel HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -387,6 +388,9 @@ mod tests {
             ("OTHER".into(), "foo".into()),
             ("SVPNCOOKIE".into(), "abc123token".into()),
         ];
-        assert_eq!(extract_svpn_cookie(&cookies).as_deref(), Some("abc123token"));
+        assert_eq!(
+            extract_svpn_cookie(&cookies).as_deref(),
+            Some("abc123token")
+        );
     }
 }

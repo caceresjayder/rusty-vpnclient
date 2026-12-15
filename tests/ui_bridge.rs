@@ -109,12 +109,18 @@ fn test_save_config_never_writes_passwords_and_persists_apps() {
     save_config(&path, &cfg).unwrap();
     let raw = fs::read_to_string(&path).unwrap();
     assert!(!raw.contains("do-not-save-me"));
-    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 
     let reloaded = load_config(&path).unwrap();
     assert_eq!(reloaded.saved_apps.len(), 1);
     assert_eq!(reloaded.saved_apps[0].name, "Firefox VPN");
-    assert_eq!(reloaded.profiles["corp"].provider, VpnProvider::GlobalProtect);
+    assert_eq!(
+        reloaded.profiles["corp"].provider,
+        VpnProvider::GlobalProtect
+    );
     assert!(reloaded.profiles["corp"].route_all_host);
     assert_eq!(reloaded.profiles["corp"].mapped_cidrs, vec!["10.10.0.0/16"]);
     assert!(reloaded.profiles["corp"].password.is_none());
@@ -125,10 +131,15 @@ fn test_save_config_never_writes_passwords_and_persists_apps() {
 #[test]
 fn test_tls_fingerprint_extraction_and_command_splitting() {
     let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let err = format!("gateway TLS certificate verification failed; retry with --trusted-cert {fp}");
-    assert_eq!(extract_untrusted_cert_fingerprint(&err).as_deref(), Some(fp));
+    let err =
+        format!("gateway TLS certificate verification failed; retry with --trusted-cert {fp}");
+    assert_eq!(
+        extract_untrusted_cert_fingerprint(&err).as_deref(),
+        Some(fp)
+    );
 
-    let argv = split_command_line(r#"google-chrome --user-data-dir="/tmp/my chrome" --incognito"#).unwrap();
+    let argv = split_command_line(r#"google-chrome --user-data-dir="/tmp/my chrome" --incognito"#)
+        .unwrap();
     assert_eq!(
         argv,
         vec![

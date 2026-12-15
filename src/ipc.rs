@@ -557,7 +557,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_roundtrip_and_so_peercred_auth() {
-        let dir = std::env::temp_dir().join(format!("rusty-vpnclient-ipc-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rusty-vpnclient-ipc-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let sock_path = dir.join("control.sock");
 
@@ -618,8 +619,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_rejects_unauthorized_uid() {
-        let dir =
-            std::env::temp_dir().join(format!("rusty-vpnclient-ipc-auth-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-vpnclient-ipc-auth-test-{}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).unwrap();
         let sock_path = dir.join("control.sock");
 

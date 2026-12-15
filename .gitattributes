@@ -1,0 +1,11 @@
+* text=auto eol=lf
+
+*.sh eol=lf
+*.rs eol=lf
+*.toml eol=lf
+*.yml eol=lf
+*.yaml eol=lf
+*.md eol=lf
+*.svg eol=lf
+
+*.png binary

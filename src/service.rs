@@ -379,7 +379,12 @@ async fn dispatch_service_request(
                     message: format!("{e:#}"),
                 };
             }
-            let raw_host = match profile.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let raw_host = match profile
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(h) => h.to_string(),
                 None => {
                     return IpcResponse::Error {
@@ -549,11 +554,12 @@ async fn dispatch_service_request(
             let phase = mgr.state.lock().await.phase.clone();
             if !matches!(
                 phase,
-                ConnectionPhase::Idle | ConnectionPhase::Error { .. } | ConnectionPhase::CertUntrusted { .. }
+                ConnectionPhase::Idle
+                    | ConnectionPhase::Error { .. }
+                    | ConnectionPhase::CertUntrusted { .. }
             ) {
                 return IpcResponse::Error {
-                    message: "disconnect the active VPN session before running cleanup"
-                        .to_string(),
+                    message: "disconnect the active VPN session before running cleanup".to_string(),
                 };
             }
             match cleanup_stale_network(&iface, &cgroup, table, fwmark, mgr.allowed_uid) {
@@ -1032,8 +1038,12 @@ mod tests {
         );
         assert!(!is_retryable_connect_error(&cert_err));
 
-        assert!(is_retryable_connect_error("TCP connect to vpn:443 timed out"));
-        assert!(is_retryable_connect_error("TLS tunnel closed: unexpected EOF"));
+        assert!(is_retryable_connect_error(
+            "TCP connect to vpn:443 timed out"
+        ));
+        assert!(is_retryable_connect_error(
+            "TLS tunnel closed: unexpected EOF"
+        ));
         assert!(is_retryable_connect_error("LCP keepalive timed out"));
 
         assert_eq!(reconnect_backoff_secs(1), 2);

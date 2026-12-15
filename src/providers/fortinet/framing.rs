@@ -11,7 +11,9 @@ pub const MAX_FRAME_PAYLOAD: usize = 4096;
 pub enum FrameError {
     #[error("gateway returned HTTP error instead of SSL-VPN binary stream:\n{0}")]
     GatewayHttpError(String),
-    #[error("received bad frame header from gateway: total={total}, magic=0x{magic:04x}, size={size}")]
+    #[error(
+        "received bad frame header from gateway: total={total}, magic=0x{magic:04x}, size={size}"
+    )]
     InvalidHeader { total: u16, magic: u16, size: u16 },
     #[error("outbound frame payload too large ({0} > {MAX_FRAME_PAYLOAD})")]
     PayloadTooLarge(usize),
@@ -58,11 +60,8 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     if hdr.starts_with(b"HTTP/") {
         let mut snippet = hdr.to_vec();
         let mut extra = [0u8; 2048];
-        if let Ok(Ok(n)) = tokio::time::timeout(
-            Duration::from_millis(250),
-            reader.read(&mut extra),
-        )
-        .await
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(250), reader.read(&mut extra)).await
         {
             snippet.extend_from_slice(&extra[..n]);
         }
@@ -138,7 +137,10 @@ mod tests {
     #[tokio::test]
     async fn test_rejects_bad_magic_header() {
         let (mut client, mut server) = duplex(1024);
-        server.write_all(&[0, 10, 0x12, 0x34, 0, 4, 1, 2, 3, 4]).await.unwrap();
+        server
+            .write_all(&[0, 10, 0x12, 0x34, 0, 4, 1, 2, 3, 4])
+            .await
+            .unwrap();
         let mut out = Vec::new();
         let err = read_frame(&mut client, &mut out).await.unwrap_err();
         assert!(matches!(err, FrameError::InvalidHeader { .. }));

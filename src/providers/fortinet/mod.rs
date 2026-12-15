@@ -195,7 +195,11 @@ impl FortiSession {
         };
 
         let mut dns_servers = Vec::new();
-        for ip in params.dns_servers.into_iter().chain(xml.dns_servers.iter().copied()) {
+        for ip in params
+            .dns_servers
+            .into_iter()
+            .chain(xml.dns_servers.iter().copied())
+        {
             if !ip.is_unspecified() && !dns_servers.contains(&ip) {
                 dns_servers.push(ip);
             }
@@ -310,7 +314,8 @@ impl FortiSession {
                                 for f in frames {
                                     let _ = out_tx_r.send(f).await;
                                 }
-                                let _ = drop_r.send("Gateway sent PPP Terminate-Request".to_string());
+                                let _ =
+                                    drop_r.send("Gateway sent PPP Terminate-Request".to_string());
                                 break;
                             }
                             Ok(PppOutcome::None) => {}

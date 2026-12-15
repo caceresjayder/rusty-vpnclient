@@ -26,11 +26,9 @@ use rusty_vpnclient::providers::tls::{ring_provider, TlsVerifyMode};
 use rusty_vpnclient::providers::{ConnectContext, SplitTunnelRoute, VpnSession};
 
 fn create_self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>, [u8; 32]) {
-    let cert = rcgen::generate_simple_self_signed(vec![
-        "127.0.0.1".to_string(),
-        "localhost".to_string(),
-    ])
-    .unwrap();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .unwrap();
     let der = cert.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
     let mut fp = [0u8; 32];
@@ -256,9 +254,11 @@ async fn test_anyconnect_e2e_xml_2fa_and_cstp_tunnel() {
                     let _ = tls.write_all(http.as_bytes()).await;
                     let _ = tls.shutdown().await;
                 } else if req_line.starts_with("CONNECT /CSCOSSLC/tunnel") {
-                    assert!(hdrs
-                        .iter()
-                        .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("ac-tok-777")));
+                    assert!(
+                        hdrs.iter()
+                            .any(|(k, v)| k.eq_ignore_ascii_case("cookie")
+                                && v.contains("ac-tok-777"))
+                    );
                     let resp_hdr = "HTTP/1.1 200 CONNECTED\r\n\
                         X-CSTP-Address: 10.55.0.22\r\n\
                         X-CSTP-DNS: 10.55.0.10\r\n\
@@ -288,7 +288,9 @@ async fn test_anyconnect_e2e_xml_2fa_and_cstp_tunnel() {
                     }
                 } else if req_line.starts_with("GET /+webvpn+/logout.html") {
                     sl.store(true, Ordering::SeqCst);
-                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
                     let _ = tls.shutdown().await;
                 }
             });
@@ -449,7 +451,9 @@ async fn test_globalprotect_e2e_portal_2fa_jnlp_and_framing() {
                         .unwrap();
                 } else if req_line.starts_with("POST /ssl-vpn/logout.esp") {
                     sl.store(true, Ordering::SeqCst);
-                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
                     let _ = tls.shutdown().await;
                 }
             });
@@ -548,7 +552,8 @@ async fn test_f5_e2e_login_xml_and_ppp_tunnel() {
                         .await;
                     let _ = tls.shutdown().await;
                 } else if req_line.starts_with("GET /vdesk/vpn/index.php3") {
-                    assert!(hdrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("MRHSession=f5-sess-321")));
+                    assert!(hdrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie")
+                        && v.contains("MRHSession=f5-sess-321")));
                     let xml = r#"<favorites><favorite><object>
 <DNS>10.99.0.5</DNS>
 <DNSSuffix>f5.internal</DNSSuffix>
@@ -564,9 +569,7 @@ async fn test_f5_e2e_login_xml_and_ppp_tunnel() {
                     let _ = tls.write_all(http.as_bytes()).await;
                     let _ = tls.shutdown().await;
                 } else if req_line.starts_with("GET /myvpn") {
-                    let _ = tls
-                        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
-                        .await;
+                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
                     let _ = tls.flush().await;
 
                     let mode = F5FramingMode::LengthPrefixed;
@@ -603,7 +606,9 @@ async fn test_f5_e2e_login_xml_and_ppp_tunnel() {
                         .unwrap();
                 } else if req_line.starts_with("GET /vdesk/hangup.php3") {
                     sh.store(true, Ordering::SeqCst);
-                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
                     let _ = tls.shutdown().await;
                 }
             });

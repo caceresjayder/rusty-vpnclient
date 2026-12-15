@@ -80,8 +80,8 @@ TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT INT TERM HUP
 
 log "Downloading ${TARBALL} (${VERSION}) from ${REPO}..."
-curl -fsSL "${BASE_URL}/${TARBALL}" -o "${TMPDIR}/${TARBALL}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
+curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${TARBALL}" -o "${TMPDIR}/${TARBALL}"
+curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
 
 verify_sha256 "${TMPDIR}/SHA256SUMS.txt" "$TARBALL" "${TMPDIR}/${TARBALL}"
 

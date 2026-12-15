@@ -148,13 +148,9 @@ impl AnyConnectSession {
             }
         };
 
-        let mut stream = connect_tls_addr_marked(
-            resolved_addr,
-            &ctx.host,
-            &ctx.tls_mode,
-            ctx.bypass_mark,
-        )
-        .await?;
+        let mut stream =
+            connect_tls_addr_marked(resolved_addr, &ctx.host, &ctx.tls_mode, ctx.bypass_mark)
+                .await?;
 
         let connect_req = format!(
             "CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\n\
@@ -270,9 +266,10 @@ impl AnyConnectSession {
                                         warn!("TUN write failed: {e}");
                                     } else {
                                         metrics_r.rx_packets.fetch_add(1, Ordering::Relaxed);
-                                        metrics_r
-                                            .rx_bytes
-                                            .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+                                        metrics_r.rx_bytes.fetch_add(
+                                            frame.payload.len() as u64,
+                                            Ordering::Relaxed,
+                                        );
                                     }
                                 }
                             }
@@ -310,7 +307,11 @@ impl AnyConnectSession {
                         }
                         metrics_t.tx_packets.fetch_add(1, Ordering::Relaxed);
                         metrics_t.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        if out_tx_tun.send((cstp::CSTP_DATA, buf[..n].to_vec())).await.is_err() {
+                        if out_tx_tun
+                            .send((cstp::CSTP_DATA, buf[..n].to_vec()))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -336,7 +337,11 @@ impl AnyConnectSession {
                     let _ = drop_k.send("AnyConnect DPD timed out (3 missed replies)".to_string());
                     break;
                 }
-                if out_tx_k.send((cstp::CSTP_DPD_REQ, Vec::new())).await.is_err() {
+                if out_tx_k
+                    .send((cstp::CSTP_DPD_REQ, Vec::new()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }

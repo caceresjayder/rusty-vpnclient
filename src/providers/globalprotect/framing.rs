@@ -16,7 +16,10 @@ pub struct GpFrame {
 
 pub fn encode_gp_frame(ethertype: u16, payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > MAX_GP_PAYLOAD {
-        bail!("GlobalProtect payload too large ({} > {MAX_GP_PAYLOAD})", payload.len());
+        bail!(
+            "GlobalProtect payload too large ({} > {MAX_GP_PAYLOAD})",
+            payload.len()
+        );
     }
     let len = payload.len() as u16;
     let mut out = Vec::with_capacity(GP_HEADER_LEN + payload.len());
@@ -69,9 +72,7 @@ pub async fn consume_start_tunnel_preamble<R: AsyncRead + Unpin>(reader: &mut R)
             return Ok(());
         }
         if seen.len() > 8192 {
-            bail!(
-                "GlobalProtect /ssl-tunnel-connect.sslvpn did not return START_TUNNEL preamble"
-            );
+            bail!("GlobalProtect /ssl-tunnel-connect.sslvpn did not return START_TUNNEL preamble");
         }
     }
 }

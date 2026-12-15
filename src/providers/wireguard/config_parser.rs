@@ -77,7 +77,10 @@ pub fn parse_wireguard_conf(text: &str) -> Result<ParsedWireGuardConf> {
                     }
                     section = Section::Peer;
                 }
-                other => bail!("unknown section '[{other}]' in WireGuard config (line {})", line_no + 1),
+                other => bail!(
+                    "unknown section '[{other}]' in WireGuard config (line {})",
+                    line_no + 1
+                ),
             }
             continue;
         }
@@ -161,7 +164,10 @@ pub fn parse_wireguard_conf(text: &str) -> Result<ParsedWireGuardConf> {
                 _ => {}
             },
             Section::None => {
-                bail!("key '{key}' appears before any [Interface] section (line {})", line_no + 1);
+                bail!(
+                    "key '{key}' appears before any [Interface] section (line {})",
+                    line_no + 1
+                );
             }
         }
     }

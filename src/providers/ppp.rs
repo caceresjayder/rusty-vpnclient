@@ -187,7 +187,12 @@ impl PppEngine {
 
     pub fn build_terminate_request(&mut self) -> Vec<u8> {
         self.lcp_id = self.lcp_id.wrapping_add(1);
-        encode_ppp_control(PPP_LCP, CODE_TERM_REQ, self.lcp_id, b"rusty-vpnclient shutdown")
+        encode_ppp_control(
+            PPP_LCP,
+            CODE_TERM_REQ,
+            self.lcp_id,
+            b"rusty-vpnclient shutdown",
+        )
     }
 
     pub fn encode_ip_packet(pkt: &[u8]) -> Vec<u8> {
@@ -453,7 +458,10 @@ impl PppEngine {
             };
             self.phase = Phase::Up;
             self.params = Some(params.clone());
-            return Ok(PppOutcome::Up { frames: out, params });
+            return Ok(PppOutcome::Up {
+                frames: out,
+                params,
+            });
         }
 
         if out.is_empty() {
@@ -581,12 +589,8 @@ mod tests {
         assert_eq!(code, CODE_CONF_REQ);
 
         // 1. Peer sends LCP Conf-Req with MRU(1354) + PFC(7) + ACFC(8)
-        let peer_lcp_bad = encode_ppp_control(
-            PPP_LCP,
-            CODE_CONF_REQ,
-            10,
-            &[1, 4, 0x05, 0x4a, 7, 2, 8, 2],
-        );
+        let peer_lcp_bad =
+            encode_ppp_control(PPP_LCP, CODE_CONF_REQ, 10, &[1, 4, 0x05, 0x4a, 7, 2, 8, 2]);
         let PppOutcome::Send(replies) = engine.handle_frame(&peer_lcp_bad).unwrap() else {
             panic!("expected Conf-Reject");
         };
@@ -682,7 +686,12 @@ mod tests {
         }
 
         // 10. LCP Echo-Request -> Echo-Reply
-        let echo_req = encode_ppp_control(PPP_LCP, CODE_ECHO_REQ, 77, &[0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb]);
+        let echo_req = encode_ppp_control(
+            PPP_LCP,
+            CODE_ECHO_REQ,
+            77,
+            &[0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb],
+        );
         let PppOutcome::Send(echo_rep) = engine.handle_frame(&echo_req).unwrap() else {
             panic!("expected Echo-Reply");
         };

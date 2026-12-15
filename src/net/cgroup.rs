@@ -217,7 +217,9 @@ pub fn resolve_detach_target_procs(preferred_rel: Option<&str>, fallback_uid: u3
         return user_slice;
     }
 
-    let root_user_slice = Path::new(CGROUP_ROOT).join("user.slice").join("cgroup.procs");
+    let root_user_slice = Path::new(CGROUP_ROOT)
+        .join("user.slice")
+        .join("cgroup.procs");
     if root_user_slice.exists() {
         return root_user_slice;
     }

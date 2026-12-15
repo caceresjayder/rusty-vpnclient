@@ -132,7 +132,8 @@ impl GlobalProtectSession {
                     Duration::from_secs(20),
                 )
                 .await?;
-                let gateways = xml::parse_gp_portal_gateways(&String::from_utf8_lossy(&p_resp.body));
+                let gateways =
+                    xml::parse_gp_portal_gateways(&String::from_utf8_lossy(&p_resp.body));
                 let gw = gateways
                     .into_iter()
                     .next()
@@ -163,13 +164,19 @@ impl GlobalProtectSession {
             };
 
             if login_resp.status >= 400 {
-                bail!("GlobalProtect /ssl-vpn/login.esp returned HTTP {}", login_resp.status);
+                bail!(
+                    "GlobalProtect /ssl-vpn/login.esp returned HTTP {}",
+                    login_resp.status
+                );
             }
 
             let text = String::from_utf8_lossy(&login_resp.body);
             match xml::parse_gp_login_response(&text)? {
                 xml::GpLoginOutcome::Authenticated(t) => t,
-                xml::GpLoginOutcome::Challenge { prompt, input_field } => {
+                xml::GpLoginOutcome::Challenge {
+                    prompt,
+                    input_field,
+                } => {
                     let code = otp_provider(AuthChallenge {
                         prompt,
                         tokeninfo: String::new(),
@@ -202,7 +209,8 @@ impl GlobalProtectSession {
                         Duration::from_secs(90),
                     )
                     .await?;
-                    match xml::parse_gp_login_response(&String::from_utf8_lossy(&step2_resp.body))? {
+                    match xml::parse_gp_login_response(&String::from_utf8_lossy(&step2_resp.body))?
+                    {
                         xml::GpLoginOutcome::Authenticated(t) => t,
                         xml::GpLoginOutcome::Challenge { prompt, .. } => {
                             bail!("GlobalProtect 2FA failed: {prompt}");
@@ -247,25 +255,26 @@ impl GlobalProtectSession {
         .context("GlobalProtect /ssl-vpn/getconfig.esp failed")?;
 
         if cfg_resp.status >= 400 {
-            bail!("GlobalProtect /ssl-vpn/getconfig.esp returned HTTP {}", cfg_resp.status);
+            bail!(
+                "GlobalProtect /ssl-vpn/getconfig.esp returned HTTP {}",
+                cfg_resp.status
+            );
         }
 
         let gp_cfg = xml::parse_gp_getconfig_xml(&String::from_utf8_lossy(&cfg_resp.body))?;
         let local_ip = gp_cfg
             .assigned_ip
             .context("GlobalProtect getconfig.esp response missing <ip-address>")?;
-        let peer_ip = gp_cfg.gw_address.unwrap_or_else(|| match resolved_addr.ip() {
-            IpAddr::V4(ip) => ip,
-            IpAddr::V6(_) => local_ip,
-        });
+        let peer_ip = gp_cfg
+            .gw_address
+            .unwrap_or_else(|| match resolved_addr.ip() {
+                IpAddr::V4(ip) => ip,
+                IpAddr::V6(_) => local_ip,
+            });
 
-        let mut stream = connect_tls_addr_marked(
-            resolved_addr,
-            &active_host,
-            &ctx.tls_mode,
-            ctx.bypass_mark,
-        )
-        .await?;
+        let mut stream =
+            connect_tls_addr_marked(resolved_addr, &active_host, &ctx.tls_mode, ctx.bypass_mark)
+                .await?;
 
         let tunnel_path = format!(
             "/ssl-tunnel-connect.sslvpn?user={}&authcookie={}",

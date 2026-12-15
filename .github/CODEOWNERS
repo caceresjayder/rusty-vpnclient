@@ -1,0 +1,12 @@
+# Default code owner
+* @caceresjayder
+
+# CI/CD, supply chain, and installer
+/.github/ @caceresjayder
+/install.sh @caceresjayder
+
+# Security-critical networking, IPC privilege boundaries, keyring, and protocol engines
+/src/net/ @caceresjayder
+/src/ipc.rs @caceresjayder
+/src/keyring.rs @caceresjayder
+/src/providers/ @caceresjayder
