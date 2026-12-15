@@ -1,3 +1,4 @@
+use std::io::{IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -31,6 +32,11 @@ use rusty_vpnclient::ui::desktop::{
 };
 use rusty_vpnclient::ui::tray::run_tray;
 use rusty_vpnclient::ui::{run_ui, UiTab};
+use rusty_vpnclient::updater::{
+    apply_staged_update, apply_staged_with_privilege, check_for_updates, check_for_updates_with,
+    default_target_user_ids, detect_install_method, stage_update, validate_tag_name, ArchTarget,
+    ElevationMethod, InstallMethod, SemVer, UpdaterEndpoints, CURRENT_VERSION,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -117,6 +123,12 @@ enum Commands {
 
     /// Create a starter ~/.config/rusty-vpnclient/config.toml (permissions 0600)
     Init(InitArgs),
+
+    /// Manually check GitHub Releases for a newer version of rusty-vpnclient
+    CheckUpdate(CheckUpdateArgs),
+
+    /// Download, SHA-256 verify, and install an update from GitHub Releases
+    SelfUpdate(SelfUpdateArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -397,6 +409,56 @@ struct UiArgs {
     /// Initial tab to display (internal/automation)
     #[arg(long, hide = true, value_enum)]
     tab: Option<UiTabArg>,
+}
+
+#[derive(Debug, Args)]
+struct CheckUpdateArgs {
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SelfUpdateArgs {
+    /// Target release version or tag (defaults to latest release)
+    #[arg(long, value_name = "TAG")]
+    version: Option<String>,
+
+    /// Reinstall even if already running the target version
+    #[arg(long)]
+    force: bool,
+
+    /// Skip interactive confirmation prompt
+    #[arg(short, long)]
+    yes: bool,
+
+    /// Replace only the binary without running .deb or systemd install steps
+    #[arg(long)]
+    bin_only: bool,
+
+    /// Use PolicyKit (`pkexec`) instead of `sudo` when root privileges are needed
+    #[arg(long)]
+    pkexec: bool,
+
+    /// Internal: path to verified staged artifact (privileged helper mode)
+    #[arg(long, hide = true)]
+    apply_staged: Option<PathBuf>,
+
+    /// Internal: expected SHA-256 hex digest of staged artifact
+    #[arg(long, hide = true)]
+    expected_sha256: Option<String>,
+
+    /// Internal: install method slug (`deb`, `system-full`, `system-bin`, `user-bin`)
+    #[arg(long, hide = true)]
+    install_method: Option<String>,
+
+    /// Internal: target binary path
+    #[arg(long, hide = true)]
+    target_bin: Option<PathBuf>,
+
+    /// Internal: target desktop UID/username
+    #[arg(long, hide = true)]
+    user: Option<String>,
 }
 
 fn resolve_target_user(user_arg: Option<&str>) -> Result<(u32, u32)> {
@@ -944,6 +1006,174 @@ async fn async_main(cli: Cli) -> Result<()> {
             let (uid, _, _) = invoking_user_identity();
             cleanup_stale(iface, cgroup, table, fwmark, &sock, uid)?;
             println!("Cleaned up stale rusty-vpnclient resources (nftables, ip rule/table {table}, iface {iface}, cgroup {cgroup}).");
+            Ok(())
+        }
+
+        Commands::CheckUpdate(args) => {
+            let res = check_for_updates().await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+            println!("Current version : v{}", res.current_version);
+            println!(
+                "Latest version  : v{} ({})",
+                res.latest_version, res.latest_tag
+            );
+            println!(
+                "Install method  : {} ({})",
+                res.install_method_label, res.binary_path
+            );
+            println!("Release asset   : {} ({})", res.asset_name, res.arch);
+            println!("Release URL     : {}", res.release_url);
+            if res.update_available {
+                println!();
+                println!(
+                    "Update available: v{} -> v{}",
+                    res.current_version, res.latest_version
+                );
+                if let Some(ref notes) = res.release_notes {
+                    println!();
+                    println!("Release notes:");
+                    println!("{notes}");
+                }
+                println!();
+                println!(
+                    "Run `rusty-vpnclient self-update` to download, SHA-256 verify, and install."
+                );
+            } else {
+                println!();
+                println!("rusty-vpnclient is up to date.");
+            }
+            Ok(())
+        }
+
+        Commands::SelfUpdate(args) => {
+            if let Some(ref staged_path) = args.apply_staged {
+                let expected_sha256 = args
+                    .expected_sha256
+                    .as_deref()
+                    .context("--expected-sha256 is required with --apply-staged")?;
+                let method_slug = args
+                    .install_method
+                    .as_deref()
+                    .context("--install-method is required with --apply-staged")?;
+                let target_bin = args
+                    .target_bin
+                    .clone()
+                    .context("--target-bin is required with --apply-staged")?;
+                let install_method = InstallMethod::from_cli_slug(method_slug, target_bin)?;
+                let (uid, gid) = resolve_target_user(args.user.as_deref())?;
+                let report =
+                    apply_staged_update(staged_path, expected_sha256, &install_method, uid, gid)?;
+                println!(
+                    "Applied update to {} (daemon restarted: {}, tray restarted: {}).",
+                    install_method.binary_path().display(),
+                    report.restarted_daemon,
+                    report.restarted_tray
+                );
+                return Ok(());
+            }
+
+            let mut install_method = detect_install_method()?;
+            if args.bin_only {
+                let bin_path = install_method.binary_path().to_path_buf();
+                install_method = if install_method.needs_root() {
+                    InstallMethod::SystemInstall {
+                        binary_path: bin_path,
+                        daemon_installed: false,
+                    }
+                } else {
+                    InstallMethod::UserBinary {
+                        binary_path: bin_path,
+                    }
+                };
+            }
+
+            let arch = ArchTarget::current()?;
+            let endpoints = UpdaterEndpoints::github_default();
+            let current_sv = SemVer::parse(CURRENT_VERSION)?;
+
+            let target_tag = if let Some(ref requested) = args.version {
+                let tag = validate_tag_name(requested)?;
+                let target_sv = SemVer::parse(&tag)?;
+                if target_sv == current_sv && !args.force {
+                    println!(
+                        "rusty-vpnclient is already on v{} (pass --force to reinstall).",
+                        CURRENT_VERSION
+                    );
+                    return Ok(());
+                }
+                tag
+            } else {
+                let check =
+                    check_for_updates_with(&endpoints, install_method.clone(), arch).await?;
+                if !check.update_available && !args.force {
+                    println!(
+                        "rusty-vpnclient v{} is already up to date (latest: {}).",
+                        check.current_version, check.latest_tag
+                    );
+                    return Ok(());
+                }
+                check.latest_tag
+            };
+
+            let target_sv = SemVer::parse(&target_tag)?;
+            let asset_name = install_method.asset_name(arch, &target_sv.to_string());
+            println!("Update plan:");
+            println!("  Version        : v{CURRENT_VERSION} -> v{target_sv} ({target_tag})");
+            println!(
+                "  Install method : {} ({})",
+                install_method.display_label(),
+                install_method.binary_path().display()
+            );
+            println!("  Asset          : {asset_name}");
+            if matches!(
+                install_method,
+                InstallMethod::SystemInstall {
+                    daemon_installed: true,
+                    ..
+                } | InstallMethod::DebianPackage { .. }
+            ) {
+                println!("  Note           : Active VPN sessions will disconnect while the daemon restarts.");
+            }
+
+            if !args.yes {
+                if !std::io::stdin().is_terminal() {
+                    bail!("confirmation required for self-update in non-interactive mode (pass --yes)");
+                }
+                print!("Proceed with download and installation? [y/N] ");
+                std::io::stdout().flush().ok();
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                let ans = answer.trim().to_ascii_lowercase();
+                if ans != "y" && ans != "yes" {
+                    println!("Self-update cancelled.");
+                    return Ok(());
+                }
+            }
+
+            println!("Downloading {asset_name} and verifying SHA-256...");
+            let staged =
+                stage_update(&endpoints, &target_tag, install_method.clone(), arch).await?;
+            println!("Verified SHA-256: {}", staged.sha256);
+
+            let elevation = if !install_method.needs_root() || unsafe { libc::geteuid() } == 0 {
+                ElevationMethod::Direct
+            } else if args.pkexec {
+                ElevationMethod::Pkexec
+            } else {
+                ElevationMethod::Sudo
+            };
+            let (uid, gid) = default_target_user_ids();
+            let report = apply_staged_with_privilege(&staged, elevation, uid, gid)?;
+            println!(
+                "Updated rusty-vpnclient to v{} ({})! daemon restarted: {}, tray restarted: {}.",
+                staged.version,
+                install_method.display_label(),
+                report.restarted_daemon,
+                report.restarted_tray
+            );
             Ok(())
         }
     }
