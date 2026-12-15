@@ -24,7 +24,7 @@ anyhow = "1"
 base64 = "0.22"
 boringtun = "0.7"
 clap = { version = "4", features = ["derive", "env"] }
-directories = "5"
+directories = "6"
 eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "clipboard"] }
 hex = "0.4"
 ksni = { version = "0.3", features = ["tokio", "ayatana"] }
