@@ -502,17 +502,14 @@ mod win_service {
                     .context("failed updating RustyVPNClient Windows service config")?;
                 svc
             }
-            Err(_) => {
-                let svc = manager
-                    .create_service(
-                        &service_info,
-                        ServiceAccess::CHANGE_CONFIG
-                            | ServiceAccess::START
-                            | ServiceAccess::QUERY_STATUS,
-                    )
-                    .context("failed creating RustyVPNClient Windows service")?;
-                svc
-            }
+            Err(_) => manager
+                .create_service(
+                    &service_info,
+                    ServiceAccess::CHANGE_CONFIG
+                        | ServiceAccess::START
+                        | ServiceAccess::QUERY_STATUS,
+                )
+                .context("failed creating RustyVPNClient Windows service")?,
         };
 
         let _ = service.set_description(

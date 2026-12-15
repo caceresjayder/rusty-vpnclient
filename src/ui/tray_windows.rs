@@ -492,7 +492,7 @@ unsafe extern "system" fn tray_wnd_proc(
         return 0;
     }
     if msg == WM_COMMAND {
-        let cmd_id = (wparam & 0xFFFF) as usize;
+        let cmd_id = wparam & 0xFFFF;
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWindowCtx;
         if !ptr.is_null() && cmd_id > 0 {
             let ctx = &*ptr;
