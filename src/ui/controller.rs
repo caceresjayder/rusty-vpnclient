@@ -1,0 +1,1533 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use eframe::egui;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc as tokio_mpsc, Mutex, RwLock};
+
+use crate::config::{
+    canonicalize_mapped_cidrs, load_config, save_config, validate_profile_name, AppConfig,
+    ProfileConfig, SavedApp, VpnProvider, DEFAULT_SOCKET_PATH,
+};
+use crate::daemon::{UiBridgeEvent, UiBridgeInbound};
+use crate::ipc::{
+    send_ipc_request, DaemonStateSnapshot, IpcRequest, IpcResponse, StatusInfo,
+};
+use crate::keyring::{SecretKind, SystemKeyring};
+use crate::net::cgroup::{pid_cgroup_path, ProcInfo};
+use crate::ui::apps::{
+    default_saved_apps, launch_command_in_vpn, list_attachable_user_processes, UserProcess,
+};
+use crate::ui::desktop::{
+    install_desktop_entry, install_tray_autostart, is_tray_autostart_enabled,
+    uninstall_tray_autostart,
+};
+
+#[derive(Debug, Clone)]
+pub enum SecretAction {
+    Save(String),
+    Clear,
+    KeepExisting,
+}
+
+#[derive(Debug)]
+pub enum UiCommand {
+    LoadInitial {
+        config_path: PathBuf,
+    },
+    SaveProfile {
+        name: String,
+        profile: ProfileConfig,
+        password_action: SecretAction,
+        wg_private_key_action: SecretAction,
+        wg_preshared_key_action: SecretAction,
+        set_default: bool,
+    },
+    DeleteProfile {
+        name: String,
+    },
+    SaveApps {
+        apps: Vec<SavedApp>,
+    },
+    CheckProfileSecrets {
+        name: String,
+        provider: VpnProvider,
+    },
+    Connect {
+        profile_name: String,
+        profile: ProfileConfig,
+        override_password: Option<String>,
+        override_wg_private_key: Option<String>,
+        override_wg_preshared_key: Option<String>,
+    },
+    SubmitOtp {
+        code: String,
+    },
+    CancelOtp,
+    ReconnectNow,
+    Disconnect {
+        socket_path: PathBuf,
+    },
+    LaunchApp {
+        socket_path: PathBuf,
+        command: String,
+    },
+    AttachPid {
+        socket_path: PathBuf,
+        pid: u32,
+        tree: bool,
+    },
+    DetachPid {
+        socket_path: PathBuf,
+        pid: u32,
+        tree: bool,
+    },
+    RefreshUserProcesses,
+    CleanupStale {
+        profile: ProfileConfig,
+    },
+    InstallDaemon,
+    InstallDesktop,
+    LaunchTray,
+    ToggleTrayAutostart(bool),
+}
+
+#[derive(Debug)]
+pub enum UiEvent {
+    ConfigLoaded {
+        config: AppConfig,
+        keyring_status: HashMap<String, bool>,
+        wg_psk_status: HashMap<String, bool>,
+        keyring_available: bool,
+        keyring_error: Option<String>,
+    },
+    ProfileSaved {
+        name: String,
+        has_secret: bool,
+        has_wg_psk: bool,
+        message: String,
+    },
+    ProfileDeleted {
+        name: String,
+    },
+    SecretPresence {
+        name: String,
+        has_secret: bool,
+        has_wg_psk: bool,
+    },
+    Connecting {
+        gateway: String,
+    },
+    OtpRequested {
+        prompt: String,
+        tokeninfo: String,
+    },
+    CertUntrusted {
+        profile_name: String,
+        fingerprint: String,
+        message: String,
+    },
+    Connected(StatusInfo),
+    DaemonSnapshot(DaemonStateSnapshot),
+    DaemonOffline,
+    StatusUpdated {
+        status: Option<StatusInfo>,
+        procs: Vec<ProcInfo>,
+    },
+    UserProcesses(Vec<UserProcess>),
+    TrayAutostartStatus(bool),
+    LogLine(String),
+    Notice {
+        is_error: bool,
+        text: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct UiControllerHandle {
+    cmd_tx: tokio_mpsc::UnboundedSender<UiCommand>,
+}
+
+impl UiControllerHandle {
+    pub fn send(&self, cmd: UiCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+}
+
+struct ControllerState {
+    config_path: RwLock<PathBuf>,
+    config: RwLock<AppConfig>,
+    active_socket: RwLock<PathBuf>,
+    bridge_stdin: Mutex<Option<ChildStdin>>,
+    keyring: Mutex<Option<Arc<SystemKeyring>>>,
+}
+
+pub fn spawn_controller(
+    rt: Arc<Runtime>,
+    egui_ctx: egui::Context,
+) -> (UiControllerHandle, mpsc::Receiver<UiEvent>) {
+    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<UiCommand>();
+    let (ev_tx, ev_rx) = mpsc::channel::<UiEvent>();
+
+    let state = Arc::new(ControllerState {
+        config_path: RwLock::new(PathBuf::new()),
+        config: RwLock::new(AppConfig::default()),
+        active_socket: RwLock::new(PathBuf::from(DEFAULT_SOCKET_PATH)),
+        bridge_stdin: Mutex::new(None),
+        keyring: Mutex::new(None),
+    });
+
+    {
+        let st = Arc::clone(&state);
+        let ev = ev_tx.clone();
+        let ctx = egui_ctx.clone();
+        rt.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(1000));
+            loop {
+                interval.tick().await;
+                let sock = st.active_socket.read().await.clone();
+                match send_ipc_request(&sock, &IpcRequest::DaemonState).await {
+                    Ok(IpcResponse::DaemonState(snap)) => {
+                        emit(&ev, &ctx, UiEvent::DaemonSnapshot(snap));
+                    }
+                    _ => {
+                        emit(&ev, &ctx, UiEvent::DaemonOffline);
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let rt_c = Arc::clone(&rt);
+        let st = Arc::clone(&state);
+        let ev = ev_tx.clone();
+        let ctx = egui_ctx.clone();
+        rt.spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let st_c = Arc::clone(&st);
+                let ev_c = ev.clone();
+                let ctx_c = ctx.clone();
+                let rt_inner = Arc::clone(&rt_c);
+                tokio::spawn(async move {
+                    handle_command(cmd, st_c, ev_c, ctx_c, rt_inner).await;
+                });
+            }
+        });
+    }
+
+    (UiControllerHandle { cmd_tx }, ev_rx)
+}
+
+fn emit(tx: &mpsc::Sender<UiEvent>, ctx: &egui::Context, ev: UiEvent) {
+    let _ = tx.send(ev);
+    ctx.request_repaint();
+}
+
+async fn get_or_connect_keyring(state: &ControllerState) -> Result<Arc<SystemKeyring>> {
+    let mut guard = state.keyring.lock().await;
+    if let Some(ref kr) = *guard {
+        return Ok(Arc::clone(kr));
+    }
+    let kr = Arc::new(SystemKeyring::connect().await?);
+    *guard = Some(Arc::clone(&kr));
+    Ok(kr)
+}
+
+fn primary_secret_kind(provider: VpnProvider) -> SecretKind {
+    if provider == VpnProvider::WireGuard {
+        SecretKind::WireGuardPrivateKey
+    } else {
+        SecretKind::Password
+    }
+}
+
+async fn apply_secret_action(
+    kr: &SystemKeyring,
+    profile_name: &str,
+    kind: SecretKind,
+    username: &str,
+    host: &str,
+    action: SecretAction,
+) -> Result<bool> {
+    match action {
+        SecretAction::Save(val) if !val.is_empty() => {
+            kr.save_secret(profile_name, kind, username, host, &val)
+                .await?;
+            Ok(true)
+        }
+        SecretAction::Clear => {
+            let _ = kr.delete_secret(profile_name, kind).await;
+            Ok(false)
+        }
+        SecretAction::KeepExisting | SecretAction::Save(_) => {
+            Ok(kr.has_secret(profile_name, kind).await.unwrap_or(false))
+        }
+    }
+}
+
+async fn handle_command(
+    cmd: UiCommand,
+    state: Arc<ControllerState>,
+    ev_tx: mpsc::Sender<UiEvent>,
+    ctx: egui::Context,
+    _rt: Arc<Runtime>,
+) {
+    match cmd {
+        UiCommand::LoadInitial { config_path } => {
+            *state.config_path.write().await = config_path.clone();
+
+            let mut cfg = if config_path.exists() {
+                match load_config(&config_path) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        emit(
+                            &ev_tx,
+                            &ctx,
+                            UiEvent::Notice {
+                                is_error: true,
+                                text: format!("Failed reading {}: {e:#}", config_path.display()),
+                            },
+                        );
+                        AppConfig::default()
+                    }
+                }
+            } else {
+                AppConfig::default()
+            };
+
+            if cfg.saved_apps.is_empty() {
+                cfg.saved_apps = default_saved_apps();
+            }
+
+            if let Some(ref def_name) = cfg.default_profile {
+                if let Some(prof) = cfg.profiles.get(def_name) {
+                    *state.active_socket.write().await = PathBuf::from(&prof.socket_path);
+                }
+            }
+
+            let mut keyring_status = HashMap::new();
+            let mut wg_psk_status = HashMap::new();
+            let (keyring_available, keyring_error) = match get_or_connect_keyring(&state).await {
+                Ok(kr) => {
+                    for (name, prof) in &cfg.profiles {
+                        let kind = primary_secret_kind(prof.provider);
+                        let present = kr.has_secret(name, kind).await.unwrap_or(false);
+                        keyring_status.insert(name.clone(), present);
+                        if prof.provider == VpnProvider::WireGuard {
+                            let has_psk = kr
+                                .has_secret(name, SecretKind::WireGuardPresharedKey)
+                                .await
+                                .unwrap_or(false);
+                            wg_psk_status.insert(name.clone(), has_psk);
+                        }
+                    }
+                    (true, None)
+                }
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+
+            *state.config.write().await = cfg.clone();
+            emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::ConfigLoaded {
+                    config: cfg,
+                    keyring_status,
+                    wg_psk_status,
+                    keyring_available,
+                    keyring_error,
+                },
+            );
+
+            let procs = list_attachable_user_processes(&[]);
+            emit(&ev_tx, &ctx, UiEvent::UserProcesses(procs));
+            emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::TrayAutostartStatus(is_tray_autostart_enabled()),
+            );
+        }
+
+        UiCommand::SaveProfile {
+            name,
+            mut profile,
+            password_action,
+            wg_private_key_action,
+            wg_preshared_key_action,
+            set_default,
+        } => {
+            if let Err(e) = validate_profile_name(&name).and_then(|_| profile.validate()) {
+                emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: format!("{e:#}"),
+                    },
+                );
+                return;
+            }
+            profile.password = None;
+            profile.wireguard.private_key = None;
+            profile.wireguard.preshared_key = None;
+            profile.mapped_cidrs = match canonicalize_mapped_cidrs(&profile.mapped_cidrs) {
+                Ok(c) => c,
+                Err(e) => {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: format!("{e:#}"),
+                        },
+                    );
+                    return;
+                }
+            };
+
+            let cfg_path = state.config_path.read().await.clone();
+            {
+                let mut cfg = state.config.write().await;
+                cfg.profiles.insert(name.clone(), profile.clone());
+                if set_default || cfg.default_profile.is_none() {
+                    cfg.default_profile = Some(name.clone());
+                }
+                if let Err(e) = save_config(&cfg_path, &cfg) {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: format!("Failed saving config: {e:#}"),
+                        },
+                    );
+                    return;
+                }
+            }
+            *state.active_socket.write().await = PathBuf::from(&profile.socket_path);
+
+            let user = profile.username.as_deref().unwrap_or("");
+            let host = profile.host.as_deref().unwrap_or("");
+
+            let wants_write = matches!(
+                (&password_action, &wg_private_key_action, &wg_preshared_key_action),
+                (SecretAction::Save(s), _, _) if !s.is_empty()
+            ) || matches!(&wg_private_key_action, SecretAction::Save(s) if !s.is_empty())
+                || matches!(&wg_preshared_key_action, SecretAction::Save(s) if !s.is_empty());
+
+            let (has_secret, has_wg_psk) = match get_or_connect_keyring(&state).await {
+                Ok(kr) => {
+                    let prim = if profile.provider == VpnProvider::WireGuard {
+                        apply_secret_action(
+                            &kr,
+                            &name,
+                            SecretKind::WireGuardPrivateKey,
+                            user,
+                            host,
+                            wg_private_key_action,
+                        )
+                        .await
+                    } else {
+                        apply_secret_action(
+                            &kr,
+                            &name,
+                            SecretKind::Password,
+                            user,
+                            host,
+                            password_action,
+                        )
+                        .await
+                    };
+                    let prim_ok = match prim {
+                        Ok(b) => b,
+                        Err(e) => {
+                            emit(
+                                &ev_tx,
+                                &ctx,
+                                UiEvent::Notice {
+                                    is_error: true,
+                                    text: format!(
+                                        "Profile saved, but keyring write failed: {e:#}"
+                                    ),
+                                },
+                            );
+                            return;
+                        }
+                    };
+                    let psk_ok = apply_secret_action(
+                        &kr,
+                        &name,
+                        SecretKind::WireGuardPresharedKey,
+                        user,
+                        host,
+                        wg_preshared_key_action,
+                    )
+                    .await
+                    .unwrap_or(false);
+                    (prim_ok, psk_ok)
+                }
+                Err(e) => {
+                    if wants_write {
+                        emit(
+                            &ev_tx,
+                            &ctx,
+                            UiEvent::Notice {
+                                is_error: true,
+                                text: format!(
+                                    "Profile saved, but system keyring is unavailable: {e:#}"
+                                ),
+                            },
+                        );
+                        return;
+                    }
+                    (false, false)
+                }
+            };
+
+            emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::ProfileSaved {
+                    name: name.clone(),
+                    has_secret,
+                    has_wg_psk,
+                    message: format!("Saved profile '{name}'."),
+                },
+            );
+        }
+
+        UiCommand::DeleteProfile { name } => {
+            let cfg_path = state.config_path.read().await.clone();
+            {
+                let mut cfg = state.config.write().await;
+                cfg.profiles.remove(&name);
+                if cfg.default_profile.as_deref() == Some(name.as_str()) {
+                    cfg.default_profile = cfg.profiles.keys().next().cloned();
+                }
+                if let Err(e) = save_config(&cfg_path, &cfg) {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: format!("Failed deleting profile: {e:#}"),
+                        },
+                    );
+                    return;
+                }
+            }
+            if let Ok(kr) = get_or_connect_keyring(&state).await {
+                let _ = kr.delete_all_profile_secrets(&name).await;
+            }
+            emit(&ev_tx, &ctx, UiEvent::ProfileDeleted { name });
+        }
+
+        UiCommand::SaveApps { apps } => {
+            let cfg_path = state.config_path.read().await.clone();
+            let mut cfg = state.config.write().await;
+            cfg.saved_apps = apps;
+            if let Err(e) = save_config(&cfg_path, &cfg) {
+                emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: format!("Failed saving favorite apps: {e:#}"),
+                    },
+                );
+            } else {
+                emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: false,
+                        text: "Saved favorite apps.".to_string(),
+                    },
+                );
+            }
+        }
+
+        UiCommand::CheckProfileSecrets { name, provider } => {
+            let (has_secret, has_wg_psk) = match get_or_connect_keyring(&state).await {
+                Ok(kr) => {
+                    let s = kr
+                        .has_secret(&name, primary_secret_kind(provider))
+                        .await
+                        .unwrap_or(false);
+                    let psk = if provider == VpnProvider::WireGuard {
+                        kr.has_secret(&name, SecretKind::WireGuardPresharedKey)
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    (s, psk)
+                }
+                Err(_) => (false, false),
+            };
+            emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::SecretPresence {
+                    name,
+                    has_secret,
+                    has_wg_psk,
+                },
+            );
+        }
+
+        UiCommand::Connect {
+            profile_name,
+            profile,
+            override_password,
+            override_wg_private_key,
+            override_wg_preshared_key,
+        } => {
+            let sock = PathBuf::from(&profile.socket_path);
+            if is_persistent_daemon_running(&sock).await {
+                if let Err(e) = connect_via_daemon(
+                    &profile_name,
+                    &profile,
+                    override_password,
+                    override_wg_private_key,
+                    override_wg_preshared_key,
+                    &state,
+                )
+                .await
+                {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: format!("{e:#}"),
+                        },
+                    );
+                }
+            } else if let Err(e) = connect_via_pkexec(
+                &profile_name,
+                &profile,
+                override_password,
+                override_wg_private_key,
+                override_wg_preshared_key,
+                Arc::clone(&state),
+                ev_tx.clone(),
+                ctx.clone(),
+            )
+            .await
+            {
+                emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: format!("{e:#}"),
+                    },
+                );
+            }
+        }
+
+        UiCommand::SubmitOtp { code } => {
+            let sock = state.active_socket.read().await.clone();
+            if is_persistent_daemon_running(&sock).await {
+                if let Err(e) = send_ipc_checked(&sock, &IpcRequest::SubmitOtp { code }).await {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: format!("{e:#}"),
+                        },
+                    );
+                }
+            } else {
+                let mut guard = state.bridge_stdin.lock().await;
+                if let Some(ref mut stdin) = *guard {
+                    let msg = UiBridgeInbound::Otp { code };
+                    if let Ok(json) = serde_json::to_string(&msg) {
+                        let _ = stdin.write_all(format!("{json}\n").as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    }
+                }
+            }
+        }
+
+        UiCommand::CancelOtp => {
+            let sock = state.active_socket.read().await.clone();
+            if is_persistent_daemon_running(&sock).await {
+                let _ = send_ipc_request(&sock, &IpcRequest::CancelAuth).await;
+            }
+            let mut guard = state.bridge_stdin.lock().await;
+            if let Some(mut stdin) = guard.take() {
+                if let Ok(json) = serde_json::to_string(&UiBridgeInbound::Cancel) {
+                    let _ = stdin.write_all(format!("{json}\n").as_bytes()).await;
+                    let _ = stdin.flush().await;
+                }
+            }
+        }
+
+        UiCommand::ReconnectNow => {
+            let sock = state.active_socket.read().await.clone();
+            if let Err(e) = send_ipc_checked(&sock, &IpcRequest::ReconnectNow).await {
+                emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: format!("{e:#}"),
+                    },
+                );
+            }
+        }
+
+        UiCommand::Disconnect { socket_path } => {
+            match send_ipc_request(&socket_path, &IpcRequest::Disconnect).await {
+                Ok(IpcResponse::Ok) => {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: false,
+                            text: "Disconnect signal sent.".to_string(),
+                        },
+                    );
+                }
+                Ok(IpcResponse::Error { message }) => {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: message,
+                        },
+                    );
+                }
+                Ok(other) => {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: format!("Unexpected IPC response: {other:?}"),
+                        },
+                    );
+                }
+                Err(e) => {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: format!("{e:#}"),
+                        },
+                    );
+                }
+            }
+        }
+
+        UiCommand::LaunchApp {
+            socket_path,
+            command,
+        } => match launch_command_in_vpn(&socket_path, &command) {
+            Ok(()) => emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::Notice {
+                    is_error: false,
+                    text: format!("Launched `{command}` in VPN cgroup."),
+                },
+            ),
+            Err(e) => emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::Notice {
+                    is_error: true,
+                    text: format!("{e:#}"),
+                },
+            ),
+        },
+
+        UiCommand::AttachPid {
+            socket_path,
+            pid,
+            tree,
+        } => match send_ipc_request(&socket_path, &IpcRequest::Attach { pid, tree }).await {
+            Ok(IpcResponse::Ok) => emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::Notice {
+                    is_error: false,
+                    text: format!("Attached PID {pid} to VPN cgroup."),
+                },
+            ),
+            Ok(IpcResponse::Error { message }) => emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::Notice {
+                    is_error: true,
+                    text: message,
+                },
+            ),
+            Err(e) => emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::Notice {
+                    is_error: true,
+                    text: format!("{e:#}"),
+                },
+            ),
+            _ => {}
+        },
+
+        UiCommand::DetachPid {
+            socket_path,
+            pid,
+            tree,
+        } => {
+            let target_cgroup = pid_cgroup_path(std::process::id()).unwrap_or_default();
+            match send_ipc_request(
+                &socket_path,
+                &IpcRequest::Detach {
+                    pid,
+                    tree,
+                    target_cgroup,
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: false,
+                        text: format!("Detached PID {pid} from VPN cgroup."),
+                    },
+                ),
+                Ok(IpcResponse::Error { message }) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: message,
+                    },
+                ),
+                Err(e) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: format!("{e:#}"),
+                    },
+                ),
+                _ => {}
+            }
+        }
+
+        UiCommand::RefreshUserProcesses => {
+            let sock = state.active_socket.read().await.clone();
+            let active_pids: Vec<u32> = match send_ipc_request(&sock, &IpcRequest::ListProcs).await {
+                Ok(IpcResponse::Procs(p)) => p.into_iter().map(|x| x.pid).collect(),
+                _ => Vec::new(),
+            };
+            let procs = list_attachable_user_processes(&active_pids);
+            emit(&ev_tx, &ctx, UiEvent::UserProcesses(procs));
+        }
+
+        UiCommand::CleanupStale { profile } => {
+            let sock = PathBuf::from(&profile.socket_path);
+            let res = if is_persistent_daemon_running(&sock).await {
+                send_ipc_checked(
+                    &sock,
+                    &IpcRequest::Cleanup {
+                        iface: profile.iface,
+                        cgroup: profile.cgroup,
+                        table: profile.table,
+                        fwmark: profile.fwmark,
+                    },
+                )
+                .await
+            } else {
+                run_pkexec_cleanup(&profile).await
+            };
+            match res {
+                Ok(()) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: false,
+                        text: "Cleaned up stale rusty-vpnclient kernel state.".to_string(),
+                    },
+                ),
+                Err(e) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: format!("{e:#}"),
+                    },
+                ),
+            }
+        }
+
+        UiCommand::InstallDaemon => match run_pkexec_install_daemon().await {
+            Ok(()) => {
+                emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::TrayAutostartStatus(is_tray_autostart_enabled()),
+                );
+                emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: false,
+                        text: "Installed Rusty VPNClient daemon, desktop UI launcher, and GNOME top-bar tray widget!".to_string(),
+                    },
+                );
+            }
+            Err(e) => emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::Notice {
+                    is_error: true,
+                    text: format!("Installation failed: {e:#}"),
+                },
+            ),
+        },
+
+        UiCommand::InstallDesktop => match install_desktop_entry() {
+            Ok((desktop_path, _icon_path)) => emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::Notice {
+                    is_error: false,
+                    text: format!("Installed desktop launcher: {}", desktop_path.display()),
+                },
+            ),
+            Err(e) => emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::Notice {
+                    is_error: true,
+                    text: format!("Desktop install failed: {e:#}"),
+                },
+            ),
+        },
+
+        UiCommand::LaunchTray => {
+            let cfg_path = state.config_path.read().await.clone();
+            let res: Result<()> = (|| {
+                let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
+                let mut cmd = std::process::Command::new(exe);
+                if !cfg_path.as_os_str().is_empty() {
+                    cmd.arg("--config").arg(&cfg_path);
+                }
+                cmd.arg("tray")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("failed starting `rusty-vpnclient tray`")?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: false,
+                        text: "Top-bar tray widget started (or already running).".to_string(),
+                    },
+                ),
+                Err(e) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: format!("{e:#}"),
+                    },
+                ),
+            }
+        }
+
+        UiCommand::ToggleTrayAutostart(enable) => {
+            let res = if enable {
+                install_tray_autostart()
+                    .map(|p| format!("Enabled top-bar widget login autostart ({}).", p.display()))
+            } else {
+                uninstall_tray_autostart().map(|_| "Disabled top-bar widget login autostart.".to_string())
+            };
+            match res {
+                Ok(msg) => {
+                    emit(&ev_tx, &ctx, UiEvent::TrayAutostartStatus(enable));
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: false,
+                            text: msg,
+                        },
+                    );
+                }
+                Err(e) => {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::TrayAutostartStatus(is_tray_autostart_enabled()),
+                    );
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: format!("Autostart update failed: {e:#}"),
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn find_pkexec() -> &'static str {
+    if Path::new("/usr/bin/pkexec").exists() {
+        "/usr/bin/pkexec"
+    } else {
+        "pkexec"
+    }
+}
+
+async fn is_persistent_daemon_running(socket_path: &Path) -> bool {
+    matches!(
+        send_ipc_request(socket_path, &IpcRequest::Ping).await,
+        Ok(IpcResponse::Pong { persistent: true })
+    )
+}
+
+async fn send_ipc_checked(socket_path: &Path, req: &IpcRequest) -> Result<()> {
+    match send_ipc_request(socket_path, req).await? {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => bail!("{message}"),
+        other => bail!("unexpected IPC response: {other:?}"),
+    }
+}
+
+async fn resolve_secret_for_connect(
+    profile_name: &str,
+    kind: SecretKind,
+    override_val: Option<String>,
+    state: &ControllerState,
+) -> Result<String> {
+    match override_val.filter(|s| !s.is_empty()) {
+        Some(v) => Ok(v),
+        None => {
+            let kr = get_or_connect_keyring(state).await.with_context(|| {
+                format!(
+                    "No {} typed and system keyring is unavailable",
+                    kind.display_noun()
+                )
+            })?;
+            kr.load_secret(profile_name, kind)
+                .await?
+                .with_context(|| {
+                    format!(
+                        "No {} entered or saved in System Keyring for this profile",
+                        kind.display_noun()
+                    )
+                })
+        }
+    }
+}
+
+struct ResolvedCredentials {
+    password: Option<String>,
+    wg_private_key: Option<String>,
+    wg_preshared_key: Option<String>,
+}
+
+async fn validate_and_resolve_credentials(
+    profile_name: &str,
+    profile: &ProfileConfig,
+    override_password: Option<String>,
+    override_wg_private_key: Option<String>,
+    override_wg_preshared_key: Option<String>,
+    state: &ControllerState,
+) -> Result<ResolvedCredentials> {
+    profile.validate()?;
+    let _ = profile
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("Gateway host / endpoint is required")?;
+
+    if profile.provider == VpnProvider::WireGuard {
+        let _ = profile
+            .wireguard
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("WireGuard interface IPv4 address is required (e.g. 10.66.0.2/32)")?;
+        let _ = profile
+            .wireguard
+            .peer_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("WireGuard server public key is required")?;
+
+        let priv_key = resolve_secret_for_connect(
+            profile_name,
+            SecretKind::WireGuardPrivateKey,
+            override_wg_private_key,
+            state,
+        )
+        .await?;
+
+        let psk = match override_wg_preshared_key.filter(|s| !s.trim().is_empty()) {
+            Some(v) => Some(v),
+            None => {
+                if let Ok(kr) = get_or_connect_keyring(state).await {
+                    kr.load_secret(profile_name, SecretKind::WireGuardPresharedKey)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            }
+        };
+
+        Ok(ResolvedCredentials {
+            password: None,
+            wg_private_key: Some(priv_key),
+            wg_preshared_key: psk,
+        })
+    } else {
+        let _ = profile
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("Username is required")?;
+
+        let pw = resolve_secret_for_connect(
+            profile_name,
+            SecretKind::Password,
+            override_password,
+            state,
+        )
+        .await?;
+
+        Ok(ResolvedCredentials {
+            password: Some(pw),
+            wg_private_key: None,
+            wg_preshared_key: None,
+        })
+    }
+}
+
+async fn connect_via_daemon(
+    profile_name: &str,
+    profile: &ProfileConfig,
+    override_password: Option<String>,
+    override_wg_private_key: Option<String>,
+    override_wg_preshared_key: Option<String>,
+    state: &ControllerState,
+) -> Result<()> {
+    let creds = validate_and_resolve_credentials(
+        profile_name,
+        profile,
+        override_password,
+        override_wg_private_key,
+        override_wg_preshared_key,
+        state,
+    )
+    .await?;
+
+    let sock = PathBuf::from(&profile.socket_path);
+    *state.active_socket.write().await = sock.clone();
+
+    send_ipc_checked(
+        &sock,
+        &IpcRequest::Connect {
+            profile_name: profile_name.to_string(),
+            profile: Box::new(profile.clone()),
+            password: creds.password,
+            otp: None,
+            cookie: None,
+            wg_private_key: creds.wg_private_key,
+            wg_preshared_key: creds.wg_preshared_key,
+            auto_reconnect: profile.auto_reconnect,
+        },
+    )
+    .await
+}
+
+async fn run_pkexec_install_daemon() -> Result<()> {
+    let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
+    let uid = unsafe { libc::getuid() };
+    let out = Command::new(find_pkexec())
+        .arg(&exe)
+        .arg("install")
+        .arg("--user")
+        .arg(uid.to_string())
+        .output()
+        .await
+        .context("failed running `pkexec rusty-vpnclient install`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() == Some(126) || out.status.code() == Some(127) {
+            bail!("Administrator authentication was cancelled or denied.");
+        }
+        bail!("install failed ({}): {}", out.status, stderr.trim());
+    }
+    Ok(())
+}
+
+fn format_host_arg(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else if (trimmed.starts_with('[') && !trimmed.contains("]:")) || !trimmed.contains(':') {
+        format!("{trimmed}:{port}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_via_pkexec(
+    profile_name: &str,
+    profile: &ProfileConfig,
+    override_password: Option<String>,
+    override_wg_private_key: Option<String>,
+    override_wg_preshared_key: Option<String>,
+    state: Arc<ControllerState>,
+    ev_tx: mpsc::Sender<UiEvent>,
+    ctx: egui::Context,
+) -> Result<()> {
+    let creds = validate_and_resolve_credentials(
+        profile_name,
+        profile,
+        override_password,
+        override_wg_private_key,
+        override_wg_preshared_key,
+        &state,
+    )
+    .await?;
+
+    let host = profile.host.as_deref().unwrap_or("").trim();
+    *state.active_socket.write().await = PathBuf::from(&profile.socket_path);
+
+    let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
+    let mut cmd = Command::new(find_pkexec());
+    cmd.arg(&exe)
+        .arg("up")
+        .arg("--ui-bridge")
+        .arg("--provider")
+        .arg(profile.provider.cli_slug())
+        .arg("--host")
+        .arg(format_host_arg(host, profile.port))
+        .arg("--iface")
+        .arg(&profile.iface)
+        .arg("--cgroup")
+        .arg(&profile.cgroup)
+        .arg("--table")
+        .arg(profile.table.to_string())
+        .arg("--fwmark")
+        .arg(format!("0x{:x}", profile.fwmark))
+        .arg("--rule-prio")
+        .arg(profile.rule_prio.to_string())
+        .arg("--dns-capture")
+        .arg(profile.dns_capture.to_string())
+        .arg("--mtu")
+        .arg(profile.mtu.to_string())
+        .arg("--socket")
+        .arg(&profile.socket_path);
+
+    if profile.provider == VpnProvider::WireGuard {
+        if let Some(addr) = profile.wireguard.address.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--wg-address").arg(addr.trim());
+        }
+        if let Some(pk) = profile
+            .wireguard
+            .peer_public_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            cmd.arg("--wg-peer-public-key").arg(pk.trim());
+        }
+        for dns in &profile.wireguard.dns_servers {
+            cmd.arg("--wg-dns").arg(dns.trim());
+        }
+        for aip in &profile.wireguard.allowed_ips {
+            cmd.arg("--wg-allowed-ip").arg(aip.trim());
+        }
+        if let Some(ka) = profile.wireguard.persistent_keepalive {
+            cmd.arg("--wg-keepalive").arg(ka.to_string());
+        }
+    } else {
+        if let Some(user) = profile.username.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--username").arg(user.trim());
+        }
+        if let Some(realm) = profile.realm.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--realm").arg(realm.trim());
+        }
+        if let Some(fp) = profile
+            .trusted_cert
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            cmd.arg("--trusted-cert").arg(fp.trim());
+        }
+        if profile.insecure {
+            cmd.arg("--insecure");
+        }
+    }
+
+    if profile.split_tunnel {
+        cmd.arg("--split");
+    }
+    if profile.route_all_host {
+        cmd.arg("--all-traffic");
+    }
+    for route in &profile.extra_routes {
+        cmd.arg("--route").arg(route);
+    }
+    for cidr in &profile.mapped_cidrs {
+        cmd.arg("--map-cidr").arg(cidr);
+    }
+    if profile.allow_ipv6 {
+        cmd.arg("--allow-ipv6");
+    }
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .context("failed launching `pkexec rusty-vpnclient up --ui-bridge`")?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("failed capturing child stdin")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("failed capturing child stdout")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("failed capturing child stderr")?;
+
+    let creds_msg = UiBridgeInbound::Credentials {
+        password: creds.password,
+        otp: None,
+        cookie: None,
+        wg_private_key: creds.wg_private_key,
+        wg_preshared_key: creds.wg_preshared_key,
+    };
+    let json = serde_json::to_string(&creds_msg)?;
+    stdin
+        .write_all(format!("{json}\n").as_bytes())
+        .await
+        .context("failed writing credentials to UI bridge stdin")?;
+    stdin.flush().await?;
+
+    *state.bridge_stdin.lock().await = Some(stdin);
+
+    {
+        let ev = ev_tx.clone();
+        let ctx_s = ctx.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                emit(&ev, &ctx_s, UiEvent::LogLine(line));
+            }
+        });
+    }
+
+    let prof_name_owned = profile_name.to_string();
+    let st_out = Arc::clone(&state);
+    let ev_out = ev_tx.clone();
+    let ctx_out = ctx.clone();
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout).lines();
+        let mut saw_connected = false;
+        let mut saw_terminal_error = false;
+
+        while let Ok(Some(line)) = reader.next_line().await {
+            let Ok(event) = serde_json::from_str::<UiBridgeEvent>(&line) else {
+                if !line.trim().is_empty() {
+                    emit(&ev_out, &ctx_out, UiEvent::LogLine(line));
+                }
+                continue;
+            };
+            match event {
+                UiBridgeEvent::Connecting { gateway } => {
+                    emit(&ev_out, &ctx_out, UiEvent::Connecting { gateway });
+                }
+                UiBridgeEvent::OtpRequired { prompt, tokeninfo } => {
+                    emit(&ev_out, &ctx_out, UiEvent::OtpRequested { prompt, tokeninfo });
+                }
+                UiBridgeEvent::CertUntrusted {
+                    fingerprint,
+                    message,
+                } => {
+                    saw_terminal_error = true;
+                    *st_out.bridge_stdin.lock().await = None;
+                    emit(
+                        &ev_out,
+                        &ctx_out,
+                        UiEvent::CertUntrusted {
+                            profile_name: prof_name_owned.clone(),
+                            fingerprint,
+                            message,
+                        },
+                    );
+                }
+                UiBridgeEvent::Connected {
+                    profile_name,
+                    provider,
+                    gateway,
+                    iface,
+                    local_ip,
+                    peer_ip,
+                    mtu,
+                    dns_servers,
+                    dns_port,
+                    cgroup,
+                    mode,
+                    route_all_host,
+                    mapped_cidrs,
+                } => {
+                    saw_connected = true;
+                    *st_out.bridge_stdin.lock().await = None;
+                    emit(
+                        &ev_out,
+                        &ctx_out,
+                        UiEvent::Connected(StatusInfo {
+                            profile_name,
+                            provider,
+                            gateway,
+                            iface,
+                            local_ip,
+                            peer_ip,
+                            mtu,
+                            dns_servers,
+                            dns_port,
+                            cgroup,
+                            mode,
+                            route_all_host,
+                            mapped_cidrs,
+                            uptime_secs: 0,
+                            tx_bytes: 0,
+                            rx_bytes: 0,
+                            tx_packets: 0,
+                            rx_packets: 0,
+                            proc_count: 0,
+                        }),
+                    );
+                }
+                UiBridgeEvent::Error { message } => {
+                    saw_terminal_error = true;
+                    *st_out.bridge_stdin.lock().await = None;
+                    emit(
+                        &ev_out,
+                        &ctx_out,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: message,
+                        },
+                    );
+                }
+                UiBridgeEvent::Disconnected { reason } => {
+                    *st_out.bridge_stdin.lock().await = None;
+                    emit(
+                        &ev_out,
+                        &ctx_out,
+                        UiEvent::StatusUpdated {
+                            status: None,
+                            procs: Vec::new(),
+                        },
+                    );
+                    emit(
+                        &ev_out,
+                        &ctx_out,
+                        UiEvent::Notice {
+                            is_error: false,
+                            text: reason,
+                        },
+                    );
+                }
+            }
+        }
+
+        *st_out.bridge_stdin.lock().await = None;
+        if let Ok(exit) = child.wait().await {
+            if !exit.success() && !saw_terminal_error {
+                let msg = if exit.code() == Some(126) || exit.code() == Some(127) {
+                    "Administrator authentication (pkexec) was cancelled or denied.".to_string()
+                } else {
+                    format!("rusty-vpnclient daemon exited ({exit})")
+                };
+                emit(
+                    &ev_out,
+                    &ctx_out,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: msg,
+                    },
+                );
+            }
+            if saw_connected || !saw_terminal_error {
+                emit(
+                    &ev_out,
+                    &ctx_out,
+                    UiEvent::StatusUpdated {
+                        status: None,
+                        procs: Vec::new(),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(())
+}
+
+async fn run_pkexec_cleanup(profile: &ProfileConfig) -> Result<()> {
+    let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
+    let out = Command::new(find_pkexec())
+        .arg(&exe)
+        .arg("cleanup")
+        .arg("--iface")
+        .arg(&profile.iface)
+        .arg("--cgroup")
+        .arg(&profile.cgroup)
+        .arg("--table")
+        .arg(profile.table.to_string())
+        .arg("--fwmark")
+        .arg(format!("0x{:x}", profile.fwmark))
+        .arg("--socket")
+        .arg(&profile.socket_path)
+        .output()
+        .await
+        .context("failed running `pkexec rusty-vpnclient cleanup`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("cleanup failed ({}): {}", out.status, stderr.trim());
+    }
+    Ok(())
+}
