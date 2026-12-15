@@ -1,6 +1,6 @@
 [package]
 name = "rusty-vpnclient"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Pure-Rust multi-provider Linux VPN client (FortiGate, WireGuard, AnyConnect, GlobalProtect, F5) with per-app cgroup v2 policy routing"
 license = "MIT"

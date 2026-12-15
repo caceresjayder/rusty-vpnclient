@@ -46,6 +46,26 @@ This downloads the verified release tarball from GitHub Releases and runs `rusty
 3. The desktop application launcher (`rusty-vpnclient.desktop`) & original SVG icon ([logo.svg](assets/logo.svg))
 4. The Ubuntu GNOME top-bar tray widget (`rusty-vpnclient tray`) + login autostart (`~/.config/autostart/rusty-vpnclient-tray.desktop`)
 
+### Debian / Ubuntu (`.deb` Package)
+
+Download the `.deb` for your architecture from [GitHub Releases](https://github.com/caceresjayder/rusty-vpnclient/releases/latest) (`amd64` or `arm64`) and install with `apt`:
+
+```sh
+sudo apt install ./rusty-vpnclient_0.1.1_amd64.deb
+```
+
+### Standalone Binary (Direct Download)
+
+Every release also publishes stripped standalone binaries (`rusty-vpnclient-x86_64-unknown-linux-gnu` and `rusty-vpnclient-aarch64-unknown-linux-gnu`):
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSLO https://github.com/caceresjayder/rusty-vpnclient/releases/latest/download/rusty-vpnclient-x86_64-unknown-linux-gnu
+curl --proto '=https' --tlsv1.2 -fsSLO https://github.com/caceresjayder/rusty-vpnclient/releases/latest/download/SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt
+chmod +x rusty-vpnclient-x86_64-unknown-linux-gnu
+sudo ./rusty-vpnclient-x86_64-unknown-linux-gnu install
+```
+
 ### Installer Options
 
 - **Pin a specific version**:
@@ -224,9 +244,9 @@ sudo ./target/release/rusty-vpnclient install
 
 ### Automated GitHub Releases
 
-CI (`.github/workflows/ci.yml`) runs `sh -n install.sh`, `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on every push to `main` and pull request.
+CI (`.github/workflows/ci.yml`) runs `sh -n` + `shellcheck`, `cargo fmt --check`, `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` on every push to `main` and pull request.
 
-Tagging a version triggers `.github/workflows/release.yml` to build stripped binaries for `x86_64-unknown-linux-gnu` (`ubuntu-24.04`) and `aarch64-unknown-linux-gnu` (`ubuntu-24.04-arm`), generate `SHA256SUMS.txt`, and publish the GitHub Release along with `install.sh`:
+Tagging a version triggers `.github/workflows/release.yml` to build and publish SLSA provenance-attested assets for `x86_64-unknown-linux-gnu` (`amd64`, `ubuntu-24.04`) and `aarch64-unknown-linux-gnu` (`arm64`, `ubuntu-24.04-arm`): standalone stripped binaries, `.tar.gz` archives, `.deb` packages, `SHA256SUMS.txt`, and `install.sh`:
 
 ```sh
 git tag -a v0.1.0 -m "Release v0.1.0"
