@@ -112,6 +112,8 @@ else
     TARGET_UID="$(id -u)"
     log "Running unified installer with sudo (installs /usr/local/bin/rusty-vpnclient, daemon, UI launcher, and GNOME top-bar tray)..."
     if [ -r /dev/tty ]; then
+        # Intentionally attach /dev/tty to sudo's own stdin so `curl ... | sh` can prompt for a password.
+        # shellcheck disable=SC2024
         sudo "$BIN" install --user "$TARGET_UID" </dev/tty
     else
         sudo "$BIN" install --user "$TARGET_UID"

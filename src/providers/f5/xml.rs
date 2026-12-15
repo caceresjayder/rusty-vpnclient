@@ -30,7 +30,7 @@ pub fn parse_f5_vpn_xml(xml: &str) -> Result<F5VpnConfig> {
                 stack.push(String::from_utf8_lossy(e.name().as_ref()).to_string());
             }
             Ok(Event::Text(ref e)) => {
-                let text = e.unescape().unwrap_or_default().trim().to_string();
+                let text = e.xml10_content().unwrap_or_default().trim().to_string();
                 if text.is_empty() {
                     buf.clear();
                     continue;

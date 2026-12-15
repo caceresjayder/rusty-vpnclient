@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use crate::providers::http_util::xml_escape;
+use crate::providers::http_util::{decode_xml_general_ref, xml_escape};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormField {
@@ -109,7 +109,7 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
                     let a = a.context("invalid XML attribute")?;
                     let k = String::from_utf8_lossy(a.key.as_ref()).to_string();
                     let v = a
-                        .unescape_value()
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .context("invalid attr value")?
                         .to_string();
                     attrs.push((k, v));
@@ -154,7 +154,7 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
                     let a = a.context("invalid XML attribute")?;
                     let k = String::from_utf8_lossy(a.key.as_ref()).to_string();
                     let v = a
-                        .unescape_value()
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .context("invalid attr value")?
                         .to_string();
                     attrs.push((k, v));
@@ -182,7 +182,7 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
                 }
             }
             Ok(Event::Text(ref e)) => {
-                let text = e.unescape().context("invalid XML text")?.to_string();
+                let text = e.xml10_content().context("invalid XML text")?.to_string();
                 if in_opaque {
                     opaque_buf.push_str(&xml_escape(text.trim()));
                 } else if let Some(top) = stack.last() {
@@ -204,6 +204,11 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
                             _ => {}
                         }
                     }
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if in_opaque {
+                    opaque_buf.push_str(&xml_escape(&decode_xml_general_ref(e)));
                 }
             }
             Ok(Event::End(ref e)) => {

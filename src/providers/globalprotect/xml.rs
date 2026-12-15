@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use crate::providers::http_util::decode_xml_general_ref;
 use crate::providers::SplitTunnelRoute;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +45,7 @@ pub fn parse_gp_portal_gateways(xml: &str) -> Vec<String> {
                 if tag == "entry" && stack.iter().any(|s| s == "gateways") {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == b"name" {
-                            if let Ok(v) = a.unescape_value() {
+                            if let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                 let trimmed = v.trim().to_string();
                                 if !trimmed.is_empty() && !out.contains(&trimmed) {
                                     out.push(trimmed);
@@ -60,7 +61,7 @@ pub fn parse_gp_portal_gateways(xml: &str) -> Vec<String> {
                 if tag == "entry" && stack.iter().any(|s| s == "gateways") {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == b"name" {
-                            if let Ok(v) = a.unescape_value() {
+                            if let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                                 let trimmed = v.trim().to_string();
                                 if !trimmed.is_empty() && !out.contains(&trimmed) {
                                     out.push(trimmed);
@@ -111,7 +112,7 @@ pub fn parse_gp_login_response(xml: &str) -> Result<GpLoginOutcome> {
                 }
             }
             Ok(Event::Text(ref e)) => {
-                let text = e.unescape().unwrap_or_default().to_string();
+                let text = e.xml10_content().unwrap_or_default().to_string();
                 if in_arg {
                     current_arg.push_str(&text);
                 } else if let Some(top) = stack.last() {
@@ -124,6 +125,11 @@ pub fn parse_gp_login_response(xml: &str) -> Result<GpLoginOutcome> {
                             _ => {}
                         }
                     }
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if in_arg {
+                    current_arg.push_str(&decode_xml_general_ref(e));
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -192,7 +198,7 @@ pub fn parse_gp_getconfig_xml(xml: &str) -> Result<GpConfig> {
                 stack.push(String::from_utf8_lossy(e.name().as_ref()).to_string());
             }
             Ok(Event::Text(ref e)) => {
-                let text = e.unescape().unwrap_or_default().trim().to_string();
+                let text = e.xml10_content().unwrap_or_default().trim().to_string();
                 if text.is_empty() {
                     buf.clear();
                     continue;
