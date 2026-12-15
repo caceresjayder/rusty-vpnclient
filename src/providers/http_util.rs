@@ -108,6 +108,21 @@ pub fn xml_escape(input: &str) -> String {
     out
 }
 
+pub fn decode_xml_general_ref(e: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = e.resolve_char_ref() {
+        return ch.to_string();
+    }
+    match e.decode().map(|s| s.into_owned()).as_deref() {
+        Ok("amp") => "&".to_string(),
+        Ok("lt") => "<".to_string(),
+        Ok("gt") => ">".to_string(),
+        Ok("quot") => "\"".to_string(),
+        Ok("apos") => "'".to_string(),
+        Ok(other) => format!("&{other};"),
+        Err(_) => String::new(),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct HttpEndpoint<'a> {
     pub tls_mode: &'a TlsVerifyMode,

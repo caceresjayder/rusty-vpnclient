@@ -30,7 +30,7 @@ hex = "0.4"
 ksni = { version = "0.3", features = ["tokio", "ayatana"] }
 libc = "0.2"
 oo7 = "0.7"
-quick-xml = "0.37"
+quick-xml = "0.41"
 rand = "0.8"
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }

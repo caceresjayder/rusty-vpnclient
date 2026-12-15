@@ -52,7 +52,11 @@ pub fn parse_vpn_xml(xml: &str) -> Result<VpnXmlConfig> {
             }
             Ok(Event::Text(ref e)) => {
                 if in_route {
-                    let text = e.unescape().context("invalid XML text")?.trim().to_string();
+                    let text = e
+                        .xml10_content()
+                        .context("invalid XML text")?
+                        .trim()
+                        .to_string();
                     match current_tag.as_deref() {
                         Some("dest") => pending_dest = Some(text),
                         Some("mask") => pending_mask = Some(text),
@@ -102,7 +106,7 @@ fn handle_element_attrs(
         let a = a.context("invalid XML attribute")?;
         let k = String::from_utf8_lossy(a.key.as_ref()).to_string();
         let v = a
-            .unescape_value()
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .context("invalid XML attr value")?
             .to_string();
         attrs.push((k, v));
