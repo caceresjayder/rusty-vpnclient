@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -5,6 +6,7 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Context, Result};
 
 use crate::config::SavedApp;
+#[cfg(target_os = "linux")]
 use crate::net::cgroup::pid_owner_uid;
 
 #[derive(Debug, Clone)]
@@ -14,6 +16,7 @@ pub struct UserProcess {
     pub cmdline: String,
 }
 
+#[cfg(not(windows))]
 pub fn default_saved_apps() -> Vec<SavedApp> {
     vec![
         SavedApp {
@@ -31,6 +34,29 @@ pub fn default_saved_apps() -> Vec<SavedApp> {
         SavedApp {
             name: "Check VPN IP".to_string(),
             command: "sh -c 'curl -s https://ifconfig.me && echo'".to_string(),
+        },
+    ]
+}
+
+#[cfg(windows)]
+pub fn default_saved_apps() -> Vec<SavedApp> {
+    vec![
+        SavedApp {
+            name: "Microsoft Edge".to_string(),
+            command: "msedge".to_string(),
+        },
+        SavedApp {
+            name: "Google Chrome".to_string(),
+            command: "chrome".to_string(),
+        },
+        SavedApp {
+            name: "PowerShell".to_string(),
+            command: "powershell".to_string(),
+        },
+        SavedApp {
+            name: "Check VPN IP".to_string(),
+            command: "powershell -NoExit -Command \"Invoke-RestMethod https://ifconfig.me\""
+                .to_string(),
         },
     ]
 }
@@ -112,6 +138,7 @@ pub fn split_command_line(input: &str) -> Result<Vec<String>> {
 }
 
 /// Scans `/proc` for running desktop user processes eligible to attach to the VPN cgroup.
+#[cfg(target_os = "linux")]
 pub fn list_attachable_user_processes(exclude_pids: &[u32]) -> Vec<UserProcess> {
     let my_uid = unsafe { libc::getuid() };
     let my_pid = std::process::id();
@@ -167,24 +194,44 @@ pub fn list_attachable_user_processes(exclude_pids: &[u32]) -> Vec<UserProcess> 
     procs
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn list_attachable_user_processes(_exclude_pids: &[u32]) -> Vec<UserProcess> {
+    Vec::new()
+}
+
 pub fn launch_command_in_vpn(socket_path: &Path, command_line: &str) -> Result<()> {
     let argv = split_command_line(command_line)?;
-    let exe =
-        std::env::current_exe().context("failed resolving current rusty-vpnclient executable")?;
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe()
+            .context("failed resolving current rusty-vpnclient executable")?;
 
-    let mut cmd = Command::new(exe);
-    cmd.arg("run")
-        .arg("--socket")
-        .arg(socket_path)
-        .arg("--")
-        .args(&argv)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        let mut cmd = Command::new(exe);
+        cmd.arg("run")
+            .arg("--socket")
+            .arg(socket_path)
+            .arg("--")
+            .args(&argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
 
-    cmd.spawn()
-        .with_context(|| format!("failed spawning `{}` inside VPN cgroup", argv[0]))?;
-    Ok(())
+        cmd.spawn()
+            .with_context(|| format!("failed spawning `{}` inside VPN cgroup", argv[0]))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket_path;
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .with_context(|| format!("failed launching `{}`", argv[0]))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -23,8 +23,7 @@ async fn test_persistent_ipc_daemon_lifecycle() {
     fs::create_dir_all(&dir).unwrap();
     let sock_path = dir.join("control.sock");
 
-    let my_uid = unsafe { libc::getuid() };
-    let my_gid = unsafe { libc::getgid() };
+    let (my_uid, my_gid) = rusty_vpnclient::platform::current_user_uid_gid();
     let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

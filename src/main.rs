@@ -1,4 +1,5 @@
 use std::io::{IsTerminal, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,6 +21,7 @@ use rusty_vpnclient::ipc::{
 };
 use rusty_vpnclient::net::cgroup::pid_cgroup_path;
 use rusty_vpnclient::net::cleanup_stale;
+use rusty_vpnclient::platform::is_elevated;
 use rusty_vpnclient::providers::wireguard::config_parser::{
     apply_parsed_conf_to_profile, parse_wireguard_conf,
 };
@@ -355,6 +357,10 @@ struct DaemonArgs {
     /// GID for socket ownership
     #[arg(long)]
     allowed_gid: Option<u32>,
+
+    /// Internal: run as Windows Service Control Manager dispatcher
+    #[arg(long, hide = true)]
+    windows_service: bool,
 }
 
 #[derive(Debug, Args)]
@@ -462,26 +468,34 @@ struct SelfUpdateArgs {
 }
 
 fn resolve_target_user(user_arg: Option<&str>) -> Result<(u32, u32)> {
-    match user_arg {
-        Some(u) => {
-            if let Ok(uid) = u.parse::<u32>() {
-                let gid = unsafe {
-                    let pw = libc::getpwuid(uid as libc::uid_t);
-                    if pw.is_null() {
-                        uid
-                    } else {
-                        (*pw).pw_gid
-                    }
-                };
+    #[cfg(unix)]
+    {
+        match user_arg {
+            Some(u) => {
+                if let Ok(uid) = u.parse::<u32>() {
+                    let gid = unsafe {
+                        let pw = libc::getpwuid(uid as libc::uid_t);
+                        if pw.is_null() {
+                            uid
+                        } else {
+                            (*pw).pw_gid
+                        }
+                    };
+                    Ok((uid, gid))
+                } else {
+                    uid_gid_for_username(u)
+                }
+            }
+            None => {
+                let (uid, gid, _) = invoking_user_identity();
                 Ok((uid, gid))
-            } else {
-                uid_gid_for_username(u)
             }
         }
-        None => {
-            let (uid, gid, _) = invoking_user_identity();
-            Ok((uid, gid))
-        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (user_arg, uid_gid_for_username);
+        Ok(invoking_user_identity().0).map(|uid| (uid, 0))
     }
 }
 
@@ -572,6 +586,21 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(windows)]
+    if let Commands::Daemon(ref d) = cli.command {
+        if d.windows_service {
+            let (def_uid, def_gid, _) = invoking_user_identity();
+            let allowed_uid = d.allowed_uid.unwrap_or(def_uid);
+            let allowed_gid = d.allowed_gid.unwrap_or(def_gid);
+            let socket_path = resolve_socket_path(&cli);
+            return rusty_vpnclient::systemd::run_windows_service_dispatcher(ServiceOptions {
+                socket_path,
+                allowed_uid,
+                allowed_gid,
+            });
+        }
+    }
+
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async_main(cli))
 }
@@ -592,6 +621,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
 
         Commands::Daemon(args) => {
+            let _ = args.windows_service;
             let (def_uid, def_gid, _) = invoking_user_identity();
             let allowed_uid = args.allowed_uid.unwrap_or(def_uid);
             let allowed_gid = args.allowed_gid.unwrap_or(def_gid);
@@ -813,16 +843,31 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
 
         Commands::Run(args) => {
-            let socket_path = resolve_socket_path(&cli);
-            match send_ipc_request(&socket_path, &IpcRequest::JoinCgroup).await? {
-                IpcResponse::Ok => {}
-                IpcResponse::Error { message } => bail!("{message}"),
-                other => bail!("unexpected IPC response: {other:?}"),
-            }
+            #[cfg(unix)]
+            {
+                let socket_path = resolve_socket_path(&cli);
+                match send_ipc_request(&socket_path, &IpcRequest::JoinCgroup).await? {
+                    IpcResponse::Ok => {}
+                    IpcResponse::Error { message } => bail!("{message}"),
+                    other => bail!("unexpected IPC response: {other:?}"),
+                }
 
-            let prog = &args.cmd[0];
-            let err = Command::new(prog).args(&args.cmd[1..]).exec();
-            Err(anyhow::Error::new(err)).with_context(|| format!("failed executing '{prog}'"))
+                let prog = &args.cmd[0];
+                let err = Command::new(prog).args(&args.cmd[1..]).exec();
+                Err(anyhow::Error::new(err)).with_context(|| format!("failed executing '{prog}'"))
+            }
+            #[cfg(not(unix))]
+            {
+                let prog = &args.cmd[0];
+                let status = Command::new(prog)
+                    .args(&args.cmd[1..])
+                    .status()
+                    .with_context(|| format!("failed executing '{prog}'"))?;
+                if !status.success() {
+                    bail!("'{prog}' exited with {status}");
+                }
+                Ok(())
+            }
         }
 
         Commands::Attach(args) => {
@@ -973,8 +1018,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
 
         Commands::Cleanup(args) => {
-            if unsafe { libc::geteuid() } != 0 {
-                bail!("`rusty-vpnclient cleanup` requires root privileges (use `sudo rusty-vpnclient cleanup`)");
+            if !is_elevated() {
+                bail!("`rusty-vpnclient cleanup` requires Administrator / root privileges");
             }
             let prof = load_selected_profile(&cli).unwrap_or_default();
             let iface = args.iface.as_deref().unwrap_or(if prof.iface.is_empty() {
@@ -1158,8 +1203,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                 stage_update(&endpoints, &target_tag, install_method.clone(), arch).await?;
             println!("Verified SHA-256: {}", staged.sha256);
 
-            let elevation = if !install_method.needs_root() || unsafe { libc::geteuid() } == 0 {
+            let elevation = if !install_method.needs_root() || is_elevated() {
                 ElevationMethod::Direct
+            } else if cfg!(windows) {
+                ElevationMethod::Uac
             } else if args.pkexec {
                 ElevationMethod::Pkexec
             } else {

@@ -19,6 +19,7 @@ use crate::daemon::{UiBridgeEvent, UiBridgeInbound};
 use crate::ipc::{send_ipc_request, DaemonStateSnapshot, IpcRequest, IpcResponse, StatusInfo};
 use crate::keyring::{SecretKind, SystemKeyring};
 use crate::net::cgroup::{pid_cgroup_path, ProcInfo};
+use crate::platform::{current_user_uid_gid, is_elevated};
 use crate::ui::apps::{
     default_saved_apps, launch_command_in_vpn, list_attachable_user_processes, UserProcess,
 };
@@ -619,7 +620,7 @@ async fn handle_command(
                         },
                     );
                 }
-            } else if let Err(e) = connect_via_pkexec(
+            } else if let Err(e) = connect_via_elevated_bridge(
                 &profile_name,
                 &profile,
                 override_password,
@@ -863,7 +864,7 @@ async fn handle_command(
                 )
                 .await
             } else {
-                run_pkexec_cleanup(&profile).await
+                run_elevated_cleanup(&profile).await
             };
             match res {
                 Ok(()) => emit(
@@ -885,19 +886,23 @@ async fn handle_command(
             }
         }
 
-        UiCommand::InstallDaemon => match run_pkexec_install_daemon().await {
+        UiCommand::InstallDaemon => match run_elevated_install_daemon().await {
             Ok(()) => {
                 emit(
                     &ev_tx,
                     &ctx,
                     UiEvent::TrayAutostartStatus(is_tray_autostart_enabled()),
                 );
+                #[cfg(windows)]
+                let msg = "Installed Rusty VPNClient Windows service, Start Menu shortcut, and system tray widget!".to_string();
+                #[cfg(not(windows))]
+                let msg = "Installed Rusty VPNClient daemon, desktop UI launcher, and GNOME top-bar tray widget!".to_string();
                 emit(
                     &ev_tx,
                     &ctx,
                     UiEvent::Notice {
                         is_error: false,
-                        text: "Installed Rusty VPNClient daemon, desktop UI launcher, and GNOME top-bar tray widget!".to_string(),
+                        text: msg,
                     },
                 );
             }
@@ -1023,14 +1028,13 @@ async fn handle_command(
                 let staged =
                     stage_update(&endpoints, &target_tag, install_method.clone(), arch).await?;
 
-                if install_method.needs_root() && unsafe { libc::geteuid() } != 0 {
-                    emit(
-                        &ev_tx,
-                        &ctx,
-                        UiEvent::UpdateProgress(
-                            "Waiting for administrator authentication (pkexec)...".to_string(),
-                        ),
-                    );
+                if install_method.needs_root() && !is_elevated() {
+                    let wait_msg = if cfg!(windows) {
+                        "Waiting for administrator authentication (UAC)..."
+                    } else {
+                        "Waiting for administrator authentication (pkexec)..."
+                    };
+                    emit(&ev_tx, &ctx, UiEvent::UpdateProgress(wait_msg.to_string()));
                 } else {
                     emit(
                         &ev_tx,
@@ -1045,9 +1049,14 @@ async fn handle_command(
                 let staged_sha = staged.sha256.clone();
                 let label = install_method.display_label().to_string();
                 let bin_path = install_method.binary_path().to_path_buf();
+                let elev = if cfg!(windows) {
+                    ElevationMethod::Uac
+                } else {
+                    ElevationMethod::Pkexec
+                };
 
                 let report = tokio::task::spawn_blocking(move || {
-                    apply_staged_with_privilege(&staged, ElevationMethod::Pkexec, uid, gid)
+                    apply_staged_with_privilege(&staged, elev, uid, gid)
                 })
                 .await
                 .context("update installer task panicked")??;
@@ -1098,12 +1107,24 @@ async fn handle_command(
     }
 }
 
+#[cfg(unix)]
 fn find_pkexec() -> &'static str {
     if Path::new("/usr/bin/pkexec").exists() {
         "/usr/bin/pkexec"
     } else {
         "pkexec"
     }
+}
+
+#[cfg(unix)]
+fn current_uid_for_pkexec() -> u32 {
+    current_user_uid_gid().0
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn current_uid_for_pkexec() -> u32 {
+    current_user_uid_gid().0
 }
 
 async fn is_persistent_daemon_running(socket_path: &Path) -> bool {
@@ -1272,9 +1293,10 @@ async fn connect_via_daemon(
     .await
 }
 
-async fn run_pkexec_install_daemon() -> Result<()> {
+#[cfg(unix)]
+async fn run_elevated_install_daemon() -> Result<()> {
     let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
-    let uid = unsafe { libc::getuid() };
+    let uid = current_uid_for_pkexec();
     let out = Command::new(find_pkexec())
         .arg(&exe)
         .arg("install")
@@ -1293,6 +1315,32 @@ async fn run_pkexec_install_daemon() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+async fn run_elevated_install_daemon() -> Result<()> {
+    let exe = std::env::current_exe().context("failed locating rusty-vpnclient.exe")?;
+    if is_elevated() {
+        let out = Command::new(&exe)
+            .arg("install")
+            .output()
+            .await
+            .context("failed running `rusty-vpnclient install`")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("install failed ({}): {}", out.status, stderr.trim());
+        }
+        return Ok(());
+    }
+    let code = tokio::task::spawn_blocking(move || {
+        crate::platform::run_elevated_and_wait(&exe, &["install".to_string()])
+    })
+    .await
+    .context("elevated install task panicked")??;
+    if code != 0 {
+        bail!("elevated Windows service install failed (exit code {code})");
+    }
+    Ok(())
+}
+
 fn format_host_arg(host: &str, port: u16) -> String {
     let trimmed = host.trim();
     if trimmed.contains(':') && !trimmed.starts_with('[') {
@@ -1305,7 +1353,7 @@ fn format_host_arg(host: &str, port: u16) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn connect_via_pkexec(
+async fn connect_via_elevated_bridge(
     profile_name: &str,
     profile: &ProfileConfig,
     override_password: Option<String>,
@@ -1329,9 +1377,22 @@ async fn connect_via_pkexec(
     *state.active_socket.write().await = PathBuf::from(&profile.socket_path);
 
     let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
-    let mut cmd = Command::new(find_pkexec());
-    cmd.arg(&exe)
-        .arg("up")
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new(find_pkexec());
+        c.arg(&exe);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        if !is_elevated() {
+            bail!(
+                "Windows background service is offline. Click \"Install Service (Daemon + UI + Tray)\" (UAC) or run the UI as Administrator."
+            );
+        }
+        Command::new(&exe)
+    };
+    cmd.arg("up")
         .arg("--ui-bridge")
         .arg("--provider")
         .arg(profile.provider.cli_slug())
@@ -1613,7 +1674,8 @@ async fn connect_via_pkexec(
     Ok(())
 }
 
-async fn run_pkexec_cleanup(profile: &ProfileConfig) -> Result<()> {
+#[cfg(unix)]
+async fn run_elevated_cleanup(profile: &ProfileConfig) -> Result<()> {
     let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
     let out = Command::new(find_pkexec())
         .arg(&exe)
@@ -1634,6 +1696,38 @@ async fn run_pkexec_cleanup(profile: &ProfileConfig) -> Result<()> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!("cleanup failed ({}): {}", out.status, stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn run_elevated_cleanup(profile: &ProfileConfig) -> Result<()> {
+    let exe = std::env::current_exe().context("failed locating rusty-vpnclient.exe")?;
+    let args = vec![
+        "cleanup".to_string(),
+        "--iface".to_string(),
+        profile.iface.clone(),
+        "--socket".to_string(),
+        profile.socket_path.clone(),
+    ];
+    if is_elevated() {
+        let out = Command::new(&exe)
+            .args(&args)
+            .output()
+            .await
+            .context("failed running `rusty-vpnclient cleanup`")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("cleanup failed ({}): {}", out.status, stderr.trim());
+        }
+        return Ok(());
+    }
+    let code =
+        tokio::task::spawn_blocking(move || crate::platform::run_elevated_and_wait(&exe, &args))
+            .await
+            .context("elevated cleanup task panicked")??;
+    if code != 0 {
+        bail!("elevated cleanup failed (exit code {code})");
     }
     Ok(())
 }

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::time::Duration;
@@ -196,6 +197,7 @@ pub fn build_client_config(mode: &TlsVerifyMode) -> Result<Arc<ClientConfig>> {
 }
 
 /// Applies Linux `SO_MARK` to a socket descriptor so daemon-originated traffic bypasses VPN routing loops.
+#[cfg(target_os = "linux")]
 pub fn set_socket_mark(fd: RawFd, mark: u32) -> Result<()> {
     if mark == 0 {
         return Ok(());
@@ -213,6 +215,11 @@ pub fn set_socket_mark(fd: RawFd, mark: u32) -> Result<()> {
         let err = std::io::Error::last_os_error();
         anyhow::bail!("setsockopt(SO_MARK=0x{mark:x}) on gateway socket failed: {err}");
     }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_socket_mark(_fd: i32, _mark: u32) -> Result<()> {
     Ok(())
 }
 
@@ -255,7 +262,10 @@ pub async fn connect_tls_addr_marked(
         } else {
             TcpSocket::new_v6().context("failed creating IPv6 TCP socket")?
         };
+        #[cfg(target_os = "linux")]
         set_socket_mark(sock.as_raw_fd(), mark)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = mark;
         tokio::time::timeout(Duration::from_secs(15), sock.connect(addr))
             .await
             .with_context(|| format!("TCP connect to {addr} timed out"))?

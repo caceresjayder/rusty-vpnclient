@@ -1,6 +1,10 @@
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +13,10 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tracing::{debug, warn};
@@ -151,6 +158,7 @@ pub struct PeerCred {
     pub gid: u32,
 }
 
+#[cfg(unix)]
 pub fn get_peer_cred(stream: &UnixStream) -> Result<PeerCred> {
     let mut ucred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -175,6 +183,147 @@ pub fn get_peer_cred(stream: &UnixStream) -> Result<PeerCred> {
         uid: ucred.uid,
         gid: ucred.gid,
     })
+}
+
+/// Maps arbitrary test socket paths on Windows to a valid `\\.\pipe\...` name,
+/// leaving existing `\\.\pipe\...` names unchanged.
+pub fn normalize_windows_pipe_name_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(r"\\.\pipe\") {
+        return trimmed.to_string();
+    }
+    #[cfg(windows)]
+    {
+        let digest = hex::encode(Sha256::digest(trimmed.as_bytes()));
+        format!(r"\\.\pipe\rusty-vpnclient-{}", &digest[..16])
+    }
+    #[cfg(not(windows))]
+    {
+        format!(r"\\.\pipe\rusty-vpnclient-{}", trimmed.len())
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_pipe_name(path: &Path) -> String {
+    normalize_windows_pipe_name_str(&path.to_string_lossy())
+}
+
+pub struct ControlStream {
+    #[cfg(unix)]
+    inner: UnixStream,
+    #[cfg(windows)]
+    inner: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+impl ControlStream {
+    pub async fn read_request_line(&mut self) -> Result<Option<String>> {
+        let mut reader = BufReader::new(&mut self.inner);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(line))
+        }
+    }
+
+    pub async fn write_response(&mut self, resp: &IpcResponse) -> Result<()> {
+        let mut json = serde_json::to_string(resp)?;
+        json.push('\n');
+        self.inner.write_all(json.as_bytes()).await?;
+        self.inner.flush().await?;
+        Ok(())
+    }
+}
+
+pub struct ControlListener {
+    #[cfg(unix)]
+    inner: UnixListener,
+    #[cfg(windows)]
+    pipe_name: String,
+    #[cfg(windows)]
+    next_server: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+}
+
+#[cfg(windows)]
+fn create_pipe_instance(
+    pipe_name: &str,
+    first_instance: bool,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    // SYSTEM (GA), Built-in Administrators (GA), Authenticated Users (GRGW)
+    let sddl = crate::platform::to_wide_nul("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(std::io::Error::last_os_error())
+            .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
+    }
+
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first_instance)
+        .reject_remote_clients(true);
+    let res = unsafe {
+        opts.create_with_security_attributes_raw(
+            pipe_name,
+            &mut sa as *mut SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
+        )
+    };
+    unsafe {
+        let _ = LocalFree(sd);
+    }
+
+    res.with_context(|| format!("failed creating Windows Named Pipe {pipe_name}"))
+}
+
+impl ControlListener {
+    pub async fn accept(&mut self) -> Result<(ControlStream, PeerCred)> {
+        #[cfg(unix)]
+        {
+            let (stream, _) = self.inner.accept().await?;
+            let cred = get_peer_cred(&stream)?;
+            Ok((ControlStream { inner: stream }, cred))
+        }
+        #[cfg(windows)]
+        {
+            let server = match self.next_server.take() {
+                Some(s) => s,
+                None => create_pipe_instance(&self.pipe_name, false)?,
+            };
+            server.connect().await?;
+            // Immediately prepare the next listening pipe instance so concurrent clients don't miss the window
+            if let Ok(next) = create_pipe_instance(&self.pipe_name, false) {
+                self.next_server = Some(next);
+            }
+            Ok((
+                ControlStream { inner: server },
+                PeerCred {
+                    pid: 0,
+                    uid: 0,
+                    gid: 0,
+                },
+            ))
+        }
+    }
 }
 
 pub struct DaemonMetrics {
@@ -219,11 +368,12 @@ pub struct IpcServerContext {
     pub allow_cgroup_ops: bool,
 }
 
+#[cfg(unix)]
 pub fn bind_control_socket(
     socket_path: &Path,
     allowed_uid: u32,
     allowed_gid: u32,
-) -> Result<UnixListener> {
+) -> Result<ControlListener> {
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed creating socket dir {}", parent.display()))?;
@@ -256,11 +406,25 @@ pub fn bind_control_socket(
         }
     }
 
-    Ok(listener)
+    Ok(ControlListener { inner: listener })
+}
+
+#[cfg(windows)]
+pub fn bind_control_socket(
+    socket_path: &Path,
+    _allowed_uid: u32,
+    _allowed_gid: u32,
+) -> Result<ControlListener> {
+    let pipe_name = normalize_windows_pipe_name(socket_path);
+    let server = create_pipe_instance(&pipe_name, true)?;
+    Ok(ControlListener {
+        pipe_name,
+        next_server: Some(server),
+    })
 }
 
 pub async fn run_ipc_server(
-    listener: UnixListener,
+    mut listener: ControlListener,
     ctx: IpcServerContext,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -273,10 +437,10 @@ pub async fn run_ipc_server(
             }
             res = listener.accept() => {
                 match res {
-                    Ok((stream, _)) => {
+                    Ok((stream, cred)) => {
                         let ctx_c = ctx.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_client(stream, ctx_c).await {
+                            if let Err(e) = handle_client(stream, cred, ctx_c).await {
                                 debug!("IPC client closed with error: {e:#}");
                             }
                         });
@@ -290,15 +454,14 @@ pub async fn run_ipc_server(
     }
 }
 
-async fn handle_client(stream: UnixStream, ctx: IpcServerContext) -> Result<()> {
-    let cred = get_peer_cred(&stream)?;
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
+async fn handle_client(
+    mut stream: ControlStream,
+    cred: PeerCred,
+    ctx: IpcServerContext,
+) -> Result<()> {
+    let Some(line) = stream.read_request_line().await? else {
         return Ok(());
-    }
+    };
 
     let resp = if cred.uid != ctx.allowed_uid && cred.uid != 0 {
         IpcResponse::Error {
@@ -316,11 +479,7 @@ async fn handle_client(stream: UnixStream, ctx: IpcServerContext) -> Result<()> 
         }
     };
 
-    let mut json = serde_json::to_string(&resp)?;
-    json.push('\n');
-    write_half.write_all(json.as_bytes()).await?;
-    write_half.flush().await?;
-    Ok(())
+    stream.write_response(&resp).await
 }
 
 pub fn attach_pid_checked(
@@ -522,6 +681,7 @@ fn build_foreground_status(ctx: &IpcServerContext) -> StatusInfo {
     }
 }
 
+#[cfg(unix)]
 pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse> {
     let stream = UnixStream::connect(socket_path).await.with_context(|| {
         format!(
@@ -547,6 +707,47 @@ pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<Ip
     Ok(resp)
 }
 
+#[cfg(windows)]
+pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse> {
+    use std::time::Duration;
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
+    let pipe_name = normalize_windows_pipe_name(socket_path);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut client = loop {
+        match ClientOptions::new().open(&pipe_name) {
+            Ok(c) => break c,
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                    && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed connecting to rusty-vpnclient Windows service pipe {pipe_name}")
+                });
+            }
+        }
+    };
+
+    let mut json = serde_json::to_string(req)?;
+    json.push('\n');
+    client.write_all(json.as_bytes()).await?;
+    client.flush().await?;
+
+    let mut reader = BufReader::new(&mut client);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        bail!("rusty-vpnclient service closed IPC pipe without a response");
+    }
+    let resp: IpcResponse =
+        serde_json::from_str(&line).context("malformed IPC response from service")?;
+    Ok(resp)
+}
+
 pub fn default_socket_path_buf(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
@@ -559,11 +760,10 @@ mod tests {
     async fn test_ipc_roundtrip_and_so_peercred_auth() {
         let dir =
             std::env::temp_dir().join(format!("rusty-vpnclient-ipc-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let sock_path = dir.join("control.sock");
 
-        let my_uid = unsafe { libc::getuid() };
-        let my_gid = unsafe { libc::getgid() };
+        let (my_uid, my_gid) = crate::platform::current_user_uid_gid();
         let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -614,20 +814,20 @@ mod tests {
         assert!(matches!(resp_down, IpcResponse::Ok));
 
         let _ = srv.await;
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_ipc_rejects_unauthorized_uid() {
         let dir = std::env::temp_dir().join(format!(
             "rusty-vpnclient-ipc-auth-test-{}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let sock_path = dir.join("control.sock");
 
-        let my_uid = unsafe { libc::getuid() };
-        let my_gid = unsafe { libc::getgid() };
+        let (my_uid, my_gid) = crate::platform::current_user_uid_gid();
         let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -654,7 +854,8 @@ mod tests {
 
         let srv = tokio::spawn(run_ipc_server(listener, ctx, shutdown_rx));
 
-        // If running as non-root, UID mismatch must return Error
+        // If running as non-root on Unix, UID mismatch must return Error
+        #[cfg(unix)]
         if my_uid != 0 {
             let resp = send_ipc_request(&sock_path, &IpcRequest::Status)
                 .await
@@ -667,6 +868,6 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = srv.await;
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

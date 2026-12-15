@@ -1,28 +1,3 @@
-use std::fs::{self, File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
-
-use anyhow::{bail, Context, Result};
-use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
-use ksni::{Category, Icon, OfflineReason, Status, ToolTip, Tray, TrayMethods};
-use tokio::sync::mpsc;
-use tracing::{info, warn};
-
-use crate::config::{load_config, save_config, AppConfig, VpnProvider, DEFAULT_SOCKET_PATH};
-use crate::ipc::{send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo};
-use crate::keyring::{SecretKind, SystemKeyring};
-use crate::ui::apps::{default_saved_apps, launch_command_in_vpn};
-use crate::ui::desktop::{
-    install_tray_autostart, is_tray_autostart_enabled, uninstall_tray_autostart,
-};
-use crate::updater::{
-    apply_staged_with_privilege, check_for_updates, default_target_user_ids, detect_install_method,
-    stage_update, ArchTarget, ElevationMethod, UpdateCheckResult, UpdateOutcome, UpdaterEndpoints,
-    CURRENT_VERSION,
-};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayIconState {
     Disconnected,
@@ -31,686 +6,8 @@ pub enum TrayIconState {
     Attention,
 }
 
-#[derive(Debug, Clone)]
-pub enum TrayAction {
-    ConnectProfile(String),
-    Disconnect,
-    ReconnectNow,
-    LaunchApp { name: String, command: String },
-    OpenUi { profile: Option<String> },
-    ToggleAutostart(bool),
-    ToggleRouteAllHost(bool),
-    ReloadConfig,
-    CheckForUpdates,
-    InstallUpdate(String),
-    UpdateCheckFinished(std::result::Result<UpdateCheckResult, String>),
-    UpdateInstallFinished(std::result::Result<UpdateOutcome, String>),
-    Quit,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TrayPhaseKey {
-    Offline,
-    Idle,
-    Connecting {
-        profile_name: String,
-        gateway: String,
-    },
-    OtpRequired {
-        profile_name: String,
-        prompt: String,
-    },
-    CertUntrusted {
-        profile_name: String,
-        fingerprint: String,
-    },
-    Reconnecting {
-        profile_name: String,
-        attempt: u32,
-        next_retry_secs: u64,
-    },
-    Connected {
-        profile_name: String,
-        gateway: String,
-        iface: String,
-        local_ip: String,
-        route_all_host: bool,
-        proc_count: usize,
-    },
-    Error {
-        profile_name: String,
-        message: String,
-    },
-}
-
-impl TrayPhaseKey {
-    fn from_phase(phase: Option<&ConnectionPhase>) -> Self {
-        match phase {
-            None => Self::Offline,
-            Some(ConnectionPhase::Idle) => Self::Idle,
-            Some(ConnectionPhase::Connecting {
-                profile_name,
-                gateway,
-            }) => Self::Connecting {
-                profile_name: profile_name.clone(),
-                gateway: gateway.clone(),
-            },
-            Some(ConnectionPhase::OtpRequired {
-                profile_name,
-                prompt,
-                ..
-            }) => Self::OtpRequired {
-                profile_name: profile_name.clone(),
-                prompt: prompt.clone(),
-            },
-            Some(ConnectionPhase::CertUntrusted {
-                profile_name,
-                fingerprint,
-                ..
-            }) => Self::CertUntrusted {
-                profile_name: profile_name.clone(),
-                fingerprint: fingerprint.clone(),
-            },
-            Some(ConnectionPhase::Reconnecting {
-                profile_name,
-                attempt,
-                next_retry_secs,
-                ..
-            }) => Self::Reconnecting {
-                profile_name: profile_name.clone(),
-                attempt: *attempt,
-                next_retry_secs: *next_retry_secs,
-            },
-            Some(ConnectionPhase::Connected(s)) => Self::Connected {
-                profile_name: s.profile_name.clone(),
-                gateway: s.gateway.clone(),
-                iface: s.iface.clone(),
-                local_ip: s.local_ip.clone(),
-                route_all_host: s.route_all_host,
-                proc_count: s.proc_count,
-            },
-            Some(ConnectionPhase::Error {
-                profile_name,
-                message,
-            }) => Self::Error {
-                profile_name: profile_name.clone(),
-                message: message.clone(),
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TrayVisualSnapshot {
-    phase: TrayPhaseKey,
-    profile_modes: Vec<(String, bool)>,
-    saved_apps: Vec<(String, String)>,
-    autostart_enabled: bool,
-    last_notice: Option<String>,
-    default_profile: Option<String>,
-    update_available: Option<String>,
-    update_busy: bool,
-}
-
-fn effective_saved_apps_for(cfg: &AppConfig) -> Vec<(String, String)> {
-    let apps = if cfg.saved_apps.is_empty() {
-        default_saved_apps()
-    } else {
-        cfg.saved_apps.clone()
-    };
-    apps.into_iter().map(|a| (a.name, a.command)).collect()
-}
-
-fn build_visual_snapshot(
-    cfg: &AppConfig,
-    phase: Option<&ConnectionPhase>,
-    autostart_enabled: bool,
-    last_notice: Option<&str>,
-    update_available: Option<&str>,
-    update_busy: bool,
-) -> TrayVisualSnapshot {
-    let mut profile_modes: Vec<(String, bool)> = cfg
-        .profiles
-        .iter()
-        .map(|(k, p)| (k.clone(), p.route_all_host))
-        .collect();
-    profile_modes.sort_by(|a, b| a.0.cmp(&b.0));
-    TrayVisualSnapshot {
-        phase: TrayPhaseKey::from_phase(phase),
-        profile_modes,
-        saved_apps: effective_saved_apps_for(cfg),
-        autostart_enabled,
-        last_notice: last_notice.map(ToString::to_string),
-        default_profile: cfg.default_profile.clone(),
-        update_available: update_available.map(ToString::to_string),
-        update_busy,
-    }
-}
-
-/// Escapes underscores for `com.canonical.dbusmenu` so literal `_` characters are preserved
-/// instead of being stripped as access-key mnemonics.
-pub fn escape_dbusmenu_label(s: &str) -> String {
-    s.replace('_', "__")
-}
-
-#[derive(Debug)]
-pub struct VpnTray {
-    pub config: AppConfig,
-    pub phase: Option<ConnectionPhase>,
-    pub autostart_enabled: bool,
-    pub last_notice: Option<String>,
-    pub update_available: Option<String>,
-    pub update_busy: bool,
-    action_tx: mpsc::UnboundedSender<TrayAction>,
-    icons_disconnected: Vec<Icon>,
-    icons_connecting: Vec<Icon>,
-    icons_connected: Vec<Icon>,
-    icons_attention: Vec<Icon>,
-}
-
-impl VpnTray {
-    pub fn new(
-        config: AppConfig,
-        autostart_enabled: bool,
-        action_tx: mpsc::UnboundedSender<TrayAction>,
-    ) -> Self {
-        Self {
-            config,
-            phase: None,
-            autostart_enabled,
-            last_notice: None,
-            update_available: None,
-            update_busy: false,
-            action_tx,
-            icons_disconnected: vec![
-                render_tray_icon(24, TrayIconState::Disconnected),
-                render_tray_icon(48, TrayIconState::Disconnected),
-            ],
-            icons_connecting: vec![
-                render_tray_icon(24, TrayIconState::Connecting),
-                render_tray_icon(48, TrayIconState::Connecting),
-            ],
-            icons_connected: vec![
-                render_tray_icon(24, TrayIconState::Connected),
-                render_tray_icon(48, TrayIconState::Connected),
-            ],
-            icons_attention: vec![
-                render_tray_icon(24, TrayIconState::Attention),
-                render_tray_icon(48, TrayIconState::Attention),
-            ],
-        }
-    }
-
-    fn icon_state(&self) -> TrayIconState {
-        match &self.phase {
-            Some(ConnectionPhase::Connected(_)) => TrayIconState::Connected,
-            Some(ConnectionPhase::Connecting { .. })
-            | Some(ConnectionPhase::Reconnecting { .. }) => TrayIconState::Connecting,
-            Some(ConnectionPhase::OtpRequired { .. })
-            | Some(ConnectionPhase::CertUntrusted { .. })
-            | Some(ConnectionPhase::Error { .. }) => TrayIconState::Attention,
-            Some(ConnectionPhase::Idle) | None => TrayIconState::Disconnected,
-        }
-    }
-
-    fn active_profile_name(&self) -> Option<String> {
-        match &self.phase {
-            Some(ConnectionPhase::Connected(s)) => {
-                if !s.profile_name.trim().is_empty() {
-                    Some(s.profile_name.clone())
-                } else {
-                    self.config.default_profile.clone()
-                }
-            }
-            Some(ConnectionPhase::Connecting { profile_name, .. })
-            | Some(ConnectionPhase::Reconnecting { profile_name, .. })
-            | Some(ConnectionPhase::OtpRequired { profile_name, .. })
-            | Some(ConnectionPhase::CertUntrusted { profile_name, .. }) => {
-                Some(profile_name.clone())
-            }
-            _ => None,
-        }
-    }
-
-    fn effective_saved_apps(&self) -> Vec<(String, String)> {
-        effective_saved_apps_for(&self.config)
-    }
-
-    fn status_summary(&self) -> (String, bool) {
-        match &self.phase {
-            None => (
-                "Daemon offline — Click to open UI / install daemon".to_string(),
-                true,
-            ),
-            Some(ConnectionPhase::Idle) => ("VPN: Disconnected".to_string(), false),
-            Some(ConnectionPhase::Connecting {
-                profile_name,
-                gateway,
-            }) => (format!("Connecting: {profile_name} ({gateway})..."), false),
-            Some(ConnectionPhase::OtpRequired { profile_name, .. }) => (
-                format!("2FA Required ({profile_name}) — Click to enter code"),
-                true,
-            ),
-            Some(ConnectionPhase::CertUntrusted { profile_name, .. }) => (
-                format!("Trust Certificate ({profile_name}) — Click to review"),
-                true,
-            ),
-            Some(ConnectionPhase::Reconnecting {
-                profile_name,
-                attempt,
-                next_retry_secs,
-                ..
-            }) => (
-                format!("Reconnecting: {profile_name} (#{attempt}, {next_retry_secs}s)"),
-                false,
-            ),
-            Some(ConnectionPhase::Connected(s)) => {
-                let name = if s.profile_name.trim().is_empty() {
-                    "VPN"
-                } else {
-                    s.profile_name.trim()
-                };
-                let full_tag = if s.route_all_host { " [Full PC]" } else { "" };
-                (
-                    format!("Connected: {name} ({}){full_tag}", s.local_ip),
-                    false,
-                )
-            }
-            Some(ConnectionPhase::Error {
-                profile_name,
-                message,
-            }) => {
-                let short_err: String = message.chars().take(48).collect();
-                (format!("Error ({profile_name}): {short_err}"), true)
-            }
-        }
-    }
-}
-
-impl Tray for VpnTray {
-    const MENU_ON_ACTIVATE: bool = true;
-
-    fn id(&self) -> String {
-        "rusty-vpnclient".into()
-    }
-
-    fn category(&self) -> Category {
-        Category::SystemServices
-    }
-
-    fn title(&self) -> String {
-        "Rusty VPNClient".into()
-    }
-
-    fn status(&self) -> Status {
-        match &self.phase {
-            Some(ConnectionPhase::OtpRequired { .. })
-            | Some(ConnectionPhase::CertUntrusted { .. })
-            | Some(ConnectionPhase::Error { .. }) => Status::NeedsAttention,
-            _ => Status::Active,
-        }
-    }
-
-    fn icon_pixmap(&self) -> Vec<Icon> {
-        match self.icon_state() {
-            TrayIconState::Disconnected => self.icons_disconnected.clone(),
-            TrayIconState::Connecting => self.icons_connecting.clone(),
-            TrayIconState::Connected => self.icons_connected.clone(),
-            TrayIconState::Attention => self.icons_attention.clone(),
-        }
-    }
-
-    fn icon_accessible_desc(&self) -> String {
-        self.status_summary().0
-    }
-
-    fn attention_accessible_desc(&self) -> String {
-        self.status_summary().0
-    }
-
-    fn x_ayatana_label(&self) -> String {
-        match &self.phase {
-            Some(ConnectionPhase::Connected(s)) => {
-                let raw = s.profile_name.trim();
-                if raw.is_empty() {
-                    "VPN".to_string()
-                } else {
-                    raw.chars().take(16).collect()
-                }
-            }
-            Some(ConnectionPhase::Connecting { .. })
-            | Some(ConnectionPhase::Reconnecting { .. }) => "VPN…".to_string(),
-            Some(ConnectionPhase::OtpRequired { .. })
-            | Some(ConnectionPhase::CertUntrusted { .. }) => "VPN !".to_string(),
-            _ => String::new(),
-        }
-    }
-
-    fn x_ayatana_label_guide(&self) -> String {
-        "VPN (work)".into()
-    }
-
-    fn tool_tip(&self) -> ToolTip {
-        let (summary, _) = self.status_summary();
-        let description = match &self.phase {
-            Some(ConnectionPhase::Connected(s)) => {
-                format!(
-                    "Gateway: {}\nInterface: {} ({})\nCgroup procs: {}",
-                    s.gateway, s.iface, s.local_ip, s.proc_count
-                )
-            }
-            _ => "Click to connect/disconnect stored VPN profiles or launch apps".to_string(),
-        };
-        ToolTip {
-            title: summary,
-            description,
-            ..Default::default()
-        }
-    }
-
-    fn menu_about_to_show(&mut self) {
-        let _ = self.action_tx.send(TrayAction::ReloadConfig);
-    }
-
-    fn watcher_offline(&self, _reason: OfflineReason) -> bool {
-        true
-    }
-
-    fn menu(&self) -> Vec<MenuItem<Self>> {
-        let mut items: Vec<MenuItem<Self>> = Vec::new();
-        let is_connected = matches!(&self.phase, Some(ConnectionPhase::Connected(_)));
-        let is_busy = matches!(
-            &self.phase,
-            Some(ConnectionPhase::Connected(_))
-                | Some(ConnectionPhase::Connecting { .. })
-                | Some(ConnectionPhase::Reconnecting { .. })
-        );
-        let is_reconnecting = matches!(&self.phase, Some(ConnectionPhase::Reconnecting { .. }));
-        let active_profile = self.active_profile_name();
-
-        // 1. Status header
-        let (status_label, clickable_status) = self.status_summary();
-        let tx_status = self.action_tx.clone();
-        let target_profile = active_profile.clone();
-        items.push(
-            StandardItem {
-                label: escape_dbusmenu_label(&status_label),
-                enabled: clickable_status,
-                activate: Box::new(move |_| {
-                    let _ = tx_status.send(TrayAction::OpenUi {
-                        profile: target_profile.clone(),
-                    });
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-
-        // 2. Optional notice line
-        if let Some(ref notice) = self.last_notice {
-            items.push(
-                StandardItem {
-                    label: escape_dbusmenu_label(notice),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-
-        // 3. Disconnect / Retry Now controls when active
-        if is_reconnecting {
-            let tx = self.action_tx.clone();
-            items.push(
-                StandardItem {
-                    label: "Retry Now".into(),
-                    icon_name: "view-refresh".into(),
-                    activate: Box::new(move |_| {
-                        let _ = tx.send(TrayAction::ReconnectNow);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        if is_busy {
-            let tx = self.action_tx.clone();
-            items.push(
-                StandardItem {
-                    label: "Disconnect".into(),
-                    icon_name: "network-offline".into(),
-                    activate: Box::new(move |_| {
-                        let _ = tx.send(TrayAction::Disconnect);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-
-        // 4. Stored VPN Connections
-        items.push(MenuItem::Separator);
-        items.push(
-            StandardItem {
-                label: "Connections".into(),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-        );
-
-        let mut profile_names: Vec<String> = self.config.profiles.keys().cloned().collect();
-        profile_names.sort();
-
-        if profile_names.is_empty() {
-            let tx = self.action_tx.clone();
-            items.push(
-                StandardItem {
-                    label: "No saved profiles — Open UI...".into(),
-                    activate: Box::new(move |_| {
-                        let _ = tx.send(TrayAction::OpenUi { profile: None });
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        } else {
-            for name in &profile_names {
-                let is_active = active_profile.as_deref() == Some(name.as_str()) && is_busy;
-                let prof_opt = self.config.profiles.get(name);
-                let prov_tag = prof_opt
-                    .map(|p| format!(" [{}]", p.provider.short_name()))
-                    .unwrap_or_default();
-                let host_suffix = prof_opt
-                    .and_then(|p| p.host.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|h| format!(" ({h})"))
-                    .unwrap_or_default();
-                let full_tag = if prof_opt.map(|p| p.route_all_host).unwrap_or(false) {
-                    " [Full PC]"
-                } else {
-                    ""
-                };
-                let label = format!("{name}{prov_tag}{host_suffix}{full_tag}");
-                let tx = self.action_tx.clone();
-                let name_c = name.clone();
-                items.push(
-                    CheckmarkItem {
-                        label: escape_dbusmenu_label(&label),
-                        checked: is_active,
-                        activate: Box::new(move |_| {
-                            if is_active {
-                                let _ = tx.send(TrayAction::Disconnect);
-                            } else {
-                                let _ = tx.send(TrayAction::ConnectProfile(name_c.clone()));
-                            }
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            }
-
-            let target_prof_name = active_profile
-                .as_ref()
-                .filter(|n| self.config.profiles.contains_key(n.as_str()))
-                .cloned()
-                .or_else(|| self.config.default_profile.clone())
-                .or_else(|| profile_names.first().cloned());
-            if let Some(target_name) = target_prof_name {
-                let route_all = self
-                    .config
-                    .profiles
-                    .get(&target_name)
-                    .map(|p| p.route_all_host)
-                    .unwrap_or(false);
-                let tx = self.action_tx.clone();
-                let next_route_all = !route_all;
-                items.push(
-                    CheckmarkItem {
-                        label: "Route Entire PC (All Traffic)".into(),
-                        checked: route_all,
-                        activate: Box::new(move |_| {
-                            let _ = tx.send(TrayAction::ToggleRouteAllHost(next_route_all));
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            }
-        }
-
-        // 5. Open App in VPN
-        items.push(MenuItem::Separator);
-        let apps_header = if is_connected {
-            "Open App in VPN"
-        } else {
-            "Open App in VPN (connect first)"
-        };
-        items.push(
-            StandardItem {
-                label: apps_header.into(),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-        );
-
-        for (app_name, app_cmd) in self.effective_saved_apps() {
-            let tx = self.action_tx.clone();
-            let app_name_c = app_name.clone();
-            let app_cmd_c = app_cmd.clone();
-            items.push(
-                StandardItem {
-                    label: escape_dbusmenu_label(&app_name),
-                    enabled: is_connected,
-                    icon_name: "system-run".into(),
-                    activate: Box::new(move |_| {
-                        let _ = tx.send(TrayAction::LaunchApp {
-                            name: app_name_c.clone(),
-                            command: app_cmd_c.clone(),
-                        });
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-
-        // 6. Footer controls
-        items.push(MenuItem::Separator);
-        {
-            let tx = self.action_tx.clone();
-            let target_profile = active_profile;
-            items.push(
-                StandardItem {
-                    label: "Open Rusty VPNClient UI...".into(),
-                    icon_name: "preferences-system".into(),
-                    activate: Box::new(move |_| {
-                        let _ = tx.send(TrayAction::OpenUi {
-                            profile: target_profile.clone(),
-                        });
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        if self.update_busy {
-            items.push(
-                StandardItem {
-                    label: "Checking / Updating...".into(),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
-        } else {
-            if let Some(ref tag) = self.update_available {
-                let tx = self.action_tx.clone();
-                let tag_c = tag.clone();
-                items.push(
-                    StandardItem {
-                        label: escape_dbusmenu_label(&format!("Install Update ({tag})...")),
-                        icon_name: "software-update-available".into(),
-                        activate: Box::new(move |_| {
-                            let _ = tx.send(TrayAction::InstallUpdate(tag_c.clone()));
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            }
-            let tx = self.action_tx.clone();
-            items.push(
-                StandardItem {
-                    label: "Check for Updates".into(),
-                    icon_name: "view-refresh".into(),
-                    activate: Box::new(move |_| {
-                        let _ = tx.send(TrayAction::CheckForUpdates);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        {
-            let tx = self.action_tx.clone();
-            let next_state = !self.autostart_enabled;
-            items.push(
-                CheckmarkItem {
-                    label: "Start on Login".into(),
-                    checked: self.autostart_enabled,
-                    activate: Box::new(move |_| {
-                        let _ = tx.send(TrayAction::ToggleAutostart(next_state));
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        {
-            let tx = self.action_tx.clone();
-            items.push(
-                StandardItem {
-                    label: "Quit Tray".into(),
-                    icon_name: "application-exit".into(),
-                    activate: Box::new(move |_| {
-                        let _ = tx.send(TrayAction::Quit);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-
-        items
-    }
-}
-
-/// Renders a crisp anti-aliased ARGB32 shield icon (`24x24` or `48x48`) for GNOME's AppIndicator bar.
-pub fn render_tray_icon(size: i32, state: TrayIconState) -> Icon {
+/// Renders an anti-aliased RGBA (`[r, g, b, a]`, `size x size`) shield icon for tray hosts.
+pub fn render_tray_rgba(size: i32, state: TrayIconState) -> Vec<u8> {
     let s = size.max(16) as usize;
     let mut data = vec![0u8; s * s * 4];
 
@@ -721,7 +18,6 @@ pub fn render_tray_icon(size: i32, state: TrayIconState) -> Icon {
         TrayIconState::Attention => ([248u8, 113, 113], [239, 68, 68], false, true),
     };
 
-    // Normalized shield polygon vertices in [0, 1] x [0, 1]
     const OUTER: [(f32, f32); 6] = [
         (0.50, 0.09),
         (0.86, 0.21),
@@ -730,7 +26,6 @@ pub fn render_tray_icon(size: i32, state: TrayIconState) -> Icon {
         (0.50, 0.91),
         (0.27, 0.74),
     ];
-    // Symmetric left edge completes at (0.14, 0.49), (0.14, 0.21)
     const POLY_OUTER: [(f32, f32); 8] = [
         OUTER[0],
         OUTER[1],
@@ -759,7 +54,6 @@ pub fn render_tray_icon(size: i32, state: TrayIconState) -> Icon {
             let mut sum_g = 0.0f32;
             let mut sum_b = 0.0f32;
 
-            // 2x2 supersampling per pixel for clean curves at 24px
             for sy in 0..2 {
                 for sx in 0..2 {
                     let px = (x as f32 + (sx as f32 + 0.5) * 0.5) / s as f32;
@@ -801,20 +95,15 @@ pub fn render_tray_icon(size: i32, state: TrayIconState) -> Icon {
                 let r_byte = (sum_r / sum_a).round().clamp(0.0, 255.0) as u8;
                 let g_byte = (sum_g / sum_a).round().clamp(0.0, 255.0) as u8;
                 let b_byte = (sum_b / sum_a).round().clamp(0.0, 255.0) as u8;
-                // ARGB32 network byte order (big-endian: A, R, G, B)
-                data[idx] = a_byte;
-                data[idx + 1] = r_byte;
-                data[idx + 2] = g_byte;
-                data[idx + 3] = b_byte;
+                data[idx] = r_byte;
+                data[idx + 1] = g_byte;
+                data[idx + 2] = b_byte;
+                data[idx + 3] = a_byte;
             }
         }
     }
 
-    Icon {
-        width: s as i32,
-        height: s as i32,
-        data,
-    }
+    data
 }
 
 fn point_in_poly(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
@@ -852,574 +141,956 @@ fn on_checkmark(px: f32, py: f32) -> bool {
     d1.min(d2) <= 0.055
 }
 
-fn tray_lock_path() -> PathBuf {
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime_dir).join("rusty-vpnclient-tray.lock")
-    } else {
-        let uid = unsafe { libc::getuid() };
-        PathBuf::from(format!("/tmp/rusty-vpnclient-tray-{uid}.lock"))
-    }
-}
+#[cfg(target_os = "linux")]
+mod linux_tray {
+    use std::fs::{self, File, OpenOptions};
+    use std::os::fd::AsRawFd;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, SystemTime};
 
-fn acquire_single_instance_lock() -> Result<Option<File>> {
-    let path = tray_lock_path();
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .with_context(|| format!("failed opening tray lock file {}", path.display()))?;
+    use anyhow::{bail, Context, Result};
+    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
+    use ksni::{Category, Icon, OfflineReason, Status, ToolTip, Tray, TrayMethods};
+    use tokio::sync::mpsc;
+    use tracing::{info, warn};
 
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK)
-            || err.kind() == std::io::ErrorKind::WouldBlock
-        {
-            return Ok(None);
-        }
-        return Err(err).context("failed locking rusty-vpnclient tray instance");
-    }
-    Ok(Some(file))
-}
-
-fn load_config_or_default(path: &Path) -> (AppConfig, Option<SystemTime>) {
-    let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
-    let cfg = if path.exists() {
-        load_config(path).unwrap_or_default()
-    } else {
-        AppConfig::default()
+    use super::{render_tray_rgba, TrayIconState};
+    use crate::config::{load_config, save_config, AppConfig, VpnProvider, DEFAULT_SOCKET_PATH};
+    use crate::ipc::{send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo};
+    use crate::keyring::{SecretKind, SystemKeyring};
+    use crate::ui::apps::{default_saved_apps, launch_command_in_vpn};
+    use crate::ui::desktop::{
+        install_tray_autostart, is_tray_autostart_enabled, uninstall_tray_autostart,
     };
-    (cfg, mtime)
-}
-
-fn resolve_socket_for_tray(cfg: &AppConfig, override_sock: Option<&Path>) -> PathBuf {
-    if let Some(p) = override_sock {
-        return p.to_path_buf();
-    }
-    if let Some(ref def_name) = cfg.default_profile {
-        if let Some(prof) = cfg.profiles.get(def_name) {
-            if !prof.socket_path.trim().is_empty() {
-                return PathBuf::from(&prof.socket_path);
-            }
-        }
-    }
-    if let Some(prof) = cfg.profiles.values().next() {
-        if !prof.socket_path.trim().is_empty() {
-            return PathBuf::from(&prof.socket_path);
-        }
-    }
-    PathBuf::from(DEFAULT_SOCKET_PATH)
-}
-
-fn active_socket_for_phase(
-    cfg: &AppConfig,
-    phase: Option<&ConnectionPhase>,
-    override_sock: Option<&Path>,
-) -> PathBuf {
-    if let Some(p) = override_sock {
-        return p.to_path_buf();
-    }
-    if let Some(
-        ConnectionPhase::Connected(StatusInfo { profile_name, .. })
-        | ConnectionPhase::Connecting { profile_name, .. }
-        | ConnectionPhase::Reconnecting { profile_name, .. }
-        | ConnectionPhase::OtpRequired { profile_name, .. }
-        | ConnectionPhase::CertUntrusted { profile_name, .. },
-    ) = phase
-    {
-        if let Some(prof) = cfg.profiles.get(profile_name) {
-            if !prof.socket_path.trim().is_empty() {
-                return PathBuf::from(&prof.socket_path);
-            }
-        }
-    }
-    resolve_socket_for_tray(cfg, override_sock)
-}
-
-fn spawn_ui_detached(config_path: &Path, profile: Option<&str>) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let mut cmd = Command::new(exe);
-    cmd.arg("--config").arg(config_path);
-    if let Some(p) = profile.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--profile").arg(p);
-    }
-    cmd.arg("ui")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let _ = cmd.spawn();
-}
-
-fn send_desktop_notification(summary: &str, body: &str) {
-    let _ = Command::new("notify-send")
-        .args([
-            "-a",
-            "Rusty VPNClient",
-            "-i",
-            "rusty-vpnclient",
-            summary,
-            body,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
-
-async fn poll_daemon_phase(socket_path: &Path) -> Option<ConnectionPhase> {
-    let fut = send_ipc_request(socket_path, &IpcRequest::DaemonState);
-    match tokio::time::timeout(Duration::from_secs(1), fut).await {
-        Ok(Ok(IpcResponse::DaemonState(snap))) => Some(snap.phase),
-        _ => None,
-    }
-}
-
-async fn connect_profile_from_tray(
-    profile_name: &str,
-    cfg: &AppConfig,
-    socket_override: Option<&Path>,
-) -> Result<()> {
-    let profile = cfg
-        .profiles
-        .get(profile_name)
-        .cloned()
-        .with_context(|| format!("Profile '{profile_name}' not found in config"))?;
-    profile.validate()?;
-
-    let sock = socket_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(&profile.socket_path));
-
-    let ping = tokio::time::timeout(
-        Duration::from_secs(1),
-        send_ipc_request(&sock, &IpcRequest::Ping),
-    )
-    .await;
-    if !matches!(ping, Ok(Ok(IpcResponse::Pong { persistent: true }))) {
-        bail!("Background daemon offline — run `sudo rusty-vpnclient install-daemon`");
-    }
-
-    let kr = SystemKeyring::connect()
-        .await
-        .context("System Keyring unavailable — open Rusty VPNClient UI to connect")?;
-
-    let (password, wg_private_key, wg_preshared_key) = if profile.provider == VpnProvider::WireGuard
-    {
-        let priv_key = kr
-            .load_secret(profile_name, SecretKind::WireGuardPrivateKey)
-            .await?
-            .with_context(|| format!("No saved WireGuard private key for '{profile_name}'"))?;
-        let psk = kr
-            .load_secret(profile_name, SecretKind::WireGuardPresharedKey)
-            .await
-            .ok()
-            .flatten();
-        (None, Some(priv_key), psk)
-    } else {
-        let pw = kr
-            .load_password(profile_name)
-            .await?
-            .with_context(|| format!("No saved keyring password for '{profile_name}'"))?;
-        (Some(pw), None, None)
+    use crate::updater::{
+        apply_staged_with_privilege, check_for_updates, default_target_user_ids,
+        detect_install_method, stage_update, ArchTarget, ElevationMethod, UpdateCheckResult,
+        UpdateOutcome, UpdaterEndpoints, CURRENT_VERSION,
     };
 
-    match send_ipc_request(
-        &sock,
-        &IpcRequest::Connect {
-            profile_name: profile_name.to_string(),
-            profile: Box::new(profile.clone()),
-            password,
-            otp: None,
-            cookie: None,
-            wg_private_key,
-            wg_preshared_key,
-            auto_reconnect: profile.auto_reconnect,
+    #[derive(Debug, Clone)]
+    pub enum TrayAction {
+        ConnectProfile(String),
+        Disconnect,
+        ReconnectNow,
+        LaunchApp { name: String, command: String },
+        OpenUi { profile: Option<String> },
+        ToggleAutostart(bool),
+        ToggleRouteAllHost(bool),
+        ReloadConfig,
+        CheckForUpdates,
+        InstallUpdate(String),
+        UpdateCheckFinished(std::result::Result<UpdateCheckResult, String>),
+        UpdateInstallFinished(std::result::Result<UpdateOutcome, String>),
+        Quit,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum TrayPhaseKey {
+        Offline,
+        Idle,
+        Connecting {
+            profile_name: String,
+            gateway: String,
         },
-    )
-    .await?
-    {
-        IpcResponse::Ok => Ok(()),
-        IpcResponse::Error { message } => bail!("{message}"),
-        other => bail!("unexpected daemon response: {other:?}"),
+        OtpRequired {
+            profile_name: String,
+            prompt: String,
+        },
+        CertUntrusted {
+            profile_name: String,
+            fingerprint: String,
+        },
+        Reconnecting {
+            profile_name: String,
+            attempt: u32,
+            next_retry_secs: u64,
+        },
+        Connected {
+            profile_name: String,
+            gateway: String,
+            iface: String,
+            local_ip: String,
+            route_all_host: bool,
+            proc_count: usize,
+        },
+        Error {
+            profile_name: String,
+            message: String,
+        },
     }
-}
 
-/// Runs the standalone Ubuntu GNOME / StatusNotifierItem top-bar widget.
-pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) -> Result<()> {
-    if unsafe { libc::geteuid() } == 0 {
-        bail!(
+    impl TrayPhaseKey {
+        fn from_phase(phase: Option<&ConnectionPhase>) -> Self {
+            match phase {
+                None => Self::Offline,
+                Some(ConnectionPhase::Idle) => Self::Idle,
+                Some(ConnectionPhase::Connecting {
+                    profile_name,
+                    gateway,
+                }) => Self::Connecting {
+                    profile_name: profile_name.clone(),
+                    gateway: gateway.clone(),
+                },
+                Some(ConnectionPhase::OtpRequired {
+                    profile_name,
+                    prompt,
+                    ..
+                }) => Self::OtpRequired {
+                    profile_name: profile_name.clone(),
+                    prompt: prompt.clone(),
+                },
+                Some(ConnectionPhase::CertUntrusted {
+                    profile_name,
+                    fingerprint,
+                    ..
+                }) => Self::CertUntrusted {
+                    profile_name: profile_name.clone(),
+                    fingerprint: fingerprint.clone(),
+                },
+                Some(ConnectionPhase::Reconnecting {
+                    profile_name,
+                    attempt,
+                    next_retry_secs,
+                    ..
+                }) => Self::Reconnecting {
+                    profile_name: profile_name.clone(),
+                    attempt: *attempt,
+                    next_retry_secs: *next_retry_secs,
+                },
+                Some(ConnectionPhase::Connected(s)) => Self::Connected {
+                    profile_name: s.profile_name.clone(),
+                    gateway: s.gateway.clone(),
+                    iface: s.iface.clone(),
+                    local_ip: s.local_ip.clone(),
+                    route_all_host: s.route_all_host,
+                    proc_count: s.proc_count,
+                },
+                Some(ConnectionPhase::Error {
+                    profile_name,
+                    message,
+                }) => Self::Error {
+                    profile_name: profile_name.clone(),
+                    message: message.clone(),
+                },
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct TrayVisualSnapshot {
+        phase: TrayPhaseKey,
+        profile_modes: Vec<(String, bool)>,
+        saved_apps: Vec<(String, String)>,
+        autostart_enabled: bool,
+        last_notice: Option<String>,
+        default_profile: Option<String>,
+        update_available: Option<String>,
+        update_busy: bool,
+    }
+
+    fn effective_saved_apps_for(cfg: &AppConfig) -> Vec<(String, String)> {
+        let apps = if cfg.saved_apps.is_empty() {
+            default_saved_apps()
+        } else {
+            cfg.saved_apps.clone()
+        };
+        apps.into_iter().map(|a| (a.name, a.command)).collect()
+    }
+
+    fn build_visual_snapshot(
+        cfg: &AppConfig,
+        phase: Option<&ConnectionPhase>,
+        autostart_enabled: bool,
+        last_notice: Option<&str>,
+        update_available: Option<&str>,
+        update_busy: bool,
+    ) -> TrayVisualSnapshot {
+        let mut profile_modes: Vec<(String, bool)> = cfg
+            .profiles
+            .iter()
+            .map(|(k, p)| (k.clone(), p.route_all_host))
+            .collect();
+        profile_modes.sort_by(|a, b| a.0.cmp(&b.0));
+        TrayVisualSnapshot {
+            phase: TrayPhaseKey::from_phase(phase),
+            profile_modes,
+            saved_apps: effective_saved_apps_for(cfg),
+            autostart_enabled,
+            last_notice: last_notice.map(ToString::to_string),
+            default_profile: cfg.default_profile.clone(),
+            update_available: update_available.map(ToString::to_string),
+            update_busy,
+        }
+    }
+
+    /// Escapes underscores for `com.canonical.dbusmenu` so literal `_` characters are preserved
+    /// instead of being stripped as access-key mnemonics.
+    pub fn escape_dbusmenu_label(s: &str) -> String {
+        s.replace('_', "__")
+    }
+
+    #[derive(Debug)]
+    pub struct VpnTray {
+        pub config: AppConfig,
+        pub phase: Option<ConnectionPhase>,
+        pub autostart_enabled: bool,
+        pub last_notice: Option<String>,
+        pub update_available: Option<String>,
+        pub update_busy: bool,
+        action_tx: mpsc::UnboundedSender<TrayAction>,
+        icons_disconnected: Vec<Icon>,
+        icons_connecting: Vec<Icon>,
+        icons_connected: Vec<Icon>,
+        icons_attention: Vec<Icon>,
+    }
+
+    impl VpnTray {
+        pub fn new(
+            config: AppConfig,
+            autostart_enabled: bool,
+            action_tx: mpsc::UnboundedSender<TrayAction>,
+        ) -> Self {
+            Self {
+                config,
+                phase: None,
+                autostart_enabled,
+                last_notice: None,
+                update_available: None,
+                update_busy: false,
+                action_tx,
+                icons_disconnected: vec![
+                    render_tray_icon(24, TrayIconState::Disconnected),
+                    render_tray_icon(48, TrayIconState::Disconnected),
+                ],
+                icons_connecting: vec![
+                    render_tray_icon(24, TrayIconState::Connecting),
+                    render_tray_icon(48, TrayIconState::Connecting),
+                ],
+                icons_connected: vec![
+                    render_tray_icon(24, TrayIconState::Connected),
+                    render_tray_icon(48, TrayIconState::Connected),
+                ],
+                icons_attention: vec![
+                    render_tray_icon(24, TrayIconState::Attention),
+                    render_tray_icon(48, TrayIconState::Attention),
+                ],
+            }
+        }
+
+        fn icon_state(&self) -> TrayIconState {
+            match &self.phase {
+                Some(ConnectionPhase::Connected(_)) => TrayIconState::Connected,
+                Some(ConnectionPhase::Connecting { .. })
+                | Some(ConnectionPhase::Reconnecting { .. }) => TrayIconState::Connecting,
+                Some(ConnectionPhase::OtpRequired { .. })
+                | Some(ConnectionPhase::CertUntrusted { .. })
+                | Some(ConnectionPhase::Error { .. }) => TrayIconState::Attention,
+                Some(ConnectionPhase::Idle) | None => TrayIconState::Disconnected,
+            }
+        }
+
+        fn active_profile_name(&self) -> Option<String> {
+            match &self.phase {
+                Some(ConnectionPhase::Connected(s)) => {
+                    if !s.profile_name.trim().is_empty() {
+                        Some(s.profile_name.clone())
+                    } else {
+                        self.config.default_profile.clone()
+                    }
+                }
+                Some(ConnectionPhase::Connecting { profile_name, .. })
+                | Some(ConnectionPhase::Reconnecting { profile_name, .. })
+                | Some(ConnectionPhase::OtpRequired { profile_name, .. })
+                | Some(ConnectionPhase::CertUntrusted { profile_name, .. }) => {
+                    Some(profile_name.clone())
+                }
+                _ => None,
+            }
+        }
+
+        fn effective_saved_apps(&self) -> Vec<(String, String)> {
+            effective_saved_apps_for(&self.config)
+        }
+
+        fn status_summary(&self) -> (String, bool) {
+            match &self.phase {
+                None => (
+                    "Daemon offline — Click to open UI / install daemon".to_string(),
+                    true,
+                ),
+                Some(ConnectionPhase::Idle) => ("VPN: Disconnected".to_string(), false),
+                Some(ConnectionPhase::Connecting {
+                    profile_name,
+                    gateway,
+                }) => (format!("Connecting: {profile_name} ({gateway})..."), false),
+                Some(ConnectionPhase::OtpRequired { profile_name, .. }) => (
+                    format!("2FA Required ({profile_name}) — Click to enter code"),
+                    true,
+                ),
+                Some(ConnectionPhase::CertUntrusted { profile_name, .. }) => (
+                    format!("Trust Certificate ({profile_name}) — Click to review"),
+                    true,
+                ),
+                Some(ConnectionPhase::Reconnecting {
+                    profile_name,
+                    attempt,
+                    next_retry_secs,
+                    ..
+                }) => (
+                    format!("Reconnecting: {profile_name} (#{attempt}, {next_retry_secs}s)"),
+                    false,
+                ),
+                Some(ConnectionPhase::Connected(s)) => {
+                    let name = if s.profile_name.trim().is_empty() {
+                        "VPN"
+                    } else {
+                        s.profile_name.trim()
+                    };
+                    let full_tag = if s.route_all_host { " [Full PC]" } else { "" };
+                    (
+                        format!("Connected: {name} ({}){full_tag}", s.local_ip),
+                        false,
+                    )
+                }
+                Some(ConnectionPhase::Error {
+                    profile_name,
+                    message,
+                }) => {
+                    let short_err: String = message.chars().take(48).collect();
+                    (format!("Error ({profile_name}): {short_err}"), true)
+                }
+            }
+        }
+    }
+
+    impl Tray for VpnTray {
+        const MENU_ON_ACTIVATE: bool = true;
+
+        fn id(&self) -> String {
+            "rusty-vpnclient".into()
+        }
+
+        fn category(&self) -> Category {
+            Category::SystemServices
+        }
+
+        fn title(&self) -> String {
+            "Rusty VPNClient".into()
+        }
+
+        fn status(&self) -> Status {
+            match &self.phase {
+                Some(ConnectionPhase::OtpRequired { .. })
+                | Some(ConnectionPhase::CertUntrusted { .. })
+                | Some(ConnectionPhase::Error { .. }) => Status::NeedsAttention,
+                _ => Status::Active,
+            }
+        }
+
+        fn icon_pixmap(&self) -> Vec<Icon> {
+            match self.icon_state() {
+                TrayIconState::Disconnected => self.icons_disconnected.clone(),
+                TrayIconState::Connecting => self.icons_connecting.clone(),
+                TrayIconState::Connected => self.icons_connected.clone(),
+                TrayIconState::Attention => self.icons_attention.clone(),
+            }
+        }
+
+        fn icon_accessible_desc(&self) -> String {
+            self.status_summary().0
+        }
+
+        fn attention_accessible_desc(&self) -> String {
+            self.status_summary().0
+        }
+
+        fn x_ayatana_label(&self) -> String {
+            match &self.phase {
+                Some(ConnectionPhase::Connected(s)) => {
+                    let raw = s.profile_name.trim();
+                    if raw.is_empty() {
+                        "VPN".to_string()
+                    } else {
+                        raw.chars().take(16).collect()
+                    }
+                }
+                Some(ConnectionPhase::Connecting { .. })
+                | Some(ConnectionPhase::Reconnecting { .. }) => "VPN…".to_string(),
+                Some(ConnectionPhase::OtpRequired { .. })
+                | Some(ConnectionPhase::CertUntrusted { .. }) => "VPN !".to_string(),
+                _ => String::new(),
+            }
+        }
+
+        fn x_ayatana_label_guide(&self) -> String {
+            "VPN (work)".into()
+        }
+
+        fn tool_tip(&self) -> ToolTip {
+            let (summary, _) = self.status_summary();
+            let description = match &self.phase {
+                Some(ConnectionPhase::Connected(s)) => {
+                    format!(
+                        "Gateway: {}\nInterface: {} ({})\nCgroup procs: {}",
+                        s.gateway, s.iface, s.local_ip, s.proc_count
+                    )
+                }
+                _ => "Click to connect/disconnect stored VPN profiles or launch apps".to_string(),
+            };
+            ToolTip {
+                title: summary,
+                description,
+                ..Default::default()
+            }
+        }
+
+        fn menu_about_to_show(&mut self) {
+            let _ = self.action_tx.send(TrayAction::ReloadConfig);
+        }
+
+        fn watcher_offline(&self, _reason: OfflineReason) -> bool {
+            true
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            let mut items: Vec<MenuItem<Self>> = Vec::new();
+            let is_connected = matches!(&self.phase, Some(ConnectionPhase::Connected(_)));
+            let is_busy = matches!(
+                &self.phase,
+                Some(ConnectionPhase::Connected(_))
+                    | Some(ConnectionPhase::Connecting { .. })
+                    | Some(ConnectionPhase::Reconnecting { .. })
+            );
+            let is_reconnecting = matches!(&self.phase, Some(ConnectionPhase::Reconnecting { .. }));
+            let active_profile = self.active_profile_name();
+
+            // 1. Status header
+            let (status_label, clickable_status) = self.status_summary();
+            let tx_status = self.action_tx.clone();
+            let target_profile = active_profile.clone();
+            items.push(
+                StandardItem {
+                    label: escape_dbusmenu_label(&status_label),
+                    enabled: clickable_status,
+                    activate: Box::new(move |_| {
+                        let _ = tx_status.send(TrayAction::OpenUi {
+                            profile: target_profile.clone(),
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+
+            // 2. Optional notice line
+            if let Some(ref notice) = self.last_notice {
+                items.push(
+                    StandardItem {
+                        label: escape_dbusmenu_label(notice),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+
+            // 3. Disconnect / Retry Now controls when active
+            if is_reconnecting {
+                let tx = self.action_tx.clone();
+                items.push(
+                    StandardItem {
+                        label: "Retry Now".into(),
+                        icon_name: "view-refresh".into(),
+                        activate: Box::new(move |_| {
+                            let _ = tx.send(TrayAction::ReconnectNow);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            if is_busy {
+                let tx = self.action_tx.clone();
+                items.push(
+                    StandardItem {
+                        label: "Disconnect".into(),
+                        icon_name: "network-offline".into(),
+                        activate: Box::new(move |_| {
+                            let _ = tx.send(TrayAction::Disconnect);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+
+            // 4. Stored VPN Connections
+            items.push(MenuItem::Separator);
+            items.push(
+                StandardItem {
+                    label: "Connections".into(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+
+            let mut profile_names: Vec<String> = self.config.profiles.keys().cloned().collect();
+            profile_names.sort();
+
+            if profile_names.is_empty() {
+                let tx = self.action_tx.clone();
+                items.push(
+                    StandardItem {
+                        label: "No saved profiles — Open UI...".into(),
+                        activate: Box::new(move |_| {
+                            let _ = tx.send(TrayAction::OpenUi { profile: None });
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            } else {
+                for name in &profile_names {
+                    let is_active = active_profile.as_deref() == Some(name.as_str()) && is_busy;
+                    let prof_opt = self.config.profiles.get(name);
+                    let prov_tag = prof_opt
+                        .map(|p| format!(" [{}]", p.provider.short_name()))
+                        .unwrap_or_default();
+                    let host_suffix = prof_opt
+                        .and_then(|p| p.host.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|h| format!(" ({h})"))
+                        .unwrap_or_default();
+                    let full_tag = if prof_opt.map(|p| p.route_all_host).unwrap_or(false) {
+                        " [Full PC]"
+                    } else {
+                        ""
+                    };
+                    let label = format!("{name}{prov_tag}{host_suffix}{full_tag}");
+                    let tx = self.action_tx.clone();
+                    let name_c = name.clone();
+                    items.push(
+                        CheckmarkItem {
+                            label: escape_dbusmenu_label(&label),
+                            checked: is_active,
+                            activate: Box::new(move |_| {
+                                if is_active {
+                                    let _ = tx.send(TrayAction::Disconnect);
+                                } else {
+                                    let _ = tx.send(TrayAction::ConnectProfile(name_c.clone()));
+                                }
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+
+                let target_prof_name = active_profile
+                    .as_ref()
+                    .filter(|n| self.config.profiles.contains_key(n.as_str()))
+                    .cloned()
+                    .or_else(|| self.config.default_profile.clone())
+                    .or_else(|| profile_names.first().cloned());
+                if let Some(target_name) = target_prof_name {
+                    let route_all = self
+                        .config
+                        .profiles
+                        .get(&target_name)
+                        .map(|p| p.route_all_host)
+                        .unwrap_or(false);
+                    let tx = self.action_tx.clone();
+                    let next_route_all = !route_all;
+                    items.push(
+                        CheckmarkItem {
+                            label: "Route Entire PC (All Traffic)".into(),
+                            checked: route_all,
+                            activate: Box::new(move |_| {
+                                let _ = tx.send(TrayAction::ToggleRouteAllHost(next_route_all));
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+            }
+
+            // 5. Open App in VPN
+            items.push(MenuItem::Separator);
+            let apps_header = if is_connected {
+                "Open App in VPN"
+            } else {
+                "Open App in VPN (connect first)"
+            };
+            items.push(
+                StandardItem {
+                    label: apps_header.into(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+
+            for (app_name, app_cmd) in self.effective_saved_apps() {
+                let tx = self.action_tx.clone();
+                let app_name_c = app_name.clone();
+                let app_cmd_c = app_cmd.clone();
+                items.push(
+                    StandardItem {
+                        label: escape_dbusmenu_label(&app_name),
+                        enabled: is_connected,
+                        icon_name: "system-run".into(),
+                        activate: Box::new(move |_| {
+                            let _ = tx.send(TrayAction::LaunchApp {
+                                name: app_name_c.clone(),
+                                command: app_cmd_c.clone(),
+                            });
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+
+            // 6. Footer controls
+            items.push(MenuItem::Separator);
+            {
+                let tx = self.action_tx.clone();
+                let target_profile = active_profile;
+                items.push(
+                    StandardItem {
+                        label: "Open Rusty VPNClient UI...".into(),
+                        icon_name: "preferences-system".into(),
+                        activate: Box::new(move |_| {
+                            let _ = tx.send(TrayAction::OpenUi {
+                                profile: target_profile.clone(),
+                            });
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            if self.update_busy {
+                items.push(
+                    StandardItem {
+                        label: "Checking / Updating...".into(),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            } else {
+                if let Some(ref tag) = self.update_available {
+                    let tx = self.action_tx.clone();
+                    let tag_c = tag.clone();
+                    items.push(
+                        StandardItem {
+                            label: escape_dbusmenu_label(&format!("Install Update ({tag})...")),
+                            icon_name: "software-update-available".into(),
+                            activate: Box::new(move |_| {
+                                let _ = tx.send(TrayAction::InstallUpdate(tag_c.clone()));
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+                let tx = self.action_tx.clone();
+                items.push(
+                    StandardItem {
+                        label: "Check for Updates".into(),
+                        icon_name: "view-refresh".into(),
+                        activate: Box::new(move |_| {
+                            let _ = tx.send(TrayAction::CheckForUpdates);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            {
+                let tx = self.action_tx.clone();
+                let next_state = !self.autostart_enabled;
+                items.push(
+                    CheckmarkItem {
+                        label: "Start on Login".into(),
+                        checked: self.autostart_enabled,
+                        activate: Box::new(move |_| {
+                            let _ = tx.send(TrayAction::ToggleAutostart(next_state));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            {
+                let tx = self.action_tx.clone();
+                items.push(
+                    StandardItem {
+                        label: "Quit Tray".into(),
+                        icon_name: "application-exit".into(),
+                        activate: Box::new(move |_| {
+                            let _ = tx.send(TrayAction::Quit);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+
+            items
+        }
+    }
+
+    /// Renders a crisp anti-aliased ARGB32 shield icon (`24x24` or `48x48`) for GNOME's AppIndicator bar.
+    pub fn render_tray_icon(size: i32, state: TrayIconState) -> Icon {
+        let s = size.max(16) as usize;
+        let rgba = render_tray_rgba(size, state);
+        let mut data = vec![0u8; s * s * 4];
+        for (idx, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            let base = idx * 4;
+            // ARGB32 network byte order (big-endian: A, R, G, B)
+            data[base] = px[3];
+            data[base + 1] = px[0];
+            data[base + 2] = px[1];
+            data[base + 3] = px[2];
+        }
+
+        Icon {
+            width: s as i32,
+            height: s as i32,
+            data,
+        }
+    }
+
+    fn tray_lock_path() -> PathBuf {
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            PathBuf::from(runtime_dir).join("rusty-vpnclient-tray.lock")
+        } else {
+            let uid = unsafe { libc::getuid() };
+            PathBuf::from(format!("/tmp/rusty-vpnclient-tray-{uid}.lock"))
+        }
+    }
+
+    fn acquire_single_instance_lock() -> Result<Option<File>> {
+        let path = tray_lock_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("failed opening tray lock file {}", path.display()))?;
+
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.kind() == std::io::ErrorKind::WouldBlock
+            {
+                return Ok(None);
+            }
+            return Err(err).context("failed locking rusty-vpnclient tray instance");
+        }
+        Ok(Some(file))
+    }
+
+    fn load_config_or_default(path: &Path) -> (AppConfig, Option<SystemTime>) {
+        let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+        let cfg = if path.exists() {
+            load_config(path).unwrap_or_default()
+        } else {
+            AppConfig::default()
+        };
+        (cfg, mtime)
+    }
+
+    fn resolve_socket_for_tray(cfg: &AppConfig, override_sock: Option<&Path>) -> PathBuf {
+        if let Some(p) = override_sock {
+            return p.to_path_buf();
+        }
+        if let Some(ref def_name) = cfg.default_profile {
+            if let Some(prof) = cfg.profiles.get(def_name) {
+                if !prof.socket_path.trim().is_empty() {
+                    return PathBuf::from(&prof.socket_path);
+                }
+            }
+        }
+        if let Some(prof) = cfg.profiles.values().next() {
+            if !prof.socket_path.trim().is_empty() {
+                return PathBuf::from(&prof.socket_path);
+            }
+        }
+        PathBuf::from(DEFAULT_SOCKET_PATH)
+    }
+
+    fn active_socket_for_phase(
+        cfg: &AppConfig,
+        phase: Option<&ConnectionPhase>,
+        override_sock: Option<&Path>,
+    ) -> PathBuf {
+        if let Some(p) = override_sock {
+            return p.to_path_buf();
+        }
+        if let Some(
+            ConnectionPhase::Connected(StatusInfo { profile_name, .. })
+            | ConnectionPhase::Connecting { profile_name, .. }
+            | ConnectionPhase::Reconnecting { profile_name, .. }
+            | ConnectionPhase::OtpRequired { profile_name, .. }
+            | ConnectionPhase::CertUntrusted { profile_name, .. },
+        ) = phase
+        {
+            if let Some(prof) = cfg.profiles.get(profile_name) {
+                if !prof.socket_path.trim().is_empty() {
+                    return PathBuf::from(&prof.socket_path);
+                }
+            }
+        }
+        resolve_socket_for_tray(cfg, override_sock)
+    }
+
+    fn spawn_ui_detached(config_path: &Path, profile: Option<&str>) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut cmd = Command::new(exe);
+        cmd.arg("--config").arg(config_path);
+        if let Some(p) = profile.filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--profile").arg(p);
+        }
+        cmd.arg("ui")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = cmd.spawn();
+    }
+
+    fn send_desktop_notification(summary: &str, body: &str) {
+        let _ = Command::new("notify-send")
+            .args([
+                "-a",
+                "Rusty VPNClient",
+                "-i",
+                "rusty-vpnclient",
+                summary,
+                body,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    async fn poll_daemon_phase(socket_path: &Path) -> Option<ConnectionPhase> {
+        let fut = send_ipc_request(socket_path, &IpcRequest::DaemonState);
+        match tokio::time::timeout(Duration::from_secs(1), fut).await {
+            Ok(Ok(IpcResponse::DaemonState(snap))) => Some(snap.phase),
+            _ => None,
+        }
+    }
+
+    async fn connect_profile_from_tray(
+        profile_name: &str,
+        cfg: &AppConfig,
+        socket_override: Option<&Path>,
+    ) -> Result<()> {
+        let profile = cfg
+            .profiles
+            .get(profile_name)
+            .cloned()
+            .with_context(|| format!("Profile '{profile_name}' not found in config"))?;
+        profile.validate()?;
+
+        let sock = socket_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(&profile.socket_path));
+
+        let ping = tokio::time::timeout(
+            Duration::from_secs(1),
+            send_ipc_request(&sock, &IpcRequest::Ping),
+        )
+        .await;
+        if !matches!(ping, Ok(Ok(IpcResponse::Pong { persistent: true }))) {
+            bail!("Background daemon offline — run `sudo rusty-vpnclient install-daemon`");
+        }
+
+        let kr = SystemKeyring::connect()
+            .await
+            .context("System Keyring unavailable — open Rusty VPNClient UI to connect")?;
+
+        let (password, wg_private_key, wg_preshared_key) = if profile.provider
+            == VpnProvider::WireGuard
+        {
+            let priv_key = kr
+                .load_secret(profile_name, SecretKind::WireGuardPrivateKey)
+                .await?
+                .with_context(|| format!("No saved WireGuard private key for '{profile_name}'"))?;
+            let psk = kr
+                .load_secret(profile_name, SecretKind::WireGuardPresharedKey)
+                .await
+                .ok()
+                .flatten();
+            (None, Some(priv_key), psk)
+        } else {
+            let pw = kr
+                .load_password(profile_name)
+                .await?
+                .with_context(|| format!("No saved keyring password for '{profile_name}'"))?;
+            (Some(pw), None, None)
+        };
+
+        match send_ipc_request(
+            &sock,
+            &IpcRequest::Connect {
+                profile_name: profile_name.to_string(),
+                profile: Box::new(profile.clone()),
+                password,
+                otp: None,
+                cookie: None,
+                wg_private_key,
+                wg_preshared_key,
+                auto_reconnect: profile.auto_reconnect,
+            },
+        )
+        .await?
+        {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => bail!("{message}"),
+            other => bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    /// Runs the standalone Ubuntu GNOME / StatusNotifierItem top-bar widget.
+    pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) -> Result<()> {
+        if unsafe { libc::geteuid() } == 0 {
+            bail!(
             "`rusty-vpnclient tray` must run as your normal desktop user (without `sudo`) so it can connect to GNOME Shell and your System Keyring"
         );
-    }
-
-    let Some(_lock_file) = acquire_single_instance_lock()? else {
-        info!("rusty-vpnclient tray is already running.");
-        return Ok(());
-    };
-
-    let (mut cfg, mut last_mtime) = load_config_or_default(&config_path);
-    let mut autostart_enabled = is_tray_autostart_enabled();
-    let initial_sock = resolve_socket_for_tray(&cfg, socket_override.as_deref());
-    let mut last_phase = poll_daemon_phase(&initial_sock).await;
-    let mut last_notice: Option<String> = None;
-    let mut update_available: Option<String> = None;
-    let mut update_busy = false;
-
-    let (action_tx, mut action_rx) = mpsc::unbounded_channel::<TrayAction>();
-    let action_tx_loop = action_tx.clone();
-    let mut initial_tray = VpnTray::new(cfg.clone(), autostart_enabled, action_tx);
-    initial_tray.phase = last_phase.clone();
-    let mut last_visual = build_visual_snapshot(
-        &cfg,
-        last_phase.as_ref(),
-        autostart_enabled,
-        last_notice.as_deref(),
-        update_available.as_deref(),
-        update_busy,
-    );
-
-    let handle = initial_tray
-        .assume_sni_available(true)
-        .spawn()
-        .await
-        .context("failed starting StatusNotifierItem top-bar indicator")?;
-
-    info!(
-        "Rusty VPNClient GNOME top-bar widget started (config: {})",
-        config_path.display()
-    );
-
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut poll_interval = tokio::time::interval(Duration::from_millis(1500));
-    let mut last_prompt_key: Option<String> = None;
-
-    loop {
-        let mut should_quit = false;
-
-        tokio::select! {
-            _ = sigint.recv() => {
-                info!("rusty-vpnclient tray received SIGINT; exiting.");
-                should_quit = true;
-            }
-            _ = sigterm.recv() => {
-                info!("rusty-vpnclient tray received SIGTERM; exiting.");
-                should_quit = true;
-            }
-            _ = poll_interval.tick() => {
-                let current_mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
-                if current_mtime != last_mtime {
-                    let (new_cfg, new_mtime) = load_config_or_default(&config_path);
-                    cfg = new_cfg;
-                    last_mtime = new_mtime;
-                }
-                autostart_enabled = is_tray_autostart_enabled();
-                let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                last_phase = poll_daemon_phase(&sock).await;
-                if matches!(last_phase, Some(ConnectionPhase::Connected(_))) {
-                    last_notice = None;
-                }
-            }
-            maybe_action = action_rx.recv() => {
-                let Some(action) = maybe_action else {
-                    break;
-                };
-                match action {
-                    TrayAction::ReloadConfig => {
-                        let (new_cfg, new_mtime) = load_config_or_default(&config_path);
-                        cfg = new_cfg;
-                        last_mtime = new_mtime;
-                        autostart_enabled = is_tray_autostart_enabled();
-                        let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                        last_phase = poll_daemon_phase(&sock).await;
-                    }
-                    TrayAction::ConnectProfile(name) => {
-                        let (new_cfg, new_mtime) = load_config_or_default(&config_path);
-                        cfg = new_cfg;
-                        last_mtime = new_mtime;
-                        last_notice = None;
-                        if let Err(e) = connect_profile_from_tray(&name, &cfg, socket_override.as_deref()).await {
-                            let msg = format!("{e:#}");
-                            warn!("tray connect failed: {msg}");
-                            send_desktop_notification("Rusty VPNClient", &msg);
-                            last_notice = Some(msg);
-                        } else {
-                            let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                            last_phase = poll_daemon_phase(&sock).await;
-                        }
-                    }
-                    TrayAction::Disconnect => {
-                        last_notice = None;
-                        let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                        match send_ipc_request(&sock, &IpcRequest::Disconnect).await {
-                            Ok(IpcResponse::Ok) => {
-                                last_phase = poll_daemon_phase(&sock).await;
-                            }
-                            Ok(IpcResponse::Error { message }) => {
-                                last_notice = Some(message);
-                            }
-                            Err(e) => {
-                                last_notice = Some(format!("{e:#}"));
-                            }
-                            _ => {}
-                        }
-                    }
-                    TrayAction::ReconnectNow => {
-                        let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                        let _ = send_ipc_request(&sock, &IpcRequest::ReconnectNow).await;
-                        last_phase = poll_daemon_phase(&sock).await;
-                    }
-                    TrayAction::LaunchApp { name, command } => {
-                        let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                        if let Err(e) = launch_command_in_vpn(&sock, &command) {
-                            let msg = format!("Failed launching {name}: {e:#}");
-                            warn!("{msg}");
-                            send_desktop_notification("Rusty VPNClient", &msg);
-                            last_notice = Some(msg);
-                        }
-                    }
-                    TrayAction::OpenUi { profile } => {
-                        spawn_ui_detached(&config_path, profile.as_deref());
-                    }
-                    TrayAction::ToggleAutostart(enable) => {
-                        let res = if enable {
-                            install_tray_autostart().map(|_| "Login autostart enabled".to_string())
-                        } else {
-                            uninstall_tray_autostart().map(|_| "Login autostart disabled".to_string())
-                        };
-                        match res {
-                            Ok(msg) => {
-                                autostart_enabled = enable;
-                                last_notice = Some(msg);
-                            }
-                            Err(e) => {
-                                last_notice = Some(format!("Autostart error: {e:#}"));
-                            }
-                        }
-                    }
-                    TrayAction::ToggleRouteAllHost(enable) => {
-                        let (new_cfg, new_mtime) = load_config_or_default(&config_path);
-                        cfg = new_cfg;
-                        last_mtime = new_mtime;
-
-                        let active_name = match &last_phase {
-                            Some(ConnectionPhase::Connected(s)) => Some(s.profile_name.clone()),
-                            Some(ConnectionPhase::Connecting { profile_name, .. })
-                            | Some(ConnectionPhase::Reconnecting { profile_name, .. }) => {
-                                Some(profile_name.clone())
-                            }
-                            _ => None,
-                        };
-                        let mut sorted_names: Vec<String> = cfg.profiles.keys().cloned().collect();
-                        sorted_names.sort();
-                        let target_name = active_name
-                            .clone()
-                            .filter(|n| cfg.profiles.contains_key(n.as_str()))
-                            .or_else(|| {
-                                cfg.default_profile
-                                    .clone()
-                                    .filter(|n| cfg.profiles.contains_key(n.as_str()))
-                            })
-                            .or_else(|| sorted_names.into_iter().next());
-
-                        if let Some(name) = target_name {
-                            if let Some(prof) = cfg.profiles.get_mut(&name) {
-                                prof.route_all_host = enable;
-                            }
-                            if let Err(e) = save_config(&config_path, &cfg) {
-                                last_notice = Some(format!("Failed saving config: {e:#}"));
-                            } else {
-                                last_mtime =
-                                    fs::metadata(&config_path).and_then(|m| m.modified()).ok();
-                                let is_busy = matches!(
-                                    last_phase,
-                                    Some(ConnectionPhase::Connected(_))
-                                        | Some(ConnectionPhase::Connecting { .. })
-                                        | Some(ConnectionPhase::Reconnecting { .. })
-                                );
-                                if is_busy {
-                                    last_notice = None;
-                                    if let Err(e) = connect_profile_from_tray(
-                                        &name,
-                                        &cfg,
-                                        socket_override.as_deref(),
-                                    )
-                                    .await
-                                    {
-                                        let msg = format!("{e:#}");
-                                        warn!("tray reconnect with updated scope failed: {msg}");
-                                        send_desktop_notification("Rusty VPNClient", &msg);
-                                        last_notice = Some(msg);
-                                    } else {
-                                        let sock = active_socket_for_phase(
-                                            &cfg,
-                                            last_phase.as_ref(),
-                                            socket_override.as_deref(),
-                                        );
-                                        last_phase = poll_daemon_phase(&sock).await;
-                                    }
-                                } else {
-                                    last_notice = Some(if enable {
-                                        format!("{name}: Entire PC routing enabled")
-                                    } else {
-                                        format!("{name}: Selected apps only")
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    TrayAction::CheckForUpdates => {
-                        if !update_busy {
-                            update_busy = true;
-                            last_notice = Some("Checking for updates...".to_string());
-                            let tx = action_tx_loop.clone();
-                            tokio::spawn(async move {
-                                let res = check_for_updates().await.map_err(|e| format!("{e:#}"));
-                                let _ = tx.send(TrayAction::UpdateCheckFinished(res));
-                            });
-                        }
-                    }
-                    TrayAction::InstallUpdate(tag) => {
-                        if !update_busy {
-                            update_busy = true;
-                            last_notice = Some(format!("Downloading & verifying {tag}..."));
-                            let tx = action_tx_loop.clone();
-                            tokio::spawn(async move {
-                                let inner: Result<UpdateOutcome> = async {
-                                    let install_method = detect_install_method()?;
-                                    let arch = ArchTarget::current()?;
-                                    let endpoints = UpdaterEndpoints::github_default();
-                                    let staged =
-                                        stage_update(&endpoints, &tag, install_method.clone(), arch)
-                                            .await?;
-                                    let (uid, gid) = default_target_user_ids();
-                                    let to_version = staged.version.clone();
-                                    let to_tag = staged.tag.clone();
-                                    let sha256 = staged.sha256.clone();
-                                    let install_method_label =
-                                        install_method.display_label().to_string();
-                                    let binary_path = install_method.binary_path().to_path_buf();
-                                    let report = tokio::task::spawn_blocking(move || {
-                                        apply_staged_with_privilege(
-                                            &staged,
-                                            ElevationMethod::Pkexec,
-                                            uid,
-                                            gid,
-                                        )
-                                    })
-                                    .await
-                                    .context("update installer task panicked")??;
-                                    Ok(UpdateOutcome {
-                                        from_version: CURRENT_VERSION.to_string(),
-                                        to_version,
-                                        to_tag,
-                                        sha256,
-                                        install_method_label,
-                                        binary_path,
-                                        restarted_daemon: report.restarted_daemon,
-                                        restarted_tray: report.restarted_tray,
-                                    })
-                                }
-                                .await;
-                                let res = inner.map_err(|e| format!("{e:#}"));
-                                let _ = tx.send(TrayAction::UpdateInstallFinished(res));
-                            });
-                        }
-                    }
-                    TrayAction::UpdateCheckFinished(res) => {
-                        update_busy = false;
-                        match res {
-                            Ok(info) => {
-                                if info.update_available {
-                                    let msg = format!(
-                                        "Update available: v{} -> v{}",
-                                        info.current_version, info.latest_version
-                                    );
-                                    update_available = Some(info.latest_tag);
-                                    send_desktop_notification("Rusty VPNClient", &msg);
-                                    last_notice = Some(msg);
-                                } else {
-                                    let msg =
-                                        format!("Up to date (v{})", info.current_version);
-                                    update_available = None;
-                                    send_desktop_notification("Rusty VPNClient", &msg);
-                                    last_notice = Some(msg);
-                                }
-                            }
-                            Err(msg) => {
-                                let text = format!("Update check failed: {msg}");
-                                send_desktop_notification("Rusty VPNClient", &text);
-                                last_notice = Some(text);
-                            }
-                        }
-                    }
-                    TrayAction::UpdateInstallFinished(res) => {
-                        update_busy = false;
-                        match res {
-                            Ok(outcome) => {
-                                update_available = None;
-                                let msg = format!(
-                                    "Updated to v{} (SHA-256 verified)",
-                                    outcome.to_version
-                                );
-                                send_desktop_notification("Rusty VPNClient", &msg);
-                                last_notice = Some(msg);
-                            }
-                            Err(msg) => {
-                                let text = format!("Update failed: {msg}");
-                                send_desktop_notification("Rusty VPNClient", &text);
-                                last_notice = Some(text);
-                            }
-                        }
-                    }
-                    TrayAction::Quit => {
-                        should_quit = true;
-                    }
-                }
-            }
         }
 
-        if should_quit {
-            break;
-        }
-
-        // Auto-open GUI once if interactive 2FA or untrusted certificate confirmation is needed
-        let challenge_key = match &last_phase {
-            Some(ConnectionPhase::OtpRequired {
-                profile_name,
-                prompt,
-                ..
-            }) => Some((
-                format!("otp:{profile_name}:{prompt}"),
-                Some(profile_name.clone()),
-            )),
-            Some(ConnectionPhase::CertUntrusted {
-                profile_name,
-                fingerprint,
-                ..
-            }) => Some((
-                format!("cert:{profile_name}:{fingerprint}"),
-                Some(profile_name.clone()),
-            )),
-            _ => None,
+        let Some(_lock_file) = acquire_single_instance_lock()? else {
+            info!("rusty-vpnclient tray is already running.");
+            return Ok(());
         };
-        match challenge_key {
-            Some((key, prof)) => {
-                if last_prompt_key.as_deref() != Some(key.as_str()) {
-                    last_prompt_key = Some(key);
-                    spawn_ui_detached(&config_path, prof.as_deref());
-                }
-            }
-            None => {
-                last_prompt_key = None;
-            }
-        }
 
-        let next_visual = build_visual_snapshot(
+        let (mut cfg, mut last_mtime) = load_config_or_default(&config_path);
+        let mut autostart_enabled = is_tray_autostart_enabled();
+        let initial_sock = resolve_socket_for_tray(&cfg, socket_override.as_deref());
+        let mut last_phase = poll_daemon_phase(&initial_sock).await;
+        let mut last_notice: Option<String> = None;
+        let mut update_available: Option<String> = None;
+        let mut update_busy = false;
+
+        let (action_tx, mut action_rx) = mpsc::unbounded_channel::<TrayAction>();
+        let action_tx_loop = action_tx.clone();
+        let mut initial_tray = VpnTray::new(cfg.clone(), autostart_enabled, action_tx);
+        initial_tray.phase = last_phase.clone();
+        let mut last_visual = build_visual_snapshot(
             &cfg,
             last_phase.as_ref(),
             autostart_enabled,
@@ -1427,203 +1098,569 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
             update_available.as_deref(),
             update_busy,
         );
-        if next_visual != last_visual {
-            let cfg_snap = cfg.clone();
-            let phase_snap = last_phase.clone();
-            let notice_snap = last_notice.clone();
-            let update_avail_snap = update_available.clone();
-            let updated = handle
-                .update(|tray: &mut VpnTray| {
-                    tray.config = cfg_snap;
-                    tray.phase = phase_snap;
-                    tray.autostart_enabled = autostart_enabled;
-                    tray.last_notice = notice_snap;
-                    tray.update_available = update_avail_snap;
-                    tray.update_busy = update_busy;
-                })
-                .await;
-            if updated.is_none() {
+
+        let handle = initial_tray
+            .assume_sni_available(true)
+            .spawn()
+            .await
+            .context("failed starting StatusNotifierItem top-bar indicator")?;
+
+        info!(
+            "Rusty VPNClient GNOME top-bar widget started (config: {})",
+            config_path.display()
+        );
+
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut poll_interval = tokio::time::interval(Duration::from_millis(1500));
+        let mut last_prompt_key: Option<String> = None;
+
+        loop {
+            let mut should_quit = false;
+
+            tokio::select! {
+                _ = sigint.recv() => {
+                    info!("rusty-vpnclient tray received SIGINT; exiting.");
+                    should_quit = true;
+                }
+                _ = sigterm.recv() => {
+                    info!("rusty-vpnclient tray received SIGTERM; exiting.");
+                    should_quit = true;
+                }
+                _ = poll_interval.tick() => {
+                    let current_mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
+                    if current_mtime != last_mtime {
+                        let (new_cfg, new_mtime) = load_config_or_default(&config_path);
+                        cfg = new_cfg;
+                        last_mtime = new_mtime;
+                    }
+                    autostart_enabled = is_tray_autostart_enabled();
+                    let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
+                    last_phase = poll_daemon_phase(&sock).await;
+                    if matches!(last_phase, Some(ConnectionPhase::Connected(_))) {
+                        last_notice = None;
+                    }
+                }
+                maybe_action = action_rx.recv() => {
+                    let Some(action) = maybe_action else {
+                        break;
+                    };
+                    match action {
+                        TrayAction::ReloadConfig => {
+                            let (new_cfg, new_mtime) = load_config_or_default(&config_path);
+                            cfg = new_cfg;
+                            last_mtime = new_mtime;
+                            autostart_enabled = is_tray_autostart_enabled();
+                            let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
+                            last_phase = poll_daemon_phase(&sock).await;
+                        }
+                        TrayAction::ConnectProfile(name) => {
+                            let (new_cfg, new_mtime) = load_config_or_default(&config_path);
+                            cfg = new_cfg;
+                            last_mtime = new_mtime;
+                            last_notice = None;
+                            if let Err(e) = connect_profile_from_tray(&name, &cfg, socket_override.as_deref()).await {
+                                let msg = format!("{e:#}");
+                                warn!("tray connect failed: {msg}");
+                                send_desktop_notification("Rusty VPNClient", &msg);
+                                last_notice = Some(msg);
+                            } else {
+                                let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
+                                last_phase = poll_daemon_phase(&sock).await;
+                            }
+                        }
+                        TrayAction::Disconnect => {
+                            last_notice = None;
+                            let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
+                            match send_ipc_request(&sock, &IpcRequest::Disconnect).await {
+                                Ok(IpcResponse::Ok) => {
+                                    last_phase = poll_daemon_phase(&sock).await;
+                                }
+                                Ok(IpcResponse::Error { message }) => {
+                                    last_notice = Some(message);
+                                }
+                                Err(e) => {
+                                    last_notice = Some(format!("{e:#}"));
+                                }
+                                _ => {}
+                            }
+                        }
+                        TrayAction::ReconnectNow => {
+                            let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
+                            let _ = send_ipc_request(&sock, &IpcRequest::ReconnectNow).await;
+                            last_phase = poll_daemon_phase(&sock).await;
+                        }
+                        TrayAction::LaunchApp { name, command } => {
+                            let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
+                            if let Err(e) = launch_command_in_vpn(&sock, &command) {
+                                let msg = format!("Failed launching {name}: {e:#}");
+                                warn!("{msg}");
+                                send_desktop_notification("Rusty VPNClient", &msg);
+                                last_notice = Some(msg);
+                            }
+                        }
+                        TrayAction::OpenUi { profile } => {
+                            spawn_ui_detached(&config_path, profile.as_deref());
+                        }
+                        TrayAction::ToggleAutostart(enable) => {
+                            let res = if enable {
+                                install_tray_autostart().map(|_| "Login autostart enabled".to_string())
+                            } else {
+                                uninstall_tray_autostart().map(|_| "Login autostart disabled".to_string())
+                            };
+                            match res {
+                                Ok(msg) => {
+                                    autostart_enabled = enable;
+                                    last_notice = Some(msg);
+                                }
+                                Err(e) => {
+                                    last_notice = Some(format!("Autostart error: {e:#}"));
+                                }
+                            }
+                        }
+                        TrayAction::ToggleRouteAllHost(enable) => {
+                            let (new_cfg, new_mtime) = load_config_or_default(&config_path);
+                            cfg = new_cfg;
+                            last_mtime = new_mtime;
+
+                            let active_name = match &last_phase {
+                                Some(ConnectionPhase::Connected(s)) => Some(s.profile_name.clone()),
+                                Some(ConnectionPhase::Connecting { profile_name, .. })
+                                | Some(ConnectionPhase::Reconnecting { profile_name, .. }) => {
+                                    Some(profile_name.clone())
+                                }
+                                _ => None,
+                            };
+                            let mut sorted_names: Vec<String> = cfg.profiles.keys().cloned().collect();
+                            sorted_names.sort();
+                            let target_name = active_name
+                                .clone()
+                                .filter(|n| cfg.profiles.contains_key(n.as_str()))
+                                .or_else(|| {
+                                    cfg.default_profile
+                                        .clone()
+                                        .filter(|n| cfg.profiles.contains_key(n.as_str()))
+                                })
+                                .or_else(|| sorted_names.into_iter().next());
+
+                            if let Some(name) = target_name {
+                                if let Some(prof) = cfg.profiles.get_mut(&name) {
+                                    prof.route_all_host = enable;
+                                }
+                                if let Err(e) = save_config(&config_path, &cfg) {
+                                    last_notice = Some(format!("Failed saving config: {e:#}"));
+                                } else {
+                                    last_mtime =
+                                        fs::metadata(&config_path).and_then(|m| m.modified()).ok();
+                                    let is_busy = matches!(
+                                        last_phase,
+                                        Some(ConnectionPhase::Connected(_))
+                                            | Some(ConnectionPhase::Connecting { .. })
+                                            | Some(ConnectionPhase::Reconnecting { .. })
+                                    );
+                                    if is_busy {
+                                        last_notice = None;
+                                        if let Err(e) = connect_profile_from_tray(
+                                            &name,
+                                            &cfg,
+                                            socket_override.as_deref(),
+                                        )
+                                        .await
+                                        {
+                                            let msg = format!("{e:#}");
+                                            warn!("tray reconnect with updated scope failed: {msg}");
+                                            send_desktop_notification("Rusty VPNClient", &msg);
+                                            last_notice = Some(msg);
+                                        } else {
+                                            let sock = active_socket_for_phase(
+                                                &cfg,
+                                                last_phase.as_ref(),
+                                                socket_override.as_deref(),
+                                            );
+                                            last_phase = poll_daemon_phase(&sock).await;
+                                        }
+                                    } else {
+                                        last_notice = Some(if enable {
+                                            format!("{name}: Entire PC routing enabled")
+                                        } else {
+                                            format!("{name}: Selected apps only")
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        TrayAction::CheckForUpdates => {
+                            if !update_busy {
+                                update_busy = true;
+                                last_notice = Some("Checking for updates...".to_string());
+                                let tx = action_tx_loop.clone();
+                                tokio::spawn(async move {
+                                    let res = check_for_updates().await.map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(TrayAction::UpdateCheckFinished(res));
+                                });
+                            }
+                        }
+                        TrayAction::InstallUpdate(tag) => {
+                            if !update_busy {
+                                update_busy = true;
+                                last_notice = Some(format!("Downloading & verifying {tag}..."));
+                                let tx = action_tx_loop.clone();
+                                tokio::spawn(async move {
+                                    let inner: Result<UpdateOutcome> = async {
+                                        let install_method = detect_install_method()?;
+                                        let arch = ArchTarget::current()?;
+                                        let endpoints = UpdaterEndpoints::github_default();
+                                        let staged =
+                                            stage_update(&endpoints, &tag, install_method.clone(), arch)
+                                                .await?;
+                                        let (uid, gid) = default_target_user_ids();
+                                        let to_version = staged.version.clone();
+                                        let to_tag = staged.tag.clone();
+                                        let sha256 = staged.sha256.clone();
+                                        let install_method_label =
+                                            install_method.display_label().to_string();
+                                        let binary_path = install_method.binary_path().to_path_buf();
+                                        let report = tokio::task::spawn_blocking(move || {
+                                            apply_staged_with_privilege(
+                                                &staged,
+                                                ElevationMethod::Pkexec,
+                                                uid,
+                                                gid,
+                                            )
+                                        })
+                                        .await
+                                        .context("update installer task panicked")??;
+                                        Ok(UpdateOutcome {
+                                            from_version: CURRENT_VERSION.to_string(),
+                                            to_version,
+                                            to_tag,
+                                            sha256,
+                                            install_method_label,
+                                            binary_path,
+                                            restarted_daemon: report.restarted_daemon,
+                                            restarted_tray: report.restarted_tray,
+                                        })
+                                    }
+                                    .await;
+                                    let res = inner.map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(TrayAction::UpdateInstallFinished(res));
+                                });
+                            }
+                        }
+                        TrayAction::UpdateCheckFinished(res) => {
+                            update_busy = false;
+                            match res {
+                                Ok(info) => {
+                                    if info.update_available {
+                                        let msg = format!(
+                                            "Update available: v{} -> v{}",
+                                            info.current_version, info.latest_version
+                                        );
+                                        update_available = Some(info.latest_tag);
+                                        send_desktop_notification("Rusty VPNClient", &msg);
+                                        last_notice = Some(msg);
+                                    } else {
+                                        let msg =
+                                            format!("Up to date (v{})", info.current_version);
+                                        update_available = None;
+                                        send_desktop_notification("Rusty VPNClient", &msg);
+                                        last_notice = Some(msg);
+                                    }
+                                }
+                                Err(msg) => {
+                                    let text = format!("Update check failed: {msg}");
+                                    send_desktop_notification("Rusty VPNClient", &text);
+                                    last_notice = Some(text);
+                                }
+                            }
+                        }
+                        TrayAction::UpdateInstallFinished(res) => {
+                            update_busy = false;
+                            match res {
+                                Ok(outcome) => {
+                                    update_available = None;
+                                    let msg = format!(
+                                        "Updated to v{} (SHA-256 verified)",
+                                        outcome.to_version
+                                    );
+                                    send_desktop_notification("Rusty VPNClient", &msg);
+                                    last_notice = Some(msg);
+                                }
+                                Err(msg) => {
+                                    let text = format!("Update failed: {msg}");
+                                    send_desktop_notification("Rusty VPNClient", &text);
+                                    last_notice = Some(text);
+                                }
+                            }
+                        }
+                        TrayAction::Quit => {
+                            should_quit = true;
+                        }
+                    }
+                }
+            }
+
+            if should_quit {
                 break;
             }
-            last_visual = next_visual;
+
+            // Auto-open GUI once if interactive 2FA or untrusted certificate confirmation is needed
+            let challenge_key = match &last_phase {
+                Some(ConnectionPhase::OtpRequired {
+                    profile_name,
+                    prompt,
+                    ..
+                }) => Some((
+                    format!("otp:{profile_name}:{prompt}"),
+                    Some(profile_name.clone()),
+                )),
+                Some(ConnectionPhase::CertUntrusted {
+                    profile_name,
+                    fingerprint,
+                    ..
+                }) => Some((
+                    format!("cert:{profile_name}:{fingerprint}"),
+                    Some(profile_name.clone()),
+                )),
+                _ => None,
+            };
+            match challenge_key {
+                Some((key, prof)) => {
+                    if last_prompt_key.as_deref() != Some(key.as_str()) {
+                        last_prompt_key = Some(key);
+                        spawn_ui_detached(&config_path, prof.as_deref());
+                    }
+                }
+                None => {
+                    last_prompt_key = None;
+                }
+            }
+
+            let next_visual = build_visual_snapshot(
+                &cfg,
+                last_phase.as_ref(),
+                autostart_enabled,
+                last_notice.as_deref(),
+                update_available.as_deref(),
+                update_busy,
+            );
+            if next_visual != last_visual {
+                let cfg_snap = cfg.clone();
+                let phase_snap = last_phase.clone();
+                let notice_snap = last_notice.clone();
+                let update_avail_snap = update_available.clone();
+                let updated = handle
+                    .update(|tray: &mut VpnTray| {
+                        tray.config = cfg_snap;
+                        tray.phase = phase_snap;
+                        tray.autostart_enabled = autostart_enabled;
+                        tray.last_notice = notice_snap;
+                        tray.update_available = update_avail_snap;
+                        tray.update_busy = update_busy;
+                    })
+                    .await;
+                if updated.is_none() {
+                    break;
+                }
+                last_visual = next_visual;
+            }
         }
+
+        handle.shutdown().await;
+        Ok(())
     }
 
-    handle.shutdown().await;
-    Ok(())
+    #[cfg(test)]
+    mod tests {
+        use std::collections::HashMap;
+
+        use super::*;
+        use crate::config::{ProfileConfig, SavedApp};
+
+        fn menu_labels(items: &[MenuItem<VpnTray>]) -> Vec<(String, bool, Option<bool>)> {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Standard(s) => Some((s.label.clone(), s.enabled, None)),
+                    MenuItem::Checkmark(c) => Some((c.label.clone(), c.enabled, Some(c.checked))),
+                    MenuItem::Separator => None,
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn test_escape_dbusmenu_label() {
+            assert_eq!(escape_dbusmenu_label("work_vpn_prod"), "work__vpn__prod");
+            assert_eq!(escape_dbusmenu_label("Chrome (VPN)"), "Chrome (VPN)");
+        }
+
+        #[test]
+        fn test_render_tray_icon_dimensions_and_colors() {
+            for state in [
+                TrayIconState::Disconnected,
+                TrayIconState::Connecting,
+                TrayIconState::Connected,
+                TrayIconState::Attention,
+            ] {
+                let icon24 = render_tray_icon(24, state);
+                assert_eq!(icon24.width, 24);
+                assert_eq!(icon24.height, 24);
+                assert_eq!(icon24.data.len(), 24 * 24 * 4);
+                assert!(icon24.data.as_chunks::<4>().0.iter().any(|px| px[0] > 0));
+                assert!(icon24.data.as_chunks::<4>().0.iter().any(|px| px[0] == 0));
+
+                let icon48 = render_tray_icon(48, state);
+                assert_eq!(icon48.width, 48);
+                assert_eq!(icon48.height, 48);
+                assert_eq!(icon48.data.len(), 48 * 48 * 4);
+            }
+
+            // Connected center shield must contain emerald green pixels (G > R and G > B)
+            let connected = render_tray_icon(24, TrayIconState::Connected);
+            let has_emerald = connected
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 200 && px[2] > px[1] && px[2] > px[3]);
+            assert!(has_emerald);
+        }
+
+        #[test]
+        fn test_tray_menu_reflects_connection_profiles_and_apps() {
+            let mut profiles = HashMap::new();
+            profiles.insert(
+                "work_prod".to_string(),
+                ProfileConfig {
+                    provider: VpnProvider::Fortinet,
+                    host: Some("vpn.company.com".into()),
+                    ..Default::default()
+                },
+            );
+            profiles.insert(
+                "mullvad_se".to_string(),
+                ProfileConfig {
+                    provider: VpnProvider::WireGuard,
+                    host: Some("198.51.100.10".into()),
+                    port: 51820,
+                    route_all_host: true,
+                    ..Default::default()
+                },
+            );
+
+            let cfg = AppConfig {
+                default_profile: Some("work_prod".into()),
+                profiles,
+                saved_apps: vec![SavedApp {
+                    name: "Chrome_VPN".into(),
+                    command: "google-chrome --user-data-dir=/tmp/chrome-vpn".into(),
+                }],
+            };
+
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut tray = VpnTray::new(cfg, true, tx);
+            tray.phase = Some(ConnectionPhase::Idle);
+
+            // When disconnected: apps disabled, neither profile checked, no Disconnect item, Start on Login checked
+            let disc_labels = menu_labels(&tray.menu());
+            assert!(!disc_labels.iter().any(|(l, _, _)| l == "Disconnect"));
+            assert!(disc_labels
+                .iter()
+                .any(|(l, en, _)| l == "Chrome__VPN" && !en));
+            assert!(disc_labels.iter().any(|(l, _, chk)| l
+                == "work__prod [FortiGate] (vpn.company.com)"
+                && *chk == Some(false)));
+            assert!(disc_labels.iter().any(|(l, _, chk)| l
+                == "mullvad__se [WireGuard] (198.51.100.10) [Full PC]"
+                && *chk == Some(false)));
+            assert!(disc_labels
+                .iter()
+                .any(|(l, _, chk)| l == "Route Entire PC (All Traffic)" && *chk == Some(false)));
+            assert!(disc_labels
+                .iter()
+                .any(|(l, _, chk)| l == "Start on Login" && *chk == Some(true)));
+
+            // When connected on work_prod: work_prod checked, Disconnect shown, app enabled
+            tray.phase = Some(ConnectionPhase::Connected(StatusInfo {
+                profile_name: "work_prod".into(),
+                provider: "FortiGate".into(),
+                gateway: "vpn.company.com:443".into(),
+                iface: "rvpn0".into(),
+                local_ip: "10.200.0.20".into(),
+                peer_ip: "200.213.253.17".into(),
+                mtu: 1354,
+                dns_servers: vec!["10.10.1.41".into()],
+                dns_port: 54095,
+                cgroup: "rusty-vpnclient".into(),
+                mode: "full-tunnel".into(),
+                route_all_host: false,
+                mapped_cidrs: vec!["10.10.0.0/16".into()],
+                uptime_secs: 42,
+                tx_bytes: 100,
+                rx_bytes: 200,
+                tx_packets: 1,
+                rx_packets: 2,
+                proc_count: 3,
+            }));
+            assert_eq!(tray.x_ayatana_label(), "work_prod");
+            let conn_labels = menu_labels(&tray.menu());
+            assert!(conn_labels
+                .iter()
+                .any(|(l, en, _)| l == "Disconnect" && *en));
+            assert!(conn_labels
+                .iter()
+                .any(|(l, en, _)| l == "Chrome__VPN" && *en));
+            assert!(conn_labels.iter().any(|(l, _, chk)| l
+                == "work__prod [FortiGate] (vpn.company.com)"
+                && *chk == Some(true)));
+            assert!(conn_labels.iter().any(|(l, _, chk)| l
+                == "mullvad__se [WireGuard] (198.51.100.10) [Full PC]"
+                && *chk == Some(false)));
+
+            // Manual update menu items: default idle shows Check for Updates
+            assert!(conn_labels
+                .iter()
+                .any(|(l, en, _)| l == "Check for Updates" && *en));
+            assert!(!conn_labels
+                .iter()
+                .any(|(l, _, _)| l.starts_with("Install Update")));
+
+            // When an update tag is discovered: shows Install Update (<tag>)... + Check for Updates
+            tray.update_available = Some("v0.2.0".into());
+            let avail_labels = menu_labels(&tray.menu());
+            assert!(avail_labels
+                .iter()
+                .any(|(l, en, _)| l == "Install Update (v0.2.0)..." && *en));
+            assert!(avail_labels
+                .iter()
+                .any(|(l, en, _)| l == "Check for Updates" && *en));
+
+            // When update_busy is true: shows disabled Checking / Updating...
+            tray.update_busy = true;
+            let busy_labels = menu_labels(&tray.menu());
+            assert!(busy_labels
+                .iter()
+                .any(|(l, en, _)| l == "Checking / Updating..." && !en));
+        }
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+pub use linux_tray::run_tray;
 
-    use super::*;
-    use crate::config::{ProfileConfig, SavedApp};
+#[cfg(windows)]
+#[path = "tray_windows.rs"]
+mod tray_windows;
 
-    fn menu_labels(items: &[MenuItem<VpnTray>]) -> Vec<(String, bool, Option<bool>)> {
-        items
-            .iter()
-            .filter_map(|item| match item {
-                MenuItem::Standard(s) => Some((s.label.clone(), s.enabled, None)),
-                MenuItem::Checkmark(c) => Some((c.label.clone(), c.enabled, Some(c.checked))),
-                MenuItem::Separator => None,
-                _ => None,
-            })
-            .collect()
-    }
+#[cfg(windows)]
+pub use tray_windows::run_tray;
 
-    #[test]
-    fn test_escape_dbusmenu_label() {
-        assert_eq!(escape_dbusmenu_label("work_vpn_prod"), "work__vpn__prod");
-        assert_eq!(escape_dbusmenu_label("Chrome (VPN)"), "Chrome (VPN)");
-    }
-
-    #[test]
-    fn test_render_tray_icon_dimensions_and_colors() {
-        for state in [
-            TrayIconState::Disconnected,
-            TrayIconState::Connecting,
-            TrayIconState::Connected,
-            TrayIconState::Attention,
-        ] {
-            let icon24 = render_tray_icon(24, state);
-            assert_eq!(icon24.width, 24);
-            assert_eq!(icon24.height, 24);
-            assert_eq!(icon24.data.len(), 24 * 24 * 4);
-            assert!(icon24.data.as_chunks::<4>().0.iter().any(|px| px[0] > 0));
-            assert!(icon24.data.as_chunks::<4>().0.iter().any(|px| px[0] == 0));
-
-            let icon48 = render_tray_icon(48, state);
-            assert_eq!(icon48.width, 48);
-            assert_eq!(icon48.height, 48);
-            assert_eq!(icon48.data.len(), 48 * 48 * 4);
-        }
-
-        // Connected center shield must contain emerald green pixels (G > R and G > B)
-        let connected = render_tray_icon(24, TrayIconState::Connected);
-        let has_emerald = connected
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|px| px[0] > 200 && px[2] > px[1] && px[2] > px[3]);
-        assert!(has_emerald);
-    }
-
-    #[test]
-    fn test_tray_menu_reflects_connection_profiles_and_apps() {
-        let mut profiles = HashMap::new();
-        profiles.insert(
-            "work_prod".to_string(),
-            ProfileConfig {
-                provider: VpnProvider::Fortinet,
-                host: Some("vpn.company.com".into()),
-                ..Default::default()
-            },
-        );
-        profiles.insert(
-            "mullvad_se".to_string(),
-            ProfileConfig {
-                provider: VpnProvider::WireGuard,
-                host: Some("198.51.100.10".into()),
-                port: 51820,
-                route_all_host: true,
-                ..Default::default()
-            },
-        );
-
-        let cfg = AppConfig {
-            default_profile: Some("work_prod".into()),
-            profiles,
-            saved_apps: vec![SavedApp {
-                name: "Chrome_VPN".into(),
-                command: "google-chrome --user-data-dir=/tmp/chrome-vpn".into(),
-            }],
-        };
-
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let mut tray = VpnTray::new(cfg, true, tx);
-        tray.phase = Some(ConnectionPhase::Idle);
-
-        // When disconnected: apps disabled, neither profile checked, no Disconnect item, Start on Login checked
-        let disc_labels = menu_labels(&tray.menu());
-        assert!(!disc_labels.iter().any(|(l, _, _)| l == "Disconnect"));
-        assert!(disc_labels
-            .iter()
-            .any(|(l, en, _)| l == "Chrome__VPN" && !en));
-        assert!(disc_labels.iter().any(|(l, _, chk)| l
-            == "work__prod [FortiGate] (vpn.company.com)"
-            && *chk == Some(false)));
-        assert!(disc_labels.iter().any(|(l, _, chk)| l
-            == "mullvad__se [WireGuard] (198.51.100.10) [Full PC]"
-            && *chk == Some(false)));
-        assert!(disc_labels
-            .iter()
-            .any(|(l, _, chk)| l == "Route Entire PC (All Traffic)" && *chk == Some(false)));
-        assert!(disc_labels
-            .iter()
-            .any(|(l, _, chk)| l == "Start on Login" && *chk == Some(true)));
-
-        // When connected on work_prod: work_prod checked, Disconnect shown, app enabled
-        tray.phase = Some(ConnectionPhase::Connected(StatusInfo {
-            profile_name: "work_prod".into(),
-            provider: "FortiGate".into(),
-            gateway: "vpn.company.com:443".into(),
-            iface: "rvpn0".into(),
-            local_ip: "10.200.0.20".into(),
-            peer_ip: "200.213.253.17".into(),
-            mtu: 1354,
-            dns_servers: vec!["10.10.1.41".into()],
-            dns_port: 54095,
-            cgroup: "rusty-vpnclient".into(),
-            mode: "full-tunnel".into(),
-            route_all_host: false,
-            mapped_cidrs: vec!["10.10.0.0/16".into()],
-            uptime_secs: 42,
-            tx_bytes: 100,
-            rx_bytes: 200,
-            tx_packets: 1,
-            rx_packets: 2,
-            proc_count: 3,
-        }));
-        assert_eq!(tray.x_ayatana_label(), "work_prod");
-        let conn_labels = menu_labels(&tray.menu());
-        assert!(conn_labels
-            .iter()
-            .any(|(l, en, _)| l == "Disconnect" && *en));
-        assert!(conn_labels
-            .iter()
-            .any(|(l, en, _)| l == "Chrome__VPN" && *en));
-        assert!(conn_labels.iter().any(|(l, _, chk)| l
-            == "work__prod [FortiGate] (vpn.company.com)"
-            && *chk == Some(true)));
-        assert!(conn_labels.iter().any(|(l, _, chk)| l
-            == "mullvad__se [WireGuard] (198.51.100.10) [Full PC]"
-            && *chk == Some(false)));
-
-        // Manual update menu items: default idle shows Check for Updates
-        assert!(conn_labels
-            .iter()
-            .any(|(l, en, _)| l == "Check for Updates" && *en));
-        assert!(!conn_labels
-            .iter()
-            .any(|(l, _, _)| l.starts_with("Install Update")));
-
-        // When an update tag is discovered: shows Install Update (<tag>)... + Check for Updates
-        tray.update_available = Some("v0.2.0".into());
-        let avail_labels = menu_labels(&tray.menu());
-        assert!(avail_labels
-            .iter()
-            .any(|(l, en, _)| l == "Install Update (v0.2.0)..." && *en));
-        assert!(avail_labels
-            .iter()
-            .any(|(l, en, _)| l == "Check for Updates" && *en));
-
-        // When update_busy is true: shows disabled Checking / Updating...
-        tray.update_busy = true;
-        let busy_labels = menu_labels(&tray.menu());
-        assert!(busy_labels
-            .iter()
-            .any(|(l, en, _)| l == "Checking / Updating..." && !en));
-    }
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+pub async fn run_tray(
+    _config_path: std::path::PathBuf,
+    _socket_override: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    anyhow::bail!("system tray is not implemented on this platform")
 }

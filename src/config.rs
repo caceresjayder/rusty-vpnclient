@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::CStr;
 use std::fs;
 use std::net::Ipv4Addr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -16,7 +18,10 @@ pub const DEFAULT_FWMARK: u32 = 0x5650;
 pub const DEFAULT_RULE_PRIO: u32 = 100;
 pub const DEFAULT_MTU: u16 = 1354;
 pub const DEFAULT_WG_MTU: u16 = 1420;
+#[cfg(unix)]
 pub const DEFAULT_SOCKET_PATH: &str = "/run/rusty-vpnclient/control.sock";
+#[cfg(windows)]
+pub const DEFAULT_SOCKET_PATH: &str = r"\\.\pipe\rusty-vpnclient";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -583,6 +588,7 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
 }
 
 /// Resolves the invoking user's (UID, GID, home directory), inspecting `SUDO_UID` then `PKEXEC_UID`.
+#[cfg(unix)]
 pub fn invoking_user_identity() -> (u32, u32, Option<PathBuf>) {
     let env_uid = std::env::var("SUDO_UID")
         .ok()
@@ -609,6 +615,15 @@ pub fn invoking_user_identity() -> (u32, u32, Option<PathBuf>) {
     (uid, gid, home)
 }
 
+#[cfg(windows)]
+pub fn invoking_user_identity() -> (u32, u32, Option<PathBuf>) {
+    let home = directories::BaseDirs::new()
+        .map(|d| d.home_dir().to_path_buf())
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+    (0, 0, home)
+}
+
+#[cfg(unix)]
 pub fn uid_gid_for_username(username: &str) -> Result<(u32, u32)> {
     let c_user = std::ffi::CString::new(username).context("username contains invalid NUL byte")?;
     unsafe {
@@ -620,10 +635,22 @@ pub fn uid_gid_for_username(username: &str) -> Result<(u32, u32)> {
     }
 }
 
+#[cfg(windows)]
+pub fn uid_gid_for_username(_username: &str) -> Result<(u32, u32)> {
+    Ok((0, 0))
+}
+
+#[cfg(unix)]
 pub fn user_home_for_uid(uid: u32) -> Option<PathBuf> {
     passwd_info_for_uid(uid).and_then(|(_, home)| home)
 }
 
+#[cfg(windows)]
+pub fn user_home_for_uid(_uid: u32) -> Option<PathBuf> {
+    invoking_user_identity().2
+}
+
+#[cfg(unix)]
 fn passwd_info_for_uid(uid: u32) -> Option<(u32, Option<PathBuf>)> {
     unsafe {
         let pw = libc::getpwuid(uid as libc::uid_t);
@@ -643,17 +670,20 @@ fn passwd_info_for_uid(uid: u32) -> Option<(u32, Option<PathBuf>)> {
     }
 }
 
-/// Finds the configuration file path, checking explicit path, invoking user's `~/.config/rusty-vpnclient/config.toml`, and `/etc/rusty-vpnclient/config.toml`.
+/// Finds the configuration file path, checking explicit path, user config directory, and system config path.
 pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p.to_path_buf());
     }
 
-    let (_, _, user_home) = invoking_user_identity();
-    if let Some(home) = user_home {
-        let user_cfg = home.join(".config/rusty-vpnclient/config.toml");
-        if user_cfg.exists() {
-            return Some(user_cfg);
+    #[cfg(unix)]
+    {
+        let (_, _, user_home) = invoking_user_identity();
+        if let Some(home) = user_home {
+            let user_cfg = home.join(".config/rusty-vpnclient/config.toml");
+            if user_cfg.exists() {
+                return Some(user_cfg);
+            }
         }
     }
 
@@ -664,21 +694,58 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
-    let etc_cfg = PathBuf::from("/etc/rusty-vpnclient/config.toml");
-    if etc_cfg.exists() {
-        return Some(etc_cfg);
+    #[cfg(windows)]
+    {
+        if let Some(home) = invoking_user_identity().2 {
+            let dot_cfg = home
+                .join(".config")
+                .join("rusty-vpnclient")
+                .join("config.toml");
+            if dot_cfg.exists() {
+                return Some(dot_cfg);
+            }
+        }
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            let sys_cfg = PathBuf::from(pd)
+                .join("rusty-vpnclient")
+                .join("config.toml");
+            if sys_cfg.exists() {
+                return Some(sys_cfg);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let etc_cfg = PathBuf::from("/etc/rusty-vpnclient/config.toml");
+        if etc_cfg.exists() {
+            return Some(etc_cfg);
+        }
     }
 
     None
 }
 
 pub fn default_user_config_path() -> Result<PathBuf> {
-    let (_, _, user_home) = invoking_user_identity();
-    if let Some(home) = user_home {
-        return Ok(home.join(".config/rusty-vpnclient/config.toml"));
+    #[cfg(unix)]
+    {
+        let (_, _, user_home) = invoking_user_identity();
+        if let Some(home) = user_home {
+            return Ok(home.join(".config/rusty-vpnclient/config.toml"));
+        }
     }
     if let Some(dirs) = directories::ProjectDirs::from("", "", "rusty-vpnclient") {
         return Ok(dirs.config_dir().join("config.toml"));
+    }
+    #[cfg(windows)]
+    {
+        let (_, _, user_home) = invoking_user_identity();
+        if let Some(home) = user_home {
+            return Ok(home
+                .join(".config")
+                .join("rusty-vpnclient")
+                .join("config.toml"));
+        }
     }
     bail!("could not determine user home directory for config file")
 }
@@ -721,14 +788,18 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<()> {
 
     fs::write(&tmp_path, content)
         .with_context(|| format!("failed writing temp config {}", tmp_path.display()))?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed setting 0600 permissions on {}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).with_context(|| {
+            format!("failed setting 0600 permissions on {}", tmp_path.display())
+        })?;
 
-    let (uid, gid, _) = invoking_user_identity();
-    if unsafe { libc::geteuid() } == 0 && uid != 0 {
-        if let Ok(c_path) = std::ffi::CString::new(tmp_path.to_string_lossy().as_bytes()) {
-            unsafe {
-                libc::chown(c_path.as_ptr(), uid, gid);
+        let (uid, gid, _) = invoking_user_identity();
+        if unsafe { libc::geteuid() } == 0 && uid != 0 {
+            if let Ok(c_path) = std::ffi::CString::new(tmp_path.to_string_lossy().as_bytes()) {
+                unsafe {
+                    libc::chown(c_path.as_ptr(), uid, gid);
+                }
             }
         }
     }
@@ -808,15 +879,18 @@ socket_path = "/run/rusty-vpnclient/control.sock"
 
     fs::write(path, template)
         .with_context(|| format!("failed writing config file {}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed setting 0600 permissions on {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed setting 0600 permissions on {}", path.display()))?;
 
-    // If created under sudo, chown to invoking user
-    let (uid, gid, _) = invoking_user_identity();
-    if unsafe { libc::geteuid() } == 0 && uid != 0 {
-        if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
-            unsafe {
-                libc::chown(c_path.as_ptr(), uid, gid);
+        // If created under sudo, chown to invoking user
+        let (uid, gid, _) = invoking_user_identity();
+        if unsafe { libc::geteuid() } == 0 && uid != 0 {
+            if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+                unsafe {
+                    libc::chown(c_path.as_ptr(), uid, gid);
+                }
             }
         }
     }
