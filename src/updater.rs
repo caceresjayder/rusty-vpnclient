@@ -1,13 +1,19 @@
 use std::cmp::Ordering;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,8 +22,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
-use crate::config::{invoking_user_identity, user_home_for_uid, DEFAULT_SOCKET_PATH};
+#[cfg(unix)]
+use crate::config::DEFAULT_SOCKET_PATH;
+use crate::config::{invoking_user_identity, user_home_for_uid};
+use crate::platform::is_elevated;
 use crate::providers::tls::{connect_tls_addr, TlsVerifyMode};
+#[cfg(unix)]
 use crate::systemd::{SYSTEMD_UNIT_NAME, SYSTEMD_UNIT_PATH};
 use crate::ui::desktop::{
     install_desktop_entry_for, install_tray_autostart_for, restart_user_tray_session,
@@ -186,9 +196,19 @@ impl ArchTarget {
     }
 
     pub fn rust_triple(self) -> &'static str {
-        match self {
-            Self::X86_64 => "x86_64-unknown-linux-gnu",
-            Self::Aarch64 => "aarch64-unknown-linux-gnu",
+        #[cfg(windows)]
+        {
+            match self {
+                Self::X86_64 => "x86_64-pc-windows-msvc",
+                Self::Aarch64 => "aarch64-pc-windows-msvc",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match self {
+                Self::X86_64 => "x86_64-unknown-linux-gnu",
+                Self::Aarch64 => "aarch64-unknown-linux-gnu",
+            }
         }
     }
 
@@ -200,7 +220,11 @@ impl ArchTarget {
     }
 
     pub fn binary_asset_name(self) -> String {
-        format!("rusty-vpnclient-{}", self.rust_triple())
+        if cfg!(windows) {
+            format!("rusty-vpnclient-{}.exe", self.rust_triple())
+        } else {
+            format!("rusty-vpnclient-{}", self.rust_triple())
+        }
     }
 
     pub fn deb_asset_name(self, version_no_v: &str) -> String {
@@ -229,7 +253,13 @@ impl InstallMethod {
             Self::SystemInstall {
                 daemon_installed: true,
                 ..
-            } => "System install (binary + systemd daemon)",
+            } => {
+                if cfg!(windows) {
+                    "System install (binary + Windows service)"
+                } else {
+                    "System install (binary + systemd daemon)"
+                }
+            }
             Self::SystemInstall {
                 daemon_installed: false,
                 ..
@@ -331,6 +361,7 @@ fn canonicalize_exe_path(raw: PathBuf) -> PathBuf {
     fs::canonicalize(&raw).unwrap_or(raw)
 }
 
+#[cfg(unix)]
 fn is_dir_writable_by_current_user(dir: &Path) -> bool {
     let Ok(c_path) = CString::new(dir.to_string_lossy().as_bytes()) else {
         return false;
@@ -338,6 +369,7 @@ fn is_dir_writable_by_current_user(dir: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
 }
 
+#[cfg(unix)]
 fn is_dpkg_package_installed(pkg: &str) -> bool {
     let out = Command::new("dpkg-query")
         .args(["-W", "-f=${Status}", pkg])
@@ -351,6 +383,7 @@ fn is_dpkg_package_installed(pkg: &str) -> bool {
     }
 }
 
+#[cfg(unix)]
 pub fn detect_install_method() -> Result<InstallMethod> {
     let current =
         std::env::current_exe().context("failed locating current rusty-vpnclient executable")?;
@@ -378,9 +411,36 @@ pub fn detect_install_method() -> Result<InstallMethod> {
     }
 
     let parent = exe.parent().unwrap_or_else(|| Path::new("/"));
-    if (unsafe { libc::geteuid() } != 0 && !is_dir_writable_by_current_user(parent))
-        || exe.starts_with("/usr/")
-    {
+    if (!is_elevated() && !is_dir_writable_by_current_user(parent)) || exe.starts_with("/usr/") {
+        Ok(InstallMethod::SystemInstall {
+            binary_path: exe,
+            daemon_installed: false,
+        })
+    } else {
+        Ok(InstallMethod::UserBinary { binary_path: exe })
+    }
+}
+
+#[cfg(windows)]
+pub fn detect_install_method() -> Result<InstallMethod> {
+    let current = std::env::current_exe().context("failed locating current rusty-vpnclient.exe")?;
+    let exe = canonicalize_exe_path(current);
+
+    if crate::systemd::is_windows_service_installed() {
+        let exe_lower = exe.to_string_lossy().to_ascii_lowercase();
+        let default_lower = crate::systemd::DEFAULT_INSTALL_BIN.to_ascii_lowercase();
+        if exe_lower == default_lower || exe_lower.contains(r"\program files\") {
+            return Ok(InstallMethod::SystemInstall {
+                binary_path: exe,
+                daemon_installed: true,
+            });
+        }
+    }
+
+    let exe_lower = exe.to_string_lossy().to_ascii_lowercase();
+    let in_program_files =
+        exe_lower.contains(r"\program files\") || exe_lower.contains(r"\program files (x86)\");
+    if in_program_files {
         Ok(InstallMethod::SystemInstall {
             binary_path: exe,
             daemon_installed: false,
@@ -439,6 +499,7 @@ impl TempDirGuard {
             let dir = base.join(format!("{prefix}-{}-{rand_id:016x}", std::process::id()));
             match fs::create_dir(&dir) {
                 Ok(()) => {
+                    #[cfg(unix)]
                     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).with_context(
                         || format!("failed setting 0700 permissions on {}", dir.display()),
                     )?;
@@ -494,6 +555,7 @@ pub enum ElevationMethod {
     Direct,
     Sudo,
     Pkexec,
+    Uac,
 }
 
 /// Validates and normalizes a release tag name (e.g. `"0.1.2"` -> `"v0.1.2"`, `"v0.1.2"` -> `"v0.1.2"`).
@@ -1205,7 +1267,14 @@ fn verify_file_sha256_and_magic(
             }
         }
         InstallMethod::SystemInstall { .. } | InstallMethod::UserBinary { .. } => {
-            if magic_len < 4 || &magic[..4] != b"\x7fELF" {
+            if cfg!(windows) {
+                if magic_len < 2 || &magic[..2] != b"MZ" {
+                    bail!(
+                        "staged binary {} is not a valid Windows PE executable",
+                        path.display()
+                    );
+                }
+            } else if magic_len < 4 || &magic[..4] != b"\x7fELF" {
                 bail!(
                     "staged binary {} is not a valid Linux ELF executable",
                     path.display()
@@ -1317,6 +1386,7 @@ fn validate_expected_sha256(hex_str: &str) -> Result<String> {
     Ok(norm)
 }
 
+#[cfg(unix)]
 fn wait_for_daemon_socket(socket_path: &Path) -> bool {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -1334,17 +1404,29 @@ fn refresh_user_launchers_if_present(
     target_gid: u32,
     home: &Path,
 ) -> bool {
-    let desktop_entry = home.join(".local/share/applications/rusty-vpnclient.desktop");
-    if desktop_entry.exists() {
-        let _ = install_desktop_entry_for(home, target_uid, target_gid, bin_path);
+    #[cfg(unix)]
+    {
+        let desktop_entry = home.join(".local/share/applications/rusty-vpnclient.desktop");
+        if desktop_entry.exists() {
+            let _ = install_desktop_entry_for(home, target_uid, target_gid, bin_path);
+        }
+        let autostart_entry = home.join(".config/autostart/rusty-vpnclient-tray.desktop");
+        if autostart_entry.exists() {
+            let _ = install_tray_autostart_for(home, target_uid, target_gid, bin_path);
+        }
     }
-    let autostart_entry = home.join(".config/autostart/rusty-vpnclient-tray.desktop");
-    if autostart_entry.exists() {
-        let _ = install_tray_autostart_for(home, target_uid, target_gid, bin_path);
+    #[cfg(windows)]
+    {
+        let _ = (
+            install_desktop_entry_for(home, target_uid, target_gid, bin_path),
+            crate::ui::desktop::is_tray_autostart_enabled()
+                .then(|| install_tray_autostart_for(home, target_uid, target_gid, bin_path)),
+        );
     }
     restart_user_tray_session(bin_path, target_uid, target_gid, home).unwrap_or(false)
 }
 
+#[cfg(unix)]
 fn copy_and_atomic_replace_binary(src: &Path, dest: &Path) -> Result<()> {
     let parent = dest
         .parent()
@@ -1370,6 +1452,44 @@ fn copy_and_atomic_replace_binary(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn copy_and_atomic_replace_binary(src: &Path, dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .with_context(|| format!("binary path {} has no parent directory", dest.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("failed creating {}", parent.display()))?;
+
+    // Windows allows renaming a currently running .exe, after which the new binary can be placed at `dest`.
+    let old_path = dest.with_file_name(format!(
+        ".{}.old.{}",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rusty-vpnclient.exe"),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&old_path);
+    let moved_old = if dest.exists() {
+        fs::rename(dest, &old_path)
+            .with_context(|| format!("failed moving running binary {} aside", dest.display()))?;
+        true
+    } else {
+        false
+    };
+
+    if let Err(e) = fs::copy(src, dest) {
+        if moved_old {
+            let _ = fs::rename(&old_path, dest);
+        }
+        return Err(e)
+            .with_context(|| format!("failed copying {} to {}", src.display(), dest.display()));
+    }
+    if moved_old {
+        let _ = fs::remove_file(&old_path);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub fn apply_staged_update(
     staged_path: &Path,
     expected_sha256: &str,
@@ -1401,7 +1521,7 @@ pub fn apply_staged_update(
             binary_path,
             daemon_installed,
         } => {
-            if unsafe { libc::geteuid() } != 0 {
+            if !is_elevated() {
                 bail!("system self-update requires root privileges");
             }
 
@@ -1507,7 +1627,7 @@ pub fn apply_staged_update(
             }
         }
         InstallMethod::DebianPackage { binary_path } => {
-            if unsafe { libc::geteuid() } != 0 {
+            if !is_elevated() {
                 bail!("Debian package self-update requires root privileges");
             }
 
@@ -1594,6 +1714,121 @@ pub fn apply_staged_update(
     }
 }
 
+#[cfg(windows)]
+pub fn apply_staged_update(
+    staged_path: &Path,
+    expected_sha256: &str,
+    install_method: &InstallMethod,
+    target_uid: u32,
+    target_gid: u32,
+) -> Result<ApplyReport> {
+    let expected = validate_expected_sha256(expected_sha256)?;
+    let bin_path = install_method.binary_path();
+    if !bin_path.is_absolute() {
+        bail!("target binary path {} must be absolute", bin_path.display());
+    }
+
+    match install_method {
+        InstallMethod::UserBinary { binary_path } => {
+            verify_file_sha256_and_magic(staged_path, &expected, install_method)?;
+            copy_and_atomic_replace_binary(staged_path, binary_path)?;
+            let restarted_tray = user_home_for_uid(target_uid)
+                .map(|home| {
+                    refresh_user_launchers_if_present(binary_path, target_uid, target_gid, &home)
+                })
+                .unwrap_or(false);
+            Ok(ApplyReport {
+                restarted_daemon: false,
+                restarted_tray,
+            })
+        }
+        InstallMethod::SystemInstall {
+            binary_path,
+            daemon_installed,
+        } => {
+            if !is_elevated() {
+                bail!("system self-update requires Administrator privileges");
+            }
+
+            let admin_stage = TempDirGuard::create_private("rusty-vpnclient-admin-stage")?;
+            let staged_copy = admin_stage.path.join("rusty-vpnclient.exe");
+            fs::copy(staged_path, &staged_copy).with_context(|| {
+                format!(
+                    "failed copying staged binary {} into {}",
+                    staged_path.display(),
+                    staged_copy.display()
+                )
+            })?;
+            verify_file_sha256_and_magic(&staged_copy, &expected, install_method)?;
+
+            if *daemon_installed {
+                // Stop Windows service cleanly before replacing the binary on disk
+                let _ = Command::new("sc")
+                    .args(["stop", crate::systemd::WINDOWS_SERVICE_NAME])
+                    .output();
+                std::thread::sleep(Duration::from_millis(800));
+            }
+
+            copy_and_atomic_replace_binary(&staged_copy, binary_path)?;
+
+            if *daemon_installed {
+                let out = Command::new(binary_path)
+                    .args(["install-daemon", "--binary"])
+                    .arg(binary_path)
+                    .arg("--no-copy-binary")
+                    .output()
+                    .with_context(|| {
+                        format!(
+                            "failed running updated `{}` install-daemon",
+                            binary_path.display()
+                        )
+                    })?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    bail!(
+                        "updated binary failed starting Windows service ({}): {}",
+                        out.status,
+                        stderr.trim()
+                    );
+                }
+                let tray_running = user_home_for_uid(target_uid)
+                    .map(|home| {
+                        refresh_user_launchers_if_present(
+                            binary_path,
+                            target_uid,
+                            target_gid,
+                            &home,
+                        )
+                    })
+                    .unwrap_or(false);
+                Ok(ApplyReport {
+                    restarted_daemon: true,
+                    restarted_tray: tray_running,
+                })
+            } else {
+                let tray_running = user_home_for_uid(target_uid)
+                    .map(|home| {
+                        refresh_user_launchers_if_present(
+                            binary_path,
+                            target_uid,
+                            target_gid,
+                            &home,
+                        )
+                    })
+                    .unwrap_or(false);
+                Ok(ApplyReport {
+                    restarted_daemon: false,
+                    restarted_tray: tray_running,
+                })
+            }
+        }
+        InstallMethod::DebianPackage { .. } => {
+            bail!("Debian package updates are only supported on Debian/Ubuntu Linux")
+        }
+    }
+}
+
+#[cfg(unix)]
 fn find_pkexec() -> &'static str {
     if Path::new("/usr/bin/pkexec").exists() {
         "/usr/bin/pkexec"
@@ -1608,8 +1843,8 @@ pub fn apply_staged_with_privilege(
     target_uid: u32,
     target_gid: u32,
 ) -> Result<ApplyReport> {
-    let euid = unsafe { libc::geteuid() };
-    if !staged.install_method.needs_root() || euid == 0 || elevation == ElevationMethod::Direct {
+    if !staged.install_method.needs_root() || is_elevated() || elevation == ElevationMethod::Direct
+    {
         return apply_staged_update(
             &staged.staged_path,
             &staged.sha256,
@@ -1662,33 +1897,69 @@ pub fn apply_staged_with_privilege(
             })
         }
         ElevationMethod::Pkexec => {
-            let out = Command::new(find_pkexec())
-                .arg(&current_exe)
-                .args(helper_args)
-                .output()
-                .context("failed running `pkexec rusty-vpnclient self-update --apply-staged`")?;
-            if !out.status.success() {
-                let code = out.status.code();
-                if code == Some(126) || code == Some(127) {
-                    bail!("Administrator authentication was cancelled or denied.");
+            #[cfg(unix)]
+            {
+                let out = Command::new(find_pkexec())
+                    .arg(&current_exe)
+                    .args(helper_args)
+                    .output()
+                    .context(
+                        "failed running `pkexec rusty-vpnclient self-update --apply-staged`",
+                    )?;
+                if !out.status.success() {
+                    let code = out.status.code();
+                    if code == Some(126) || code == Some(127) {
+                        bail!("Administrator authentication was cancelled or denied.");
+                    }
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    bail!(
+                        "privileged self-update via pkexec failed ({}): {}",
+                        out.status,
+                        stderr.trim()
+                    );
                 }
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                bail!(
-                    "privileged self-update via pkexec failed ({}): {}",
-                    out.status,
-                    stderr.trim()
-                );
+                Ok(ApplyReport {
+                    restarted_daemon: matches!(
+                        staged.install_method,
+                        InstallMethod::SystemInstall {
+                            daemon_installed: true,
+                            ..
+                        } | InstallMethod::DebianPackage { .. }
+                    ),
+                    restarted_tray: true,
+                })
             }
-            Ok(ApplyReport {
-                restarted_daemon: matches!(
-                    staged.install_method,
-                    InstallMethod::SystemInstall {
-                        daemon_installed: true,
-                        ..
-                    } | InstallMethod::DebianPackage { .. }
-                ),
-                restarted_tray: true,
-            })
+            #[cfg(not(unix))]
+            {
+                let _ = helper_args;
+                bail!("pkexec is only available on Unix systems")
+            }
+        }
+        ElevationMethod::Uac => {
+            #[cfg(windows)]
+            {
+                let owned_args: Vec<String> =
+                    helper_args.iter().map(|s| (*s).to_string()).collect();
+                let code = crate::platform::run_elevated_and_wait(&current_exe, &owned_args)?;
+                if code != 0 {
+                    bail!("privileged self-update via UAC failed (exit code {code})");
+                }
+                Ok(ApplyReport {
+                    restarted_daemon: matches!(
+                        staged.install_method,
+                        InstallMethod::SystemInstall {
+                            daemon_installed: true,
+                            ..
+                        }
+                    ),
+                    restarted_tray: true,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = helper_args;
+                bail!("UAC elevation is only available on Windows")
+            }
         }
         ElevationMethod::Direct => unreachable!(),
     }
@@ -1915,7 +2186,7 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
         assert_eq!(res1.latest_version, "9.9.9");
         assert_eq!(res1.latest_tag, "v9.9.9");
         assert_eq!(res1.release_notes.as_deref(), Some("Release highlights"));
-        assert_eq!(res1.asset_name, "rusty-vpnclient-x86_64-unknown-linux-gnu");
+        assert_eq!(res1.asset_name, ArchTarget::X86_64.binary_asset_name());
 
         let res2 = check_for_updates_with(&endpoints, method, ArchTarget::Aarch64)
             .await
@@ -1933,8 +2204,12 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let fake_elf = b"\x7fELF-mock-rusty-vpnclient-binary-v9.9.9".to_vec();
-        let digest = hex::encode(Sha256::digest(&fake_elf));
+        let fake_bin: Vec<u8> = if cfg!(windows) {
+            b"MZ-mock-rusty-vpnclient-binary-v9.9.9".to_vec()
+        } else {
+            b"\x7fELF-mock-rusty-vpnclient-binary-v9.9.9".to_vec()
+        };
+        let digest = hex::encode(Sha256::digest(&fake_bin));
         let asset_name = ArchTarget::X86_64.binary_asset_name();
         let sums_body = format!("{digest}  {asset_name}\n");
 
@@ -1968,9 +2243,9 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
             let t3 = read_http_req_target(&mut tls).await;
             assert_eq!(t3, "/cdn/blob?sig=xyz&exp=999");
 
-            let mid = fake_elf.len() / 2;
-            let part1 = &fake_elf[..mid];
-            let part2 = &fake_elf[mid..];
+            let mid = fake_bin.len() / 2;
+            let part1 = &fake_bin[..mid];
+            let part2 = &fake_bin[mid..];
             let mut chunked_resp =
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                     .to_vec();
@@ -2010,12 +2285,17 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
         assert!(!report.restarted_daemon);
 
         let installed_bytes = fs::read(&target_bin).unwrap();
-        assert_eq!(
-            installed_bytes,
+        let expected_bytes: &[u8] = if cfg!(windows) {
+            b"MZ-mock-rusty-vpnclient-binary-v9.9.9"
+        } else {
             b"\x7fELF-mock-rusty-vpnclient-binary-v9.9.9"
-        );
-        let mode = fs::metadata(&target_bin).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755);
+        };
+        assert_eq!(installed_bytes, expected_bytes);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&target_bin).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
 
         server.await.unwrap();
     }
@@ -2044,7 +2324,11 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
             let (tcp, _) = listener.accept().await.unwrap();
             let mut tls = acceptor.accept(tcp).await.unwrap();
             let _ = read_http_req_target(&mut tls).await;
-            let payload = b"\x7fELF-tampered";
+            let payload: &[u8] = if cfg!(windows) {
+                b"MZ-tampered"
+            } else {
+                b"\x7fELF-tampered"
+            };
             let mut r2 = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 payload.len()

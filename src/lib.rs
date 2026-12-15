@@ -3,6 +3,7 @@ pub mod daemon;
 pub mod ipc;
 pub mod keyring;
 pub mod net;
+pub mod platform;
 pub mod providers;
 pub mod service;
 pub mod systemd;

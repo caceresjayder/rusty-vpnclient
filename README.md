@@ -66,6 +66,17 @@ chmod +x rusty-vpnclient-x86_64-unknown-linux-gnu
 sudo ./rusty-vpnclient-x86_64-unknown-linux-gnu install
 ```
 
+### Windows 10 / 11 (`x86_64`)
+
+Download `rusty-vpnclient-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/caceresjayder/rusty-vpnclient/releases/latest) (contains `rusty-vpnclient.exe` and `wintun.dll`), extract it, and run from an elevated PowerShell prompt to install the Windows Service (`RustyVPNClient`), Start Menu shortcut, and Win32 system tray widget:
+
+```powershell
+.\rusty-vpnclient.exe install
+.\rusty-vpnclient.exe ui
+```
+
+On Windows, Rusty VPNClient supports **Full PC routing**, **Mapped Subnets** (`mapped_cidrs` / `--map-cidr`), and **Split Tunnel** via **Wintun** + Windows IP Helper routes, stores credentials in **Windows Credential Manager**, and supports manual `check-update` / `self-update`.
+
 ### Installer Options
 
 - **Pin a specific version**:
@@ -146,9 +157,8 @@ flowchart LR
 
 ## System Requirements
 
-- **OS**: Linux with **cgroup v2** unified hierarchy (`/sys/fs/cgroup`), **TUN** device (`/dev/net/tun`), **`nftables`** (`nft`), **`iproute2`** (`ip`), and **`systemd`**.
-- **Desktop GUI / Keyring**: FreeDesktop Secret Service (`gnome-keyring-daemon` or KeePassXC Secret Service) for remembered secrets; `pkexec` (PolicyKit) only if connecting without `rusty-vpnclient.service` installed.
-- **Top-Bar Tray Widget**: An SNI / AppIndicator host (Ubuntu GNOME includes `ubuntu-appindicators` enabled by default).
+- **Linux**: kernel with **cgroup v2** unified hierarchy (`/sys/fs/cgroup`), **TUN** device (`/dev/net/tun`), **`nftables`** (`nft`), **`iproute2`** (`ip`), **`systemd`**, FreeDesktop Secret Service (`gnome-keyring-daemon` or KeePassXC) for GUI keyring, and an SNI host (such as `ubuntu-appindicators`) for the GNOME top-bar widget.
+- **Windows 10 / 11 (`x86_64`)**: **Wintun** (`wintun.dll`, bundled in the release `.zip`) and Administrator privileges (or the installed `RustyVPNClient` Windows Service) to create the Wintun adapter and configure IP Helper routes. Supports Full PC routing, Mapped Subnets (`mapped_cidrs`), and Split Tunnel (per-app cgroup v2 isolation is Linux-only).
 
 ---
 

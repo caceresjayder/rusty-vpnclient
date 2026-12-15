@@ -100,9 +100,89 @@ jobs:
             dist/rusty-vpnclient_*.deb
             dist/SHA256SUMS-*.txt
 
+  build-windows:
+    name: Build (x86_64-pc-windows-msvc)
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and release artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package raw .exe, .zip (with Wintun), and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $cargoToml = Get-Content 'Cargo.toml' -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Failed to parse version from Cargo.toml'
+          }
+          $version = $Matches[1]
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match Cargo.toml version v$version"
+          }
+
+          $wintunZip = Join-Path $env:RUNNER_TEMP 'wintun-0.14.1.zip'
+          $wintunDir = Join-Path $env:RUNNER_TEMP 'wintun'
+          Invoke-WebRequest -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $wintunZip
+          $actualHash = (Get-FileHash -Path $wintunZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedHash = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+          if ($actualHash -ne $expectedHash) {
+            throw "wintun-0.14.1.zip SHA-256 mismatch: expected $expectedHash, got $actualHash"
+          }
+          Expand-Archive -Path $wintunZip -DestinationPath $wintunDir -Force
+
+          New-Item -ItemType Directory -Force -Path 'dist/win-stage/examples' | Out-Null
+          $rawExe = 'dist/rusty-vpnclient-x86_64-pc-windows-msvc.exe'
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/rusty-vpnclient.exe' $rawExe
+
+          Copy-Item $rawExe 'dist/win-stage/rusty-vpnclient.exe'
+          Copy-Item (Join-Path $wintunDir 'wintun/bin/amd64/wintun.dll') 'dist/win-stage/wintun.dll'
+          Copy-Item 'README.md' 'dist/win-stage/README.md'
+          Copy-Item 'LICENSE' 'dist/win-stage/LICENSE'
+          Copy-Item 'examples/config.toml' 'dist/win-stage/examples/config.toml'
+
+          $zipFile = 'dist/rusty-vpnclient-x86_64-pc-windows-msvc.zip'
+          Compress-Archive -Path 'dist/win-stage/*' -DestinationPath $zipFile -Force
+          Remove-Item -Recurse -Force 'dist/win-stage'
+
+          $hExe = (Get-FileHash -Path $rawExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hZip = (Get-FileHash -Path $zipFile -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = "$hExe  rusty-vpnclient-x86_64-pc-windows-msvc.exe`n$hZip  rusty-vpnclient-x86_64-pc-windows-msvc.zip`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path 'dist') 'SHA256SUMS-x86_64-pc-windows-msvc.txt'), $sums, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-x86_64-pc-windows-msvc
+          if-no-files-found: error
+          path: |
+            dist/rusty-vpnclient-x86_64-pc-windows-msvc.exe
+            dist/rusty-vpnclient-x86_64-pc-windows-msvc.zip
+            dist/SHA256SUMS-x86_64-pc-windows-msvc.txt
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -137,6 +217,8 @@ jobs:
           subject-path: |
             release-assets/rusty-vpnclient-*.tar.gz
             release-assets/rusty-vpnclient-*-linux-gnu
+            release-assets/rusty-vpnclient-*.exe
+            release-assets/rusty-vpnclient-*.zip
             release-assets/rusty-vpnclient_*.deb
 
       - name: Create GitHub Release
@@ -147,6 +229,8 @@ jobs:
           files: |
             release-assets/rusty-vpnclient-*.tar.gz
             release-assets/rusty-vpnclient-*-linux-gnu
+            release-assets/rusty-vpnclient-*.exe
+            release-assets/rusty-vpnclient-*.zip
             release-assets/rusty-vpnclient_*.deb
             release-assets/SHA256SUMS.txt
             release-assets/install.sh

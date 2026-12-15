@@ -1,5 +1,7 @@
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -430,11 +432,14 @@ async fn forward_udp(
 ) -> Result<Vec<u8>> {
     let std_sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
     std_sock.set_nonblocking(true)?;
+    #[cfg(target_os = "linux")]
     apply_socket_binding(
         std_sock.as_raw_fd(),
         cfg.bind_to_iface.as_deref(),
         cfg.fwmark,
     )?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&cfg.bind_to_iface, &cfg.fwmark);
     let sock = UdpSocket::from_std(std_sock)?;
     sock.connect(target).await?;
     sock.send(query).await?;
@@ -453,7 +458,10 @@ async fn forward_tcp(
     cfg: &DnsForwarderConfig,
 ) -> Result<Vec<u8>> {
     let sock = TcpSocket::new_v4()?;
+    #[cfg(target_os = "linux")]
     apply_socket_binding(sock.as_raw_fd(), cfg.bind_to_iface.as_deref(), cfg.fwmark)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&cfg.bind_to_iface, &cfg.fwmark);
     let mut stream = tokio::time::timeout(Duration::from_millis(2500), sock.connect(target))
         .await
         .with_context(|| format!("TCP DNS connect timeout talking to {target}"))??;
@@ -481,6 +489,7 @@ async fn forward_tcp(
     Ok(resp)
 }
 
+#[cfg(target_os = "linux")]
 fn apply_socket_binding(
     fd: std::os::fd::RawFd,
     iface: Option<&str>,

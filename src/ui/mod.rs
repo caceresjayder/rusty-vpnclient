@@ -952,15 +952,23 @@ impl eframe::App for RustyVpnClientApp {
                                 .small()
                                 .color(egui::Color32::from_rgb(52, 211, 153)),
                         )
-                        .on_hover_text(
-                            "Background systemd daemon active: passwordless connect & auto-reconnect enabled",
-                        );
+                    .on_hover_text(
+                        if cfg!(windows) {
+                            "Background Windows service active: UAC-free connect & auto-reconnect enabled"
+                        } else {
+                            "Background systemd daemon active: passwordless connect & auto-reconnect enabled"
+                        },
+                    );
                     });
-                } else if ui
-                    .small_button("Install App (Daemon + UI + Tray)")
-                    .clicked()
-                {
-                    self.controller.send(UiCommand::InstallDaemon);
+                } else {
+                    let install_btn_label = if cfg!(windows) {
+                        "Install Service (Daemon + UI + Tray)"
+                    } else {
+                        "Install App (Daemon + UI + Tray)"
+                    };
+                    if ui.small_button(install_btn_label).clicked() {
+                        self.controller.send(UiCommand::InstallDaemon);
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1253,11 +1261,12 @@ impl RustyVpnClientApp {
             ui.strong("Routing Scope");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut self.draft.route_all_host,
-                    false,
-                    "Selected apps only (per-app isolation + mapped subnets)",
-                );
+                let split_scope_label = if cfg!(windows) {
+                    "Mapped subnets / Split tunnel only"
+                } else {
+                    "Selected apps only (per-app isolation + mapped subnets)"
+                };
+                ui.radio_value(&mut self.draft.route_all_host, false, split_scope_label);
                 ui.radio_value(
                     &mut self.draft.route_all_host,
                     true,
@@ -1802,6 +1811,23 @@ impl RustyVpnClientApp {
         let is_connected = matches!(self.conn_state, ConnectionUiState::Connected(_));
         let sock = self.active_socket_path();
 
+        #[cfg(windows)]
+        {
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(30, 41, 59))
+                .corner_radius(6.0)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "On Windows, Rusty VPNClient routes Entire PC or Mapped Subnets automatically for all apps via Wintun (per-app cgroup v2 isolation is Linux-only). You can still launch Favorite Apps below.",
+                        )
+                        .color(egui::Color32::from_rgb(186, 230, 253)),
+                    );
+                });
+            ui.add_space(6.0);
+        }
+
         if !is_connected {
             egui::Frame::new()
                 .fill(egui::Color32::from_rgb(55, 45, 20))
@@ -2040,16 +2066,22 @@ impl RustyVpnClientApp {
         ui.horizontal(|ui| {
             ui.strong("Daemon Mode:");
             if self.daemon_persistent {
+                let ready_txt = if cfg!(windows) {
+                    "Persistent Windows Service (auto-reconnect)"
+                } else {
+                    "Persistent systemd service (passwordless + auto-reconnect)"
+                };
                 ui.label(
-                    egui::RichText::new(
-                        "Persistent systemd service (passwordless + auto-reconnect)",
-                    )
-                    .color(egui::Color32::from_rgb(52, 211, 153)),
+                    egui::RichText::new(ready_txt).color(egui::Color32::from_rgb(52, 211, 153)),
                 );
             } else {
+                let offline_txt = if cfg!(windows) {
+                    "Not installed (click Install Service)"
+                } else {
+                    "Not installed (using pkexec per connect)"
+                };
                 ui.label(
-                    egui::RichText::new("Not installed (using pkexec per connect)")
-                        .color(egui::Color32::from_rgb(251, 191, 36)),
+                    egui::RichText::new(offline_txt).color(egui::Color32::from_rgb(251, 191, 36)),
                 );
             }
         });
@@ -2142,7 +2174,9 @@ impl RustyVpnClientApp {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let cleanup_label = if self.daemon_persistent {
-                "Cleanup Stale Kernel State"
+                "Cleanup Stale Network State"
+            } else if cfg!(windows) {
+                "Cleanup Stale Network State (UAC)"
             } else {
                 "Cleanup Stale Kernel State (pkexec)"
             };
@@ -2151,29 +2185,40 @@ impl RustyVpnClientApp {
                     profile: self.draft.clone(),
                 });
             }
-            if ui
-                .button("Install / Update App (Daemon + UI + Tray)")
-                .clicked()
-            {
+            let install_label = if cfg!(windows) {
+                "Install / Update Service (Daemon + UI + Tray)"
+            } else {
+                "Install / Update App (Daemon + UI + Tray)"
+            };
+            if ui.button(install_label).clicked() {
                 self.controller.send(UiCommand::InstallDaemon);
             }
-            if ui
-                .button("Install Desktop App Launcher (.desktop)")
-                .clicked()
-            {
+            let launcher_label = if cfg!(windows) {
+                "Install Start Menu Shortcut"
+            } else {
+                "Install Desktop App Launcher (.desktop)"
+            };
+            if ui.button(launcher_label).clicked() {
                 self.controller.send(UiCommand::InstallDesktop);
             }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("Launch Top-Bar Widget").clicked() {
+            let tray_btn_label = if cfg!(windows) {
+                "Launch System Tray Widget"
+            } else {
+                "Launch Top-Bar Widget"
+            };
+            if ui.button(tray_btn_label).clicked() {
                 self.controller.send(UiCommand::LaunchTray);
             }
             let mut autostart = self.tray_autostart_enabled;
-            if ui
-                .checkbox(&mut autostart, "Start Top-Bar Widget on Login")
-                .changed()
-            {
+            let autostart_label = if cfg!(windows) {
+                "Start System Tray Widget on Login"
+            } else {
+                "Start Top-Bar Widget on Login"
+            };
+            if ui.checkbox(&mut autostart, autostart_label).changed() {
                 self.tray_autostart_enabled = autostart;
                 self.controller
                     .send(UiCommand::ToggleTrayAutostart(autostart));
