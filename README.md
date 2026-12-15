@@ -80,6 +80,12 @@ sudo ./rusty-vpnclient-x86_64-unknown-linux-gnu install
   ```sh
   sudo rusty-vpnclient uninstall
   ```
+- **Manual Update Check & Self-Update**:
+  ```sh
+  rusty-vpnclient check-update      # manually check GitHub Releases (no background polling)
+  rusty-vpnclient self-update       # download, verify SHA-256, and update binary / .deb + daemon
+  ```
+  You can also check and install updates manually from **Status & Logs** in the GUI or **"Check for Updates"** in the GNOME top-bar tray menu.
 
 ---
 
@@ -116,7 +122,7 @@ Inspect provider telemetry, daemon state, live TX/RX metrics, install/update the
   - **Automatic Reconnect** with exponential backoff and cached session token/IP reuse while keeping the fail-closed `nftables` kill-switch active.
 - **Native Desktop GUI & GNOME Top-Bar Widget**:
   - Passwords and WireGuard Private/Preshared keys are stored securely in GNOME Keyring / FreeDesktop Secret Service (`org.freedesktop.secrets`)—never written as plaintext to `config.toml`.
-  - Connect/switch/disconnect profiles across any provider, toggle **Route Entire PC**, and launch favorite VPN apps straight from the GNOME top bar.
+  - Connect/switch/disconnect profiles across any provider, toggle **Route Entire PC**, launch favorite VPN apps straight from the GNOME top bar, and manually check/install SHA-256 verified updates (script, `.deb`, and user installs).
 
 ---
 
@@ -182,6 +188,8 @@ rusty-vpnclient tray &    # start GNOME top-bar widget (auto-started after `inst
 | `rusty-vpnclient down` | No | Gracefully disconnect and restore clean host state |
 | `sudo rusty-vpnclient cleanup` | Yes | Clean up stale kernel state (`nftables`, `table 220`, TUN, cgroup) after a crash |
 | `rusty-vpnclient init` | No | Write starter `~/.config/rusty-vpnclient/config.toml` (permissions `0600`) |
+| `rusty-vpnclient check-update` | No | Manually check GitHub Releases for a newer version (`--json` supported) |
+| `rusty-vpnclient self-update` | If system install | Download, SHA-256 verify, and apply release update (`--version`, `--bin-only`, `--pkexec`, `--yes`) |
 
 ### Examples
 
