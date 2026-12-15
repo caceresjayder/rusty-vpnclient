@@ -21,7 +21,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 boringtun = "0.7"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "5"
