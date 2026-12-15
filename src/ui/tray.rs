@@ -17,6 +17,11 @@ use crate::ui::apps::{default_saved_apps, launch_command_in_vpn};
 use crate::ui::desktop::{
     install_tray_autostart, is_tray_autostart_enabled, uninstall_tray_autostart,
 };
+use crate::updater::{
+    apply_staged_with_privilege, check_for_updates, default_target_user_ids, detect_install_method,
+    stage_update, ArchTarget, ElevationMethod, UpdateCheckResult, UpdateOutcome, UpdaterEndpoints,
+    CURRENT_VERSION,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayIconState {
@@ -36,6 +41,10 @@ pub enum TrayAction {
     ToggleAutostart(bool),
     ToggleRouteAllHost(bool),
     ReloadConfig,
+    CheckForUpdates,
+    InstallUpdate(String),
+    UpdateCheckFinished(std::result::Result<UpdateCheckResult, String>),
+    UpdateInstallFinished(std::result::Result<UpdateOutcome, String>),
     Quit,
 }
 
@@ -139,6 +148,8 @@ struct TrayVisualSnapshot {
     autostart_enabled: bool,
     last_notice: Option<String>,
     default_profile: Option<String>,
+    update_available: Option<String>,
+    update_busy: bool,
 }
 
 fn effective_saved_apps_for(cfg: &AppConfig) -> Vec<(String, String)> {
@@ -155,6 +166,8 @@ fn build_visual_snapshot(
     phase: Option<&ConnectionPhase>,
     autostart_enabled: bool,
     last_notice: Option<&str>,
+    update_available: Option<&str>,
+    update_busy: bool,
 ) -> TrayVisualSnapshot {
     let mut profile_modes: Vec<(String, bool)> = cfg
         .profiles
@@ -169,6 +182,8 @@ fn build_visual_snapshot(
         autostart_enabled,
         last_notice: last_notice.map(ToString::to_string),
         default_profile: cfg.default_profile.clone(),
+        update_available: update_available.map(ToString::to_string),
+        update_busy,
     }
 }
 
@@ -184,6 +199,8 @@ pub struct VpnTray {
     pub phase: Option<ConnectionPhase>,
     pub autostart_enabled: bool,
     pub last_notice: Option<String>,
+    pub update_available: Option<String>,
+    pub update_busy: bool,
     action_tx: mpsc::UnboundedSender<TrayAction>,
     icons_disconnected: Vec<Icon>,
     icons_connecting: Vec<Icon>,
@@ -202,6 +219,8 @@ impl VpnTray {
             phase: None,
             autostart_enabled,
             last_notice: None,
+            update_available: None,
+            update_busy: false,
             action_tx,
             icons_disconnected: vec![
                 render_tray_icon(24, TrayIconState::Disconnected),
@@ -618,6 +637,44 @@ impl Tray for VpnTray {
                 .into(),
             );
         }
+        if self.update_busy {
+            items.push(
+                StandardItem {
+                    label: "Checking / Updating...".into(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        } else {
+            if let Some(ref tag) = self.update_available {
+                let tx = self.action_tx.clone();
+                let tag_c = tag.clone();
+                items.push(
+                    StandardItem {
+                        label: escape_dbusmenu_label(&format!("Install Update ({tag})...")),
+                        icon_name: "software-update-available".into(),
+                        activate: Box::new(move |_| {
+                            let _ = tx.send(TrayAction::InstallUpdate(tag_c.clone()));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            let tx = self.action_tx.clone();
+            items.push(
+                StandardItem {
+                    label: "Check for Updates".into(),
+                    icon_name: "view-refresh".into(),
+                    activate: Box::new(move |_| {
+                        let _ = tx.send(TrayAction::CheckForUpdates);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         {
             let tx = self.action_tx.clone();
             let next_state = !self.autostart_enabled;
@@ -1009,8 +1066,11 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
     let initial_sock = resolve_socket_for_tray(&cfg, socket_override.as_deref());
     let mut last_phase = poll_daemon_phase(&initial_sock).await;
     let mut last_notice: Option<String> = None;
+    let mut update_available: Option<String> = None;
+    let mut update_busy = false;
 
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<TrayAction>();
+    let action_tx_loop = action_tx.clone();
     let mut initial_tray = VpnTray::new(cfg.clone(), autostart_enabled, action_tx);
     initial_tray.phase = last_phase.clone();
     let mut last_visual = build_visual_snapshot(
@@ -1018,6 +1078,8 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
         last_phase.as_ref(),
         autostart_enabled,
         last_notice.as_deref(),
+        update_available.as_deref(),
+        update_busy,
     );
 
     let handle = initial_tray
@@ -1210,6 +1272,110 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                             }
                         }
                     }
+                    TrayAction::CheckForUpdates => {
+                        if !update_busy {
+                            update_busy = true;
+                            last_notice = Some("Checking for updates...".to_string());
+                            let tx = action_tx_loop.clone();
+                            tokio::spawn(async move {
+                                let res = check_for_updates().await.map_err(|e| format!("{e:#}"));
+                                let _ = tx.send(TrayAction::UpdateCheckFinished(res));
+                            });
+                        }
+                    }
+                    TrayAction::InstallUpdate(tag) => {
+                        if !update_busy {
+                            update_busy = true;
+                            last_notice = Some(format!("Downloading & verifying {tag}..."));
+                            let tx = action_tx_loop.clone();
+                            tokio::spawn(async move {
+                                let inner: Result<UpdateOutcome> = async {
+                                    let install_method = detect_install_method()?;
+                                    let arch = ArchTarget::current()?;
+                                    let endpoints = UpdaterEndpoints::github_default();
+                                    let staged =
+                                        stage_update(&endpoints, &tag, install_method.clone(), arch)
+                                            .await?;
+                                    let (uid, gid) = default_target_user_ids();
+                                    let to_version = staged.version.clone();
+                                    let to_tag = staged.tag.clone();
+                                    let sha256 = staged.sha256.clone();
+                                    let install_method_label =
+                                        install_method.display_label().to_string();
+                                    let binary_path = install_method.binary_path().to_path_buf();
+                                    let report = tokio::task::spawn_blocking(move || {
+                                        apply_staged_with_privilege(
+                                            &staged,
+                                            ElevationMethod::Pkexec,
+                                            uid,
+                                            gid,
+                                        )
+                                    })
+                                    .await
+                                    .context("update installer task panicked")??;
+                                    Ok(UpdateOutcome {
+                                        from_version: CURRENT_VERSION.to_string(),
+                                        to_version,
+                                        to_tag,
+                                        sha256,
+                                        install_method_label,
+                                        binary_path,
+                                        restarted_daemon: report.restarted_daemon,
+                                        restarted_tray: report.restarted_tray,
+                                    })
+                                }
+                                .await;
+                                let res = inner.map_err(|e| format!("{e:#}"));
+                                let _ = tx.send(TrayAction::UpdateInstallFinished(res));
+                            });
+                        }
+                    }
+                    TrayAction::UpdateCheckFinished(res) => {
+                        update_busy = false;
+                        match res {
+                            Ok(info) => {
+                                if info.update_available {
+                                    let msg = format!(
+                                        "Update available: v{} -> v{}",
+                                        info.current_version, info.latest_version
+                                    );
+                                    update_available = Some(info.latest_tag);
+                                    send_desktop_notification("Rusty VPNClient", &msg);
+                                    last_notice = Some(msg);
+                                } else {
+                                    let msg =
+                                        format!("Up to date (v{})", info.current_version);
+                                    update_available = None;
+                                    send_desktop_notification("Rusty VPNClient", &msg);
+                                    last_notice = Some(msg);
+                                }
+                            }
+                            Err(msg) => {
+                                let text = format!("Update check failed: {msg}");
+                                send_desktop_notification("Rusty VPNClient", &text);
+                                last_notice = Some(text);
+                            }
+                        }
+                    }
+                    TrayAction::UpdateInstallFinished(res) => {
+                        update_busy = false;
+                        match res {
+                            Ok(outcome) => {
+                                update_available = None;
+                                let msg = format!(
+                                    "Updated to v{} (SHA-256 verified)",
+                                    outcome.to_version
+                                );
+                                send_desktop_notification("Rusty VPNClient", &msg);
+                                last_notice = Some(msg);
+                            }
+                            Err(msg) => {
+                                let text = format!("Update failed: {msg}");
+                                send_desktop_notification("Rusty VPNClient", &text);
+                                last_notice = Some(text);
+                            }
+                        }
+                    }
                     TrayAction::Quit => {
                         should_quit = true;
                     }
@@ -1258,17 +1424,22 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
             last_phase.as_ref(),
             autostart_enabled,
             last_notice.as_deref(),
+            update_available.as_deref(),
+            update_busy,
         );
         if next_visual != last_visual {
             let cfg_snap = cfg.clone();
             let phase_snap = last_phase.clone();
             let notice_snap = last_notice.clone();
+            let update_avail_snap = update_available.clone();
             let updated = handle
                 .update(|tray: &mut VpnTray| {
                     tray.config = cfg_snap;
                     tray.phase = phase_snap;
                     tray.autostart_enabled = autostart_enabled;
                     tray.last_notice = notice_snap;
+                    tray.update_available = update_avail_snap;
+                    tray.update_busy = update_busy;
                 })
                 .await;
             if updated.is_none() {
@@ -1429,5 +1600,30 @@ mod tests {
         assert!(conn_labels.iter().any(|(l, _, chk)| l
             == "mullvad__se [WireGuard] (198.51.100.10) [Full PC]"
             && *chk == Some(false)));
+
+        // Manual update menu items: default idle shows Check for Updates
+        assert!(conn_labels
+            .iter()
+            .any(|(l, en, _)| l == "Check for Updates" && *en));
+        assert!(!conn_labels
+            .iter()
+            .any(|(l, _, _)| l.starts_with("Install Update")));
+
+        // When an update tag is discovered: shows Install Update (<tag>)... + Check for Updates
+        tray.update_available = Some("v0.2.0".into());
+        let avail_labels = menu_labels(&tray.menu());
+        assert!(avail_labels
+            .iter()
+            .any(|(l, en, _)| l == "Install Update (v0.2.0)..." && *en));
+        assert!(avail_labels
+            .iter()
+            .any(|(l, en, _)| l == "Check for Updates" && *en));
+
+        // When update_busy is true: shows disabled Checking / Updating...
+        tray.update_busy = true;
+        let busy_labels = menu_labels(&tray.menu());
+        assert!(busy_labels
+            .iter()
+            .any(|(l, en, _)| l == "Checking / Updating..." && !en));
     }
 }

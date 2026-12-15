@@ -26,6 +26,11 @@ use crate::ui::desktop::{
     install_desktop_entry, install_tray_autostart, is_tray_autostart_enabled,
     uninstall_tray_autostart,
 };
+use crate::updater::{
+    apply_staged_with_privilege, check_for_updates, default_target_user_ids, detect_install_method,
+    stage_update, ArchTarget, ElevationMethod, UpdateCheckResult, UpdateOutcome, UpdaterEndpoints,
+    CURRENT_VERSION,
+};
 
 #[derive(Debug, Clone)]
 pub enum SecretAction {
@@ -94,6 +99,10 @@ pub enum UiCommand {
     InstallDesktop,
     LaunchTray,
     ToggleTrayAutostart(bool),
+    CheckForUpdates,
+    SelfUpdate {
+        target_tag: String,
+    },
 }
 
 #[derive(Debug)]
@@ -145,6 +154,9 @@ pub enum UiEvent {
         is_error: bool,
         text: String,
     },
+    UpdateCheckResult(std::result::Result<UpdateCheckResult, String>),
+    UpdateProgress(String),
+    UpdateFinished(std::result::Result<UpdateOutcome, String>),
 }
 
 #[derive(Clone)]
@@ -987,6 +999,97 @@ async fn handle_command(
                         UiEvent::Notice {
                             is_error: true,
                             text: format!("Autostart update failed: {e:#}"),
+                        },
+                    );
+                }
+            }
+        }
+
+        UiCommand::CheckForUpdates => {
+            let res = check_for_updates().await.map_err(|e| format!("{e:#}"));
+            emit(&ev_tx, &ctx, UiEvent::UpdateCheckResult(res));
+        }
+
+        UiCommand::SelfUpdate { target_tag } => {
+            emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::UpdateProgress("Downloading release & verifying SHA-256...".to_string()),
+            );
+            let res: Result<UpdateOutcome> = async {
+                let install_method = detect_install_method()?;
+                let arch = ArchTarget::current()?;
+                let endpoints = UpdaterEndpoints::github_default();
+                let staged =
+                    stage_update(&endpoints, &target_tag, install_method.clone(), arch).await?;
+
+                if install_method.needs_root() && unsafe { libc::geteuid() } != 0 {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::UpdateProgress(
+                            "Waiting for administrator authentication (pkexec)...".to_string(),
+                        ),
+                    );
+                } else {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::UpdateProgress("Installing verified update...".to_string()),
+                    );
+                }
+
+                let (uid, gid) = default_target_user_ids();
+                let staged_ver = staged.version.clone();
+                let staged_tag = staged.tag.clone();
+                let staged_sha = staged.sha256.clone();
+                let label = install_method.display_label().to_string();
+                let bin_path = install_method.binary_path().to_path_buf();
+
+                let report = tokio::task::spawn_blocking(move || {
+                    apply_staged_with_privilege(&staged, ElevationMethod::Pkexec, uid, gid)
+                })
+                .await
+                .context("update installer task panicked")??;
+
+                Ok(UpdateOutcome {
+                    from_version: CURRENT_VERSION.to_string(),
+                    to_version: staged_ver,
+                    to_tag: staged_tag,
+                    sha256: staged_sha,
+                    install_method_label: label,
+                    binary_path: bin_path,
+                    restarted_daemon: report.restarted_daemon,
+                    restarted_tray: report.restarted_tray,
+                })
+            }
+            .await;
+
+            match res {
+                Ok(outcome) => {
+                    let msg = format!(
+                        "Updated to v{} (SHA-256 verified). Restart the GUI to use the new version.",
+                        outcome.to_version
+                    );
+                    emit(&ev_tx, &ctx, UiEvent::UpdateFinished(Ok(outcome)));
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: false,
+                            text: msg,
+                        },
+                    );
+                }
+                Err(e) => {
+                    let err_str = format!("{e:#}");
+                    emit(&ev_tx, &ctx, UiEvent::UpdateFinished(Err(err_str.clone())));
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: format!("Update failed: {err_str}"),
                         },
                     );
                 }
