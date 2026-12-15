@@ -1,6 +1,6 @@
 [package]
 name = "rusty-vpnclient"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Pure-Rust multi-provider Linux VPN client (FortiGate, WireGuard, AnyConnect, GlobalProtect, F5) with per-app cgroup v2 policy routing"
 license = "MIT"
@@ -25,11 +25,8 @@ base64 = "0.22"
 boringtun = "0.7"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "5"
-eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "clipboard"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 hex = "0.4"
-ksni = { version = "0.3", features = ["tokio", "ayatana"] }
-libc = "0.2"
-oo7 = "0.7"
 quick-xml = "0.41"
 rand = "0.8"
 rpassword = "7"
@@ -46,6 +43,35 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webpki-roots = "0.26"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+ksni = { version = "0.3", features = ["tokio", "ayatana"] }
+libc = "0.2"
+oo7 = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+wintun = "0.5"
+windows-service = "0.8"
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 rcgen = "0.13"
