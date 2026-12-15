@@ -7,3 +7,4 @@ pub mod providers;
 pub mod service;
 pub mod systemd;
 pub mod ui;
+pub mod updater;

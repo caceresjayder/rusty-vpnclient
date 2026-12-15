@@ -98,11 +98,15 @@ if [ "${1:-}" = "configure" ]; then
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
     fi
-    if [ -d /run/systemd/system ] && [ -n "${SUDO_USER:-}" ]; then
+    TARGET_USER="${SUDO_USER:-${PKEXEC_UID:-}}"
+    if [ -d /run/systemd/system ] && [ -n "$TARGET_USER" ]; then
         /usr/bin/rusty-vpnclient install-daemon \
             --binary /usr/bin/rusty-vpnclient \
             --no-copy-binary \
-            --user "$SUDO_USER" || true
+            --user "$TARGET_USER" || true
+    elif [ -d /run/systemd/system ] && [ -f /etc/systemd/system/rusty-vpnclient.service ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl try-restart rusty-vpnclient.service >/dev/null 2>&1 || true
     fi
 fi
 EOF

@@ -6,6 +6,7 @@ pub mod tray;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
@@ -28,6 +29,7 @@ use crate::ui::apps::{default_saved_apps, UserProcess};
 use crate::ui::controller::{
     spawn_controller, SecretAction, UiCommand, UiControllerHandle, UiEvent,
 };
+use crate::updater::{detect_install_method, UpdateCheckResult, UpdateOutcome, CURRENT_VERSION};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTab {
@@ -217,6 +219,15 @@ struct RustyVpnClientApp {
     cert_handled_for_fp: Option<String>,
     new_profile_modal: Option<String>,
     wg_import_modal: Option<WgImportModalState>,
+
+    detected_install_label: String,
+    update_checking: bool,
+    update_installing: bool,
+    update_progress: Option<String>,
+    update_check: Option<UpdateCheckResult>,
+    update_error: Option<String>,
+    update_installed: Option<UpdateOutcome>,
+    confirm_update_modal: Option<UpdateCheckResult>,
 }
 
 impl RustyVpnClientApp {
@@ -286,6 +297,16 @@ impl RustyVpnClientApp {
             cert_handled_for_fp: None,
             new_profile_modal: None,
             wg_import_modal: None,
+            detected_install_label: detect_install_method()
+                .map(|m| m.display_label().to_string())
+                .unwrap_or_else(|_| "Unknown".to_string()),
+            update_checking: false,
+            update_installing: false,
+            update_progress: None,
+            update_check: None,
+            update_error: None,
+            update_installed: None,
+            confirm_update_modal: None,
         };
         app.sync_strings_from_draft();
         app
@@ -681,6 +702,34 @@ impl RustyVpnClientApp {
                     }
                     self.notice = Some((is_error, text));
                 }
+                UiEvent::UpdateCheckResult(res) => {
+                    self.update_checking = false;
+                    match res {
+                        Ok(info) => {
+                            self.update_error = None;
+                            self.update_check = Some(info);
+                        }
+                        Err(e) => {
+                            self.update_error = Some(e);
+                        }
+                    }
+                }
+                UiEvent::UpdateProgress(msg) => {
+                    self.update_progress = Some(msg);
+                }
+                UiEvent::UpdateFinished(res) => {
+                    self.update_installing = false;
+                    self.update_progress = None;
+                    match res {
+                        Ok(outcome) => {
+                            self.update_error = None;
+                            self.update_installed = Some(outcome);
+                        }
+                        Err(e) => {
+                            self.update_error = Some(e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -808,6 +857,35 @@ impl eframe::App for RustyVpnClientApp {
             ui.horizontal(|ui| {
                 paint_brand_logo(ui);
                 ui.heading("Rusty VPNClient");
+                ui.label(
+                    egui::RichText::new(format!("v{CURRENT_VERSION}"))
+                        .small()
+                        .weak(),
+                );
+                if let Some(ref outcome) = self.update_installed {
+                    if ui
+                        .small_button(
+                            egui::RichText::new(format!("Restart GUI (v{})", outcome.to_version))
+                                .color(egui::Color32::from_rgb(52, 211, 153))
+                                .strong(),
+                        )
+                        .clicked()
+                    {
+                        self.active_tab = UiTab::StatusLogs;
+                    }
+                } else if let Some(ref info) = self.update_check {
+                    if info.update_available
+                        && ui
+                            .small_button(
+                                egui::RichText::new(format!("Update v{}", info.latest_version))
+                                    .color(egui::Color32::from_rgb(56, 189, 248))
+                                    .strong(),
+                            )
+                            .clicked()
+                    {
+                        self.active_tab = UiTab::StatusLogs;
+                    }
+                }
                 ui.separator();
 
                 match &self.conn_state {
@@ -2104,6 +2182,103 @@ impl RustyVpnClientApp {
 
         ui.add_space(8.0);
         ui.separator();
+        ui.strong("Software Updates");
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(format!("Installed: v{CURRENT_VERSION}"));
+            ui.label(
+                egui::RichText::new(format!("({})", self.detected_install_label))
+                    .small()
+                    .weak(),
+            );
+            let can_check = !self.update_checking && !self.update_installing;
+            if ui
+                .add_enabled(can_check, egui::Button::new("Check for Updates"))
+                .clicked()
+            {
+                self.update_checking = true;
+                self.update_error = None;
+                self.controller.send(UiCommand::CheckForUpdates);
+            }
+            if self.update_checking || self.update_installing {
+                ui.spinner();
+            }
+        });
+
+        if let Some(ref prog) = self.update_progress {
+            ui.label(
+                egui::RichText::new(prog)
+                    .small()
+                    .color(egui::Color32::from_rgb(56, 189, 248)),
+            );
+        }
+
+        if let Some(ref outcome) = self.update_installed {
+            let outcome_bin = outcome.binary_path.clone();
+            let outcome_ver = outcome.to_version.clone();
+            let outcome_sha_short: String = outcome.sha256.chars().take(12).collect();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Updated to v{outcome_ver} — SHA-256 verified ({outcome_sha_short}...)"
+                    ))
+                    .color(egui::Color32::from_rgb(52, 211, 153))
+                    .strong(),
+                );
+                if ui.button("Restart GUI Now").clicked() {
+                    let mut cmd = StdCommand::new(&outcome_bin);
+                    if !self.config_path.as_os_str().is_empty() {
+                        cmd.arg("--config").arg(&self.config_path);
+                    }
+                    let _ = cmd
+                        .arg("ui")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        } else if let Some(ref info) = self.update_check {
+            if info.update_available {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Update available: v{} -> v{}",
+                            info.current_version, info.latest_version
+                        ))
+                        .color(egui::Color32::from_rgb(56, 189, 248))
+                        .strong(),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.update_installing,
+                            egui::Button::new(format!("Install Update (v{})", info.latest_version)),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_update_modal = Some(info.clone());
+                    }
+                    ui.hyperlink_to("View Release on GitHub", &info.release_url);
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new(format!("Up to date (latest: v{})", info.latest_version))
+                        .color(egui::Color32::from_rgb(52, 211, 153)),
+                );
+            }
+        }
+
+        if let Some(ref err) = self.update_error {
+            ui.label(
+                egui::RichText::new(format!("Update check/install error: {err}"))
+                    .small()
+                    .color(egui::Color32::from_rgb(248, 113, 113)),
+            );
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
         ui.horizontal(|ui| {
             ui.strong("Daemon Logs");
             if ui.small_button("Clear").clicked() {
@@ -2359,6 +2534,68 @@ impl RustyVpnClientApp {
                         modal.error = Some(format!("{e:#}"));
                     }
                 }
+            }
+        }
+
+        // 5. Confirm Software Update Modal
+        if let Some(ref info) = self.confirm_update_modal.clone() {
+            let mut proceed = false;
+            let mut cancel = false;
+
+            egui::Window::new("Confirm Software Update")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Update Rusty VPNClient: v{} -> v{}",
+                            info.current_version, info.latest_version
+                        ))
+                        .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(format!("Install Method : {}", info.install_method_label));
+                    ui.label(format!("Target Binary  : {}", info.binary_path));
+                    ui.label(format!("Release Asset  : {}", info.asset_name));
+                    ui.add_space(4.0);
+                    if let Some(ref notes) = info.release_notes {
+                        ui.strong("Release Notes:");
+                        egui::ScrollArea::vertical()
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(notes).small());
+                            });
+                        ui.add_space(4.0);
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Warning: active VPN connections will disconnect temporarily while the daemon restarts.",
+                        )
+                        .small()
+                        .color(egui::Color32::from_rgb(251, 191, 36)),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Download, Verify & Install").clicked() {
+                            proceed = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+
+            if proceed {
+                let tag = info.latest_tag.clone();
+                self.confirm_update_modal = None;
+                self.update_installing = true;
+                self.update_error = None;
+                self.update_progress = Some("Starting update...".to_string());
+                self.controller
+                    .send(UiCommand::SelfUpdate { target_tag: tag });
+            } else if cancel {
+                self.confirm_update_modal = None;
             }
         }
     }
