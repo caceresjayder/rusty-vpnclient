@@ -612,11 +612,11 @@ async fn dispatch_service_request(
         }
         IpcRequest::ListProcs => {
             if !mgr.allow_cgroup_ops {
-                return IpcResponse::Procs(Vec::new());
+                return IpcResponse::Procs { procs: Vec::new() };
             }
             let cgroup = mgr.state.lock().await.active_cgroup.clone();
             match list_procs(&cgroup) {
-                Ok(procs) => IpcResponse::Procs(procs),
+                Ok(procs) => IpcResponse::Procs { procs },
                 Err(e) => IpcResponse::Error {
                     message: format!("{e:#}"),
                 },

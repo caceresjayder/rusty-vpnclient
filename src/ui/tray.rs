@@ -7,13 +7,15 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Context, Result};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 use ksni::{Category, Icon, OfflineReason, Status, ToolTip, Tray, TrayMethods};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command as TokioCommand;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::config::{load_config, save_config, AppConfig, VpnProvider, DEFAULT_SOCKET_PATH};
 use crate::ipc::{send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo};
 use crate::keyring::{SecretKind, SystemKeyring};
-use crate::ui::apps::{default_saved_apps, launch_command_in_vpn};
+use crate::ui::apps::{command_exists_in_path, default_saved_apps, split_command_line};
 use crate::ui::desktop::{
     install_tray_autostart, is_tray_autostart_enabled, uninstall_tray_autostart,
 };
@@ -1174,12 +1176,19 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                         last_phase = poll_daemon_phase(&sock).await;
                     }
                     TrayAction::LaunchApp { name, command } => {
-                        let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                        if let Err(e) = launch_command_in_vpn(&sock, &command) {
-                            let msg = format!("Failed launching {name}: {e:#}");
-                            warn!("{msg}");
-                            send_desktop_notification("Rusty VPNClient", &msg);
-                            last_notice = Some(msg);
+                        let sock = active_socket_for_phase(
+                            &cfg,
+                            last_phase.as_ref(),
+                            socket_override.as_deref(),
+                        );
+                        match launch_tray_app_monitored(&sock, &name, &command) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                let msg = format!("Failed launching {name}: {e:#}");
+                                warn!("{msg}");
+                                send_desktop_notification("Rusty VPNClient", &msg);
+                                last_notice = Some(msg);
+                            }
                         }
                     }
                     TrayAction::OpenUi { profile } => {
@@ -1450,6 +1459,96 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
     }
 
     handle.shutdown().await;
+    Ok(())
+}
+
+async fn read_capped_stream<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> String {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+fn launch_tray_app_monitored(socket_path: &Path, name: &str, command: &str) -> Result<()> {
+    let argv = split_command_line(command)?;
+    if !command_exists_in_path(&argv[0]) {
+        bail!(
+            "application '{}' is not installed (not found in PATH)",
+            argv[0]
+        );
+    }
+    let exe =
+        std::env::current_exe().context("failed locating current rusty-vpnclient executable")?;
+    let mut child = TokioCommand::new(exe)
+        .arg("run")
+        .arg("--socket")
+        .arg(socket_path)
+        .arg("--")
+        .args(&argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed spawning `{}` in VPN cgroup", argv[0]))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let label = name.to_string();
+    tokio::spawn(async move {
+        let out_task = tokio::spawn(async move {
+            match stdout {
+                Some(r) => read_capped_stream(r, 4096).await,
+                None => String::new(),
+            }
+        });
+        let err_task = tokio::spawn(async move {
+            match stderr {
+                Some(r) => read_capped_stream(r, 4096).await,
+                None => String::new(),
+            }
+        });
+        let status_res = child.wait().await;
+        let out_str = out_task.await.unwrap_or_default();
+        let err_str = err_task.await.unwrap_or_default();
+        match status_res {
+            Ok(status) if !status.success() => {
+                let detail = err_str.trim();
+                let msg = if detail.is_empty() {
+                    format!("{label} exited with {status}")
+                } else {
+                    format!("{label} failed: {detail}")
+                };
+                warn!("{msg}");
+                send_desktop_notification("Rusty VPNClient", &msg);
+            }
+            Ok(_) => {
+                let clean_out = out_str
+                    .trim()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                if !clean_out.is_empty() {
+                    let truncated: String = clean_out.chars().take(240).collect();
+                    send_desktop_notification("Rusty VPNClient", &format!("{label}: {truncated}"));
+                }
+            }
+            Err(e) => {
+                warn!("Failed waiting for {label}: {e}");
+            }
+        }
+    });
     Ok(())
 }
 
