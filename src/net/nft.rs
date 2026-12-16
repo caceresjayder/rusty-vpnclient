@@ -84,7 +84,7 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
 
     // 1. output_route: mark cgroup v2 / mapped / full-PC traffic + persist ct mark
     out.push_str("    chain output_route {\n");
-    out.push_str("        type route hook output priority mangle; policy accept;\n");
+    out.push_str("        type route hook output priority -150; policy accept;\n");
 
     // Daemon-originated gateway TLS/HTTP sockets carry bypass mark so they always use host routing
     out.push_str(&format!(
@@ -184,8 +184,9 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
     out.push_str("    }\n\n");
 
     // 2. output_nat: intercept DNS for VPN apps (or entire host) and DNAT to local forwarder
+    // Numeric priority -100 (NF_IP_PRI_NAT_DST): nftables < 1.0.7 (e.g. Ubuntu 22.04's 1.0.2) rejects symbolic `dstnat` on hook output.
     out.push_str("    chain output_nat {\n");
-    out.push_str("        type nat hook output priority dstnat; policy accept;\n");
+    out.push_str("        type nat hook output priority -100; policy accept;\n");
     if cfg.route_all_host {
         out.push_str(&format!("        meta mark {mark} return\n"));
         out.push_str(&format!("        meta mark {bypass} return\n"));
@@ -241,7 +242,7 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
     // 3. output_filter: loopback preservation + IPv6 leak blocking
     //    (Note: oifname is still pre-reroute in NF_INET_LOCAL_OUT, so the oifname kill-switch lives in postrouting_filter.)
     out.push_str("    chain output_filter {\n");
-    out.push_str("        type filter hook output priority filter; policy accept;\n");
+    out.push_str("        type filter hook output priority 0; policy accept;\n");
     out.push_str(&format!(
         "        socket cgroupv2 level 1 \"{}\" oifname \"lo\" accept\n",
         cfg.cgroup
@@ -269,7 +270,7 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
 
     // 4. postrouting_mangle: TCP MSS clamping on VPN tunnel
     out.push_str("    chain postrouting_mangle {\n");
-    out.push_str("        type filter hook postrouting priority mangle; policy accept;\n");
+    out.push_str("        type filter hook postrouting priority -150; policy accept;\n");
     out.push_str(&format!(
         "        oifname \"{}\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
         cfg.iface
@@ -279,7 +280,7 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
     // 5. postrouting_filter: fail-closed kill-switch using true post-reroute oifname
     if !cfg.split_tunnel {
         out.push_str("    chain postrouting_filter {\n");
-        out.push_str("        type filter hook postrouting priority filter; policy accept;\n");
+        out.push_str("        type filter hook postrouting priority 0; policy accept;\n");
         out.push_str(&format!(
             "        meta mark {mark} oifname != {{ \"lo\", \"{}\" }} drop\n",
             cfg.iface
@@ -293,7 +294,7 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
 
     // 5. postrouting_nat: masquerade marked traffic exiting VPN interface
     out.push_str("    chain postrouting_nat {\n");
-    out.push_str("        type nat hook postrouting priority srcnat; policy accept;\n");
+    out.push_str("        type nat hook postrouting priority 100; policy accept;\n");
     out.push_str(&format!(
         "        oifname \"{}\" meta mark {mark} masquerade\n",
         cfg.iface
@@ -302,7 +303,7 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
 
     // 6. prerouting_mangle: restore ct mark on inbound VPN packets for strict rp_filter compatibility
     out.push_str("    chain prerouting_mangle {\n");
-    out.push_str("        type filter hook prerouting priority mangle; policy accept;\n");
+    out.push_str("        type filter hook prerouting priority -150; policy accept;\n");
     out.push_str(&format!(
         "        iifname \"{}\" ct mark {mark} meta mark set ct mark\n",
         cfg.iface
@@ -535,5 +536,45 @@ mod tests {
         };
         let wg_s = render_ruleset(&wg_cfg).unwrap();
         assert!(wg_s.contains("meta nfproto ipv4 ip daddr 198.51.100.10 udp dport 51820 return"));
+    }
+
+    #[test]
+    fn test_render_uses_numeric_chain_priorities_for_older_nftables() {
+        let cfg = NftConfig {
+            cgroup: "rusty-vpnclient".into(),
+            iface: "rvpn0".into(),
+            fwmark: 0x5650,
+            dns_port: 53531,
+            dns_capture: DnsCaptureMode::Resolv,
+            captured_dns_ips: vec![Ipv4Addr::new(127, 0, 0, 53)],
+            split_tunnel: false,
+            route_all_host: false,
+            mapped_cidrs: vec![],
+            local_lan_cidrs: vec![],
+            gateway_ip: None,
+            gateway_port: 443,
+            gateway_is_udp: false,
+            allow_ipv6: false,
+        };
+        let s = render_ruleset(&cfg).unwrap();
+        assert!(s.contains("type route hook output priority -150; policy accept;"));
+        assert!(s.contains("type nat hook output priority -100; policy accept;"));
+        assert!(s.contains("type filter hook output priority 0; policy accept;"));
+        assert!(s.contains("type filter hook postrouting priority -150; policy accept;"));
+        assert!(s.contains("type filter hook postrouting priority 0; policy accept;"));
+        assert!(s.contains("type nat hook postrouting priority 100; policy accept;"));
+        assert!(s.contains("type filter hook prerouting priority -150; policy accept;"));
+
+        for forbidden in [
+            "priority dstnat",
+            "priority srcnat",
+            "priority mangle",
+            "priority filter",
+        ] {
+            assert!(
+                !s.contains(forbidden),
+                "unexpected symbolic priority `{forbidden}` in ruleset:\n{s}"
+            );
+        }
     }
 }
