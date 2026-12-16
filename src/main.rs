@@ -18,7 +18,7 @@ use rusty_vpnclient::daemon::{run_daemon, DaemonRunOptions};
 use rusty_vpnclient::ipc::{
     send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo,
 };
-use rusty_vpnclient::net::cgroup::pid_cgroup_path;
+use rusty_vpnclient::net::cgroup::{collect_process_tree, pid_cgroup_path};
 use rusty_vpnclient::net::cleanup_stale;
 use rusty_vpnclient::providers::wireguard::config_parser::{
     apply_parsed_conf_to_profile, parse_wireguard_conf,
@@ -27,6 +27,7 @@ use rusty_vpnclient::service::{run_persistent_daemon, ServiceOptions};
 use rusty_vpnclient::systemd::{
     install_all, install_daemon, uninstall_all, uninstall_daemon, DEFAULT_INSTALL_BIN,
 };
+use rusty_vpnclient::ui::apps::{is_snap_command, rewrite_dbus_terminal_argv};
 use rusty_vpnclient::ui::desktop::{
     install_desktop_entry, install_tray_autostart, uninstall_tray_autostart,
 };
@@ -814,6 +815,17 @@ async fn async_main(cli: Cli) -> Result<()> {
 
         Commands::Run(args) => {
             let socket_path = resolve_socket_path(&cli);
+            let exe = std::env::current_exe()
+                .context("failed locating current rusty-vpnclient executable")?;
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+            if let Some(rewritten) =
+                rewrite_dbus_terminal_argv(&args.cmd, &exe, &socket_path, &shell)
+            {
+                let err = Command::new(&rewritten[0]).args(&rewritten[1..]).exec();
+                return Err(anyhow::Error::new(err))
+                    .with_context(|| format!("failed executing '{}'", rewritten[0]));
+            }
+
             match send_ipc_request(&socket_path, &IpcRequest::JoinCgroup).await? {
                 IpcResponse::Ok => {}
                 IpcResponse::Error { message } => bail!("{message}"),
@@ -821,6 +833,22 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
 
             let prog = &args.cmd[0];
+            if std::path::Path::new(prog)
+                .file_name()
+                .and_then(|s| s.to_str())
+                == Some("firefox")
+            {
+                if let Some(pos) = args.cmd.iter().position(|a| a == "--profile") {
+                    if let Some(dir) = args.cmd.get(pos + 1) {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                }
+            }
+
+            if is_snap_command(prog) {
+                return run_snap_command_in_cgroup(prog, &args.cmd[1..], &socket_path).await;
+            }
+
             let err = Command::new(prog).args(&args.cmd[1..]).exec();
             Err(anyhow::Error::new(err)).with_context(|| format!("failed executing '{prog}'"))
         }
@@ -870,7 +898,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Commands::Ps => {
             let socket_path = resolve_socket_path(&cli);
             match send_ipc_request(&socket_path, &IpcRequest::ListProcs).await? {
-                IpcResponse::Procs(procs) => {
+                IpcResponse::Procs { procs } => {
                     if procs.is_empty() {
                         println!("No processes currently in VPN cgroup.");
                     } else {
@@ -1219,4 +1247,63 @@ fn print_status_info(s: &StatusInfo, reconnect_count: u32, auto_reconnect: bool)
         "  Traffic   : TX {} bytes ({} pkts) | RX {} bytes ({} pkts)",
         s.tx_bytes, s.tx_packets, s.rx_bytes, s.rx_packets
     );
+}
+
+/// Runs a Snap-packaged command (e.g. Ubuntu's `firefox` Snap) while keeping its descendant
+/// process tree attached to the VPN cgroup after `snap run` moves into `snap.<app>.<uuid>.scope`.
+async fn run_snap_command_in_cgroup(
+    prog: &str,
+    args: &[String],
+    socket_path: &std::path::Path,
+) -> Result<()> {
+    let expected_cgroup =
+        pid_cgroup_path(std::process::id()).unwrap_or_else(|| DEFAULT_CGROUP.to_string());
+    let mut child = Command::new(prog)
+        .args(args)
+        .spawn()
+        .with_context(|| format!("failed spawning '{prog}'"))?;
+    let child_pid = child.id();
+    let started = std::time::Instant::now();
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("'{prog}' exited with {status}");
+            }
+            return Ok(());
+        }
+
+        let still_snap_bootstrap = std::fs::read_to_string(format!("/proc/{child_pid}/comm"))
+            .map(|s| {
+                let c = s.trim();
+                c == "snap" || c == "snap-confine" || c == "snap-exec"
+            })
+            .unwrap_or(false);
+
+        if !still_snap_bootstrap {
+            let tree = collect_process_tree(child_pid);
+            let escaped = tree
+                .iter()
+                .any(|&p| pid_cgroup_path(p).as_deref() != Some(expected_cgroup.as_str()));
+            if escaped {
+                let _ = send_ipc_request(
+                    socket_path,
+                    &IpcRequest::Attach {
+                        pid: child_pid,
+                        tree: true,
+                    },
+                )
+                .await;
+            }
+        }
+
+        let delay = if started.elapsed() < std::time::Duration::from_secs(5) {
+            std::time::Duration::from_millis(20)
+        } else if started.elapsed() < std::time::Duration::from_secs(20) {
+            std::time::Duration::from_millis(250)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
+        tokio::time::sleep(delay).await;
+    }
 }

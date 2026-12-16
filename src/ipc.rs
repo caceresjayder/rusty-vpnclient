@@ -140,7 +140,7 @@ pub enum IpcResponse {
     Pong { persistent: bool },
     Status(StatusInfo),
     DaemonState(DaemonStateSnapshot),
-    Procs(Vec<ProcInfo>),
+    Procs { procs: Vec<ProcInfo> },
     Error { message: String },
 }
 
@@ -470,10 +470,10 @@ fn dispatch_request(req: IpcRequest, cred: PeerCred, ctx: &IpcServerContext) -> 
         IpcRequest::Status => IpcResponse::Status(build_foreground_status(ctx)),
         IpcRequest::ListProcs => {
             if !ctx.allow_cgroup_ops {
-                return IpcResponse::Procs(Vec::new());
+                return IpcResponse::Procs { procs: Vec::new() };
             }
             match list_procs(&ctx.cgroup) {
-                Ok(procs) => IpcResponse::Procs(procs),
+                Ok(procs) => IpcResponse::Procs { procs },
                 Err(e) => IpcResponse::Error {
                     message: format!("{e:#}"),
                 },
@@ -608,6 +608,11 @@ mod tests {
             .unwrap();
         assert!(matches!(resp_join, IpcResponse::Ok));
 
+        let resp_procs = send_ipc_request(&sock_path, &IpcRequest::ListProcs)
+            .await
+            .unwrap();
+        assert!(matches!(resp_procs, IpcResponse::Procs { .. }));
+
         let resp_down = send_ipc_request(&sock_path, &IpcRequest::Shutdown)
             .await
             .unwrap();
@@ -668,5 +673,26 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = srv.await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ipc_response_procs_roundtrip() {
+        let resp = IpcResponse::Procs {
+            procs: vec![ProcInfo {
+                pid: 4242,
+                comm: "curl".into(),
+                cmdline: "curl https://ifconfig.me".into(),
+            }],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let back: IpcResponse = serde_json::from_str(&json).unwrap();
+        match back {
+            IpcResponse::Procs { procs } => {
+                assert_eq!(procs.len(), 1);
+                assert_eq!(procs[0].pid, 4242);
+                assert_eq!(procs[0].comm, "curl");
+            }
+            other => panic!("expected Procs, got {other:?}"),
+        }
     }
 }

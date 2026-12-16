@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use eframe::egui;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc as tokio_mpsc, Mutex, RwLock};
@@ -20,7 +20,8 @@ use crate::ipc::{send_ipc_request, DaemonStateSnapshot, IpcRequest, IpcResponse,
 use crate::keyring::{SecretKind, SystemKeyring};
 use crate::net::cgroup::{pid_cgroup_path, ProcInfo};
 use crate::ui::apps::{
-    default_saved_apps, launch_command_in_vpn, list_attachable_user_processes, UserProcess,
+    command_exists_in_path, default_saved_apps, list_attachable_user_processes, split_command_line,
+    UserProcess,
 };
 use crate::ui::desktop::{
     install_desktop_entry, install_tray_autostart, is_tray_autostart_enabled,
@@ -743,24 +744,121 @@ async fn handle_command(
         UiCommand::LaunchApp {
             socket_path,
             command,
-        } => match launch_command_in_vpn(&socket_path, &command) {
-            Ok(()) => emit(
-                &ev_tx,
-                &ctx,
-                UiEvent::Notice {
-                    is_error: false,
-                    text: format!("Launched `{command}` in VPN cgroup."),
-                },
-            ),
-            Err(e) => emit(
-                &ev_tx,
-                &ctx,
-                UiEvent::Notice {
-                    is_error: true,
-                    text: format!("{e:#}"),
-                },
-            ),
-        },
+        } => {
+            let launch_res: Result<()> = (|| {
+                let argv = split_command_line(&command)?;
+                if !command_exists_in_path(&argv[0]) {
+                    bail!(
+                        "Application '{}' is not installed (not found in PATH).",
+                        argv[0]
+                    );
+                }
+                let exe = std::env::current_exe()
+                    .context("failed locating current rusty-vpnclient executable")?;
+                let mut child = Command::new(exe)
+                    .arg("run")
+                    .arg("--socket")
+                    .arg(&socket_path)
+                    .arg("--")
+                    .args(&argv)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .with_context(|| format!("failed spawning `{}` in VPN cgroup", argv[0]))?;
+
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                let ev_tx_bg = ev_tx.clone();
+                let ctx_bg = ctx.clone();
+                let cmd_label = command.clone();
+                tokio::spawn(async move {
+                    let out_task = tokio::spawn(async move {
+                        match stdout {
+                            Some(r) => read_capped_stream(r, 4096).await,
+                            None => String::new(),
+                        }
+                    });
+                    let err_task = tokio::spawn(async move {
+                        match stderr {
+                            Some(r) => read_capped_stream(r, 4096).await,
+                            None => String::new(),
+                        }
+                    });
+                    let status_res = child.wait().await;
+                    let out_str = out_task.await.unwrap_or_default();
+                    let err_str = err_task.await.unwrap_or_default();
+                    match status_res {
+                        Ok(status) if !status.success() => {
+                            let detail = err_str.trim();
+                            let text = if detail.is_empty() {
+                                format!("`{cmd_label}` exited with {status}")
+                            } else {
+                                format!("`{cmd_label}` failed: {detail}")
+                            };
+                            emit(
+                                &ev_tx_bg,
+                                &ctx_bg,
+                                UiEvent::Notice {
+                                    is_error: true,
+                                    text,
+                                },
+                            );
+                        }
+                        Ok(_) => {
+                            let clean_out = out_str
+                                .trim()
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            if !clean_out.is_empty() {
+                                let truncated: String = clean_out.chars().take(240).collect();
+                                emit(
+                                    &ev_tx_bg,
+                                    &ctx_bg,
+                                    UiEvent::Notice {
+                                        is_error: false,
+                                        text: format!("{cmd_label} -> {truncated}"),
+                                    },
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            emit(
+                                &ev_tx_bg,
+                                &ctx_bg,
+                                UiEvent::Notice {
+                                    is_error: true,
+                                    text: format!("Failed waiting for `{cmd_label}`: {e}"),
+                                },
+                            );
+                        }
+                    }
+                });
+                Ok(())
+            })();
+
+            match launch_res {
+                Ok(()) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: false,
+                        text: format!("Launched `{command}` in VPN cgroup."),
+                    },
+                ),
+                Err(e) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: format!("{e:#}"),
+                    },
+                ),
+            }
+        }
 
         UiCommand::AttachPid {
             socket_path,
@@ -842,7 +940,7 @@ async fn handle_command(
             let sock = state.active_socket.read().await.clone();
             let active_pids: Vec<u32> = match send_ipc_request(&sock, &IpcRequest::ListProcs).await
             {
-                Ok(IpcResponse::Procs(p)) => p.into_iter().map(|x| x.pid).collect(),
+                Ok(IpcResponse::Procs { procs: p }) => p.into_iter().map(|x| x.pid).collect(),
                 _ => Vec::new(),
             };
             let procs = list_attachable_user_processes(&active_pids);
@@ -1636,4 +1734,21 @@ async fn run_pkexec_cleanup(profile: &ProfileConfig) -> Result<()> {
         bail!("cleanup failed ({}): {}", out.status, stderr.trim());
     }
     Ok(())
+}
+
+async fn read_capped_stream<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> String {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
 }

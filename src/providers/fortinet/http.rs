@@ -91,6 +91,47 @@ fn extract_svpn_cookie(cookies: &[(String, String)]) -> Option<String> {
     found
 }
 
+fn format_fortigate_http_error(stage: &str, status: u16, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let fields = parse_logincheck_fields(&text);
+    let detail: String = fields
+        .get("msg")
+        .or_else(|| fields.get("err"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(200).collect())
+        .unwrap_or_default();
+
+    match status {
+        401 | 403 | 405 => {
+            if detail.is_empty() {
+                format!(
+                    "FortiGate {stage} authentication rejected (HTTP {status}): invalid credentials, login denied, or account/IP temporarily blocked"
+                )
+            } else {
+                format!("FortiGate {stage} authentication rejected (HTTP {status}): {detail}")
+            }
+        }
+        429 => {
+            if detail.is_empty() {
+                format!("FortiGate {stage} authentication blocked / too many attempts (HTTP 429)")
+            } else {
+                format!(
+                    "FortiGate {stage} authentication blocked / too many attempts (HTTP 429): {detail}"
+                )
+            }
+        }
+        400..=499 => {
+            if detail.is_empty() {
+                format!("FortiGate {stage} login rejected (HTTP {status})")
+            } else {
+                format!("FortiGate {stage} login rejected (HTTP {status}): {detail}")
+            }
+        }
+        _ => format!("FortiGate {stage} server error (HTTP {status})"),
+    }
+}
+
 pub async fn login_step1(
     tls_mode: &TlsVerifyMode,
     resolved_addr: SocketAddr,
@@ -142,7 +183,10 @@ pub async fn login_step1(
     .await?;
 
     if resp.status >= 400 {
-        bail!("FortiGate /remote/logincheck returned HTTP {}", resp.status);
+        bail!(
+            "{}",
+            format_fortigate_http_error("login", resp.status, &resp.body)
+        );
     }
 
     let resp_cookies = resp.set_cookies();
@@ -213,8 +257,8 @@ pub async fn login_step2_otp(
 
     if resp.status >= 400 {
         bail!(
-            "FortiGate 2FA /remote/logincheck returned HTTP {}",
-            resp.status
+            "{}",
+            format_fortigate_http_error("2FA", resp.status, &resp.body)
         );
     }
 
@@ -392,5 +436,26 @@ mod tests {
             extract_svpn_cookie(&cookies).as_deref(),
             Some("abc123token")
         );
+    }
+
+    #[test]
+    fn test_format_fortigate_http_error() {
+        let m405_body = format_fortigate_http_error("login", 405, b"ret=0,msg=Permission denied");
+        assert!(m405_body.contains("authentication rejected (HTTP 405)"));
+        assert!(m405_body.contains("Permission denied"));
+
+        let m405_empty = format_fortigate_http_error("login", 405, b"");
+        assert!(m405_empty.contains("authentication rejected (HTTP 405)"));
+        assert!(m405_empty.contains("temporarily blocked"));
+
+        let m429 = format_fortigate_http_error("2FA", 429, b"");
+        assert!(m429.contains("too many attempts (HTTP 429)"));
+
+        let m401 = format_fortigate_http_error("login", 401, b"err=Invalid username or password");
+        assert!(m401.contains("HTTP 401"));
+        assert!(m401.contains("Invalid username or password"));
+
+        let m503 = format_fortigate_http_error("login", 503, b"service unavailable");
+        assert!(m503.contains("server error (HTTP 503)"));
     }
 }
