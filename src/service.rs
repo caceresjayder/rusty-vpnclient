@@ -33,30 +33,120 @@ pub struct ServiceOptions {
     pub allowed_gid: u32,
 }
 
-/// Returns true for transient network/tunnel errors that should trigger auto-reconnect,
-/// and false for permanent auth/certificate/validation errors (to avoid account lockout).
+fn contains_http_status_class(lower: &str, leading_digit: u8) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = b"http ";
+    let mut i = 0;
+    while i + needle.len() + 3 <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let d0 = bytes[i + needle.len()];
+            let d1 = bytes[i + needle.len() + 1];
+            let d2 = bytes[i + needle.len() + 2];
+            let next_ok = bytes
+                .get(i + needle.len() + 3)
+                .is_none_or(|b| !b.is_ascii_digit());
+            if d0 == leading_digit && d1.is_ascii_digit() && d2.is_ascii_digit() && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns true only for known transient network/tunnel/5xx errors that should trigger
+/// auto-reconnect; all auth, HTTP 4xx, certificate, config, and unknown errors return false
+/// so bad credentials or blocked accounts never trigger lockout loops.
 pub fn is_retryable_connect_error(msg: &str) -> bool {
     if extract_untrusted_cert_fingerprint(msg).is_some() {
         return false;
     }
     let lower = msg.to_ascii_lowercase();
+    if contains_http_status_class(&lower, b'4') {
+        return false;
+    }
     let non_retryable = [
-        "authentication rejected",
-        "2fa failed",
-        "2fa cancelled",
+        "authentication",
+        "auth rejected",
+        "auth failed",
+        "auth returned",
+        "login rejected",
+        "login failed",
+        "login denied",
+        "logincheck",
+        "2fa",
+        "otp",
         "invalid credentials",
         "bad credentials",
+        "wrong password",
+        "wrong token",
         "password is required",
         "username is required",
+        "unauthorized",
+        "forbidden",
+        "permission denied",
+        "access denied",
+        "account locked",
+        "temporarily blocked",
+        "too many",
+        "rate limit",
+        "lockout",
         "portal denied",
         "tunnel mode disabled",
-        "wireguard private key is required",
-        "wireguard peer public key is required",
-        "wireguard interface ipv4 address is required",
+        "rejected session",
+        "rejected tunnel",
+        "rejected /remote/",
+        "without session-token",
+        "missing <jnlp>",
+        "did not issue mrhsession",
+        "certificate",
+        "unknownissuer",
+        "wireguard private key",
+        "wireguard peer public key",
+        "wireguard interface",
         "is not valid base64",
         "must decode to 32 bytes",
+        "xml parse error",
+        "getconfig xml error",
     ];
-    !non_retryable.iter().any(|needle| lower.contains(needle))
+    if non_retryable.iter().any(|needle| lower.contains(needle)) {
+        return false;
+    }
+
+    if contains_http_status_class(&lower, b'5') {
+        return true;
+    }
+    let retryable = [
+        "tcp connect",
+        "connection refused",
+        "connection reset",
+        "connection aborted",
+        "broken pipe",
+        "unexpected eof",
+        "eof before",
+        "eof inside",
+        "failed to lookup",
+        "failed resolving",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "dns",
+        "network is unreachable",
+        "host is unreachable",
+        "no route to host",
+        "timed out",
+        "timeout",
+        "deadline has elapsed",
+        "tls handshake",
+        "tls tunnel closed",
+        "tunnel closed",
+        "tunnel read",
+        "tunnel write",
+        "lcp",
+        "ipcp",
+        "ppp",
+        "wireguard handshake",
+    ];
+    retryable.iter().any(|needle| lower.contains(needle))
 }
 
 /// Capped exponential backoff schedule in seconds for auto-reconnect attempts.
@@ -657,6 +747,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
     let mut net_guard: Option<NetGuard> = None;
     let mut last_resolved_addr: Option<SocketAddr> = None;
     let mut attempt: u32 = 0;
+    let mut has_connected_once = false;
 
     loop {
         if *cfg.disconnect_rx.borrow() {
@@ -693,15 +784,20 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         )
         .await;
 
-        if session_res.is_err()
-            && cookie_for_attempt.take().is_some()
-            && !cfg.secrets.password.is_empty()
-        {
-            mgr.push_log("Cached session token expired; re-authenticating with credentials...")
-                .await;
-            cfg.secrets.last_cookie = None;
-            session_res =
-                try_connect_once(&mgr, &cfg, &host_header, None, None, last_resolved_addr).await;
+        if let Err(ref err) = session_res {
+            let err_msg = format!("{err:#}");
+            if cookie_for_attempt.take().is_some()
+                && !cfg.secrets.password.is_empty()
+                && !is_retryable_connect_error(&err_msg)
+                && extract_untrusted_cert_fingerprint(&err_msg).is_none()
+            {
+                mgr.push_log("Cached session token expired; re-authenticating with credentials...")
+                    .await;
+                cfg.secrets.last_cookie = None;
+                session_res =
+                    try_connect_once(&mgr, &cfg, &host_header, None, None, last_resolved_addr)
+                        .await;
+            }
         }
 
         if *cfg.disconnect_rx.borrow() {
@@ -730,7 +826,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                     return;
                 }
 
-                if !cfg.auto_reconnect || !is_retryable_connect_error(&msg) {
+                if !has_connected_once || !cfg.auto_reconnect || !is_retryable_connect_error(&msg) {
                     if let Some(mut ng) = net_guard.take() {
                         ng.teardown();
                     }
@@ -831,6 +927,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
             }
         };
 
+        has_connected_once = true;
         if attempt > 0 {
             let mut guard = mgr.state.lock().await;
             guard.reconnect_count = guard.reconnect_count.saturating_add(1);
@@ -1026,11 +1123,41 @@ mod tests {
             "FortiGate authentication rejected (ret=0): invalid credentials"
         ));
         assert!(!is_retryable_connect_error(
+            "FortiGate login step 1 failed: FortiGate /remote/logincheck returned HTTP 405"
+        ));
+        assert!(!is_retryable_connect_error(
+            "FortiGate login authentication rejected (HTTP 405): invalid credentials"
+        ));
+        assert!(!is_retryable_connect_error(
+            "FortiGate login authentication rejected (HTTP 401)"
+        ));
+        assert!(!is_retryable_connect_error(
+            "FortiGate 2FA authentication blocked / too many attempts (HTTP 429)"
+        ));
+        assert!(!is_retryable_connect_error(
             "FortiGate 2FA failed (ret=0): wrong token"
         ));
         assert!(!is_retryable_connect_error("2FA cancelled by user"));
         assert!(!is_retryable_connect_error(
+            "2FA prompt timed out after 120s"
+        ));
+        assert!(!is_retryable_connect_error(
+            "AnyConnect auth returned HTTP 403"
+        ));
+        assert!(!is_retryable_connect_error(
+            "GlobalProtect /ssl-vpn/login.esp returned HTTP 401"
+        ));
+        assert!(!is_retryable_connect_error(
+            "F5 /my.policy returned HTTP 403"
+        ));
+        assert!(!is_retryable_connect_error(
+            "F5 login failed: server did not issue MRHSession cookie"
+        ));
+        assert!(!is_retryable_connect_error(
             "WireGuard private key is not valid Base64"
+        ));
+        assert!(!is_retryable_connect_error(
+            "some unexpected unrecognized error"
         ));
         let cert_err = format!(
             "gateway TLS certificate verification failed; retry with --trusted-cert {}",
@@ -1045,6 +1172,12 @@ mod tests {
             "TLS tunnel closed: unexpected EOF"
         ));
         assert!(is_retryable_connect_error("LCP keepalive timed out"));
+        assert!(is_retryable_connect_error(
+            "FortiGate login server error (HTTP 503)"
+        ));
+        assert!(is_retryable_connect_error(
+            "WireGuard handshake with 1.2.3.4:51820 timed out after 10s (check endpoint, keys, and firewall)"
+        ));
 
         assert_eq!(reconnect_backoff_secs(1), 2);
         assert_eq!(reconnect_backoff_secs(2), 4);
