@@ -229,7 +229,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfileConfig {
     #[serde(default)]
@@ -249,6 +249,8 @@ pub struct ProfileConfig {
     pub fwmark: u32,
     pub rule_prio: u32,
     pub dns_capture: DnsCaptureMode,
+    #[serde(default = "default_true")]
+    pub dns_fallback_on_nxdomain: bool,
     #[serde(default)]
     pub route_all_host: bool,
     pub split_tunnel: bool,
@@ -280,6 +282,7 @@ impl Default for ProfileConfig {
             fwmark: DEFAULT_FWMARK,
             rule_prio: DEFAULT_RULE_PRIO,
             dns_capture: DnsCaptureMode::Resolv,
+            dns_fallback_on_nxdomain: true,
             route_all_host: false,
             split_tunnel: false,
             extra_routes: Vec::new(),
@@ -814,6 +817,7 @@ table = 220
 fwmark = 22096         # 0x5650
 rule_prio = 100
 dns_capture = "resolv" # "resolv" | "all" | "none"
+dns_fallback_on_nxdomain = true # retry NXDOMAIN against 1.1.1.1 / 8.8.8.8 for split-horizon public subdomains
 route_all_host = false # false = selected apps + mapped_cidrs; true = entire PC via VPN
 split_tunnel = false   # false = full tunnel for selected apps, true = VPN subnets only
 extra_routes = []
@@ -965,8 +969,18 @@ extra_routes = ["10.20.0.0/16"]
         assert_eq!(prof.host.as_deref(), Some("vpn.corp.example"));
         assert_eq!(prof.port, 10443);
         assert_eq!(prof.dns_capture, DnsCaptureMode::All);
+        assert!(prof.dns_fallback_on_nxdomain);
         assert!(prof.split_tunnel);
         assert!(prof.validate().is_ok());
+
+        let toml_fb = r#"
+[profiles.split]
+host = "vpn.corp.example"
+dns_fallback_on_nxdomain = false
+"#;
+        let cfg_fb: AppConfig = toml::from_str(toml_fb).unwrap();
+        let prof_fb = select_profile(&cfg_fb, Some("split")).unwrap();
+        assert!(!prof_fb.dns_fallback_on_nxdomain);
     }
 
     #[test]

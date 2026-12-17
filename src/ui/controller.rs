@@ -118,8 +118,10 @@ pub enum UiEvent {
     },
     ProfileSaved {
         name: String,
+        profile: ProfileConfig,
         has_secret: bool,
         has_wg_psk: bool,
+        secret_updated: bool,
         message: String,
     },
     ProfileDeleted {
@@ -435,6 +437,9 @@ async fn handle_command(
             let user = profile.username.as_deref().unwrap_or("");
             let host = profile.host.as_deref().unwrap_or("");
 
+            let secret_updated = !matches!(password_action, SecretAction::KeepExisting)
+                || !matches!(wg_private_key_action, SecretAction::KeepExisting)
+                || !matches!(wg_preshared_key_action, SecretAction::KeepExisting);
             let wants_write = matches!(
                 (&password_action, &wg_private_key_action, &wg_preshared_key_action),
                 (SecretAction::Save(s), _, _) if !s.is_empty()
@@ -513,8 +518,10 @@ async fn handle_command(
                 &ctx,
                 UiEvent::ProfileSaved {
                     name: name.clone(),
+                    profile,
                     has_secret,
                     has_wg_psk,
+                    secret_updated,
                     message: format!("Saved profile '{name}'."),
                 },
             );
@@ -1543,6 +1550,11 @@ async fn connect_via_pkexec(
     }
     if profile.allow_ipv6 {
         cmd.arg("--allow-ipv6");
+    }
+    if profile.dns_fallback_on_nxdomain {
+        cmd.arg("--dns-fallback-on-nxdomain");
+    } else {
+        cmd.arg("--no-dns-fallback-on-nxdomain");
     }
 
     cmd.stdin(Stdio::piped())

@@ -34,6 +34,7 @@ pub struct FortiConnectOptions {
     pub requested_mtu: u16,
     pub bypass_mark: Option<u32>,
     pub fallback_addr: Option<SocketAddr>,
+    pub prefer_fallback_addr: bool,
 }
 
 pub struct FortiSession {
@@ -56,20 +57,14 @@ impl FortiSession {
         F: FnMut(OtpChallenge) -> Fut,
         Fut: std::future::Future<Output = Result<String>>,
     {
-        let resolved_addr = match tls::resolve_gateway_addr(&opts.host, opts.port).await {
-            Ok(addr) => addr,
-            Err(dns_err) => {
-                if let Some(fb) = opts.fallback_addr {
-                    warn!(
-                        "DNS lookup for {}:{} failed ({dns_err:#}); reusing cached gateway IP {fb}",
-                        opts.host, opts.port
-                    );
-                    fb
-                } else {
-                    return Err(dns_err);
-                }
-            }
-        };
+        let resolved_addr = tls::resolve_gateway_with_fallback(
+            &opts.host,
+            opts.port,
+            opts.bypass_mark,
+            opts.fallback_addr,
+            opts.prefer_fallback_addr,
+        )
+        .await?;
         info!(
             "Resolved FortiGate gateway {}:{} -> {resolved_addr}",
             opts.host, opts.port
@@ -194,22 +189,8 @@ impl FortiSession {
             }
         };
 
-        let mut dns_servers = Vec::new();
-        for ip in params
-            .dns_servers
-            .into_iter()
-            .chain(xml.dns_servers.iter().copied())
-        {
-            if !ip.is_unspecified() && !dns_servers.contains(&ip) {
-                dns_servers.push(ip);
-            }
-        }
-
-        let dns_suffix = xml
-            .dns_domains
-            .first()
-            .cloned()
-            .or_else(|| xml.split_dns_domains.first().cloned());
+        let (dns_servers, dns_suffix, dns_domains) =
+            merge_fortinet_dns_and_domains(&params.dns_servers, &xml);
 
         let tunnel_config = TunnelConfig {
             local_ip: params.local_ip,
@@ -217,6 +198,7 @@ impl FortiSession {
             mtu: params.mtu.min(opts.requested_mtu),
             dns_servers,
             dns_suffix,
+            dns_domains,
             split_routes: xml.split_routes.clone(),
             session_timeout_secs: xml.session_timeout_secs,
         };
@@ -413,5 +395,61 @@ impl FortiSession {
             warn!("FortiGate VPN session interrupted: {reason}");
         }
         reason
+    }
+}
+
+fn merge_fortinet_dns_and_domains(
+    ppp_dns: &[std::net::Ipv4Addr],
+    xml: &VpnXmlConfig,
+) -> (Vec<std::net::Ipv4Addr>, Option<String>, Vec<String>) {
+    let mut dns_servers = Vec::new();
+    for ip in ppp_dns
+        .iter()
+        .copied()
+        .chain(xml.dns_servers.iter().copied())
+        .chain(xml.split_dns_servers.iter().copied())
+    {
+        if !ip.is_unspecified() && !ip.is_loopback() && !dns_servers.contains(&ip) {
+            dns_servers.push(ip);
+        }
+    }
+
+    let mut dns_domains = Vec::new();
+    for d in xml.dns_domains.iter().chain(xml.split_dns_domains.iter()) {
+        let trimmed = d.trim();
+        if !trimmed.is_empty()
+            && !dns_domains
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            dns_domains.push(trimmed.to_string());
+        }
+    }
+    let dns_suffix = dns_domains.first().cloned();
+    (dns_servers, dns_suffix, dns_domains)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn test_merge_fortinet_preserves_split_dns_servers_and_multi_domains() {
+        let xml = VpnXmlConfig {
+            dns_servers: vec![Ipv4Addr::new(10, 99, 0, 53)],
+            split_dns_servers: vec![Ipv4Addr::new(10, 99, 0, 53), Ipv4Addr::new(10, 10, 2, 53)],
+            dns_domains: vec!["corp.internal".into()],
+            split_dns_domains: vec!["CORP.INTERNAL".into(), "eng.corp.internal".into()],
+            ..Default::default()
+        };
+        let (servers, suffix, domains) =
+            merge_fortinet_dns_and_domains(&[Ipv4Addr::LOCALHOST], &xml);
+        assert_eq!(
+            servers,
+            vec![Ipv4Addr::new(10, 99, 0, 53), Ipv4Addr::new(10, 10, 2, 53)]
+        );
+        assert_eq!(suffix.as_deref(), Some("corp.internal"));
+        assert_eq!(domains, vec!["corp.internal", "eng.corp.internal"]);
     }
 }

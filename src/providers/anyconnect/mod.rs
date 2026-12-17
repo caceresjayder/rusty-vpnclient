@@ -39,20 +39,14 @@ impl AnyConnectSession {
         F: FnMut(AuthChallenge) -> Fut,
         Fut: std::future::Future<Output = Result<String>>,
     {
-        let resolved_addr = match tls::resolve_gateway_addr(&ctx.host, ctx.port).await {
-            Ok(addr) => addr,
-            Err(dns_err) => {
-                if let Some(fb) = ctx.fallback_addr {
-                    warn!(
-                        "DNS lookup for {}:{} failed ({dns_err:#}); reusing cached AnyConnect IP {fb}",
-                        ctx.host, ctx.port
-                    );
-                    fb
-                } else {
-                    return Err(dns_err);
-                }
-            }
-        };
+        let resolved_addr = tls::resolve_gateway_with_fallback(
+            &ctx.host,
+            ctx.port,
+            ctx.bypass_mark,
+            ctx.fallback_addr,
+            ctx.prefer_fallback_addr,
+        )
+        .await?;
         info!(
             "Resolved AnyConnect gateway {}:{} -> {resolved_addr}",
             ctx.host, ctx.port

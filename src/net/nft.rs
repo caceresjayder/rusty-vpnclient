@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::config::{
     bypass_fwmark, canonicalize_mapped_cidrs, normalize_ipv4_cidr, validate_cgroup_name,
@@ -41,8 +41,9 @@ pub fn collect_captured_dns_ips(mode: DnsCaptureMode, resolv_conf_path: &str) ->
     if let Ok(content) = fs::read_to_string(resolv_conf_path) {
         for line in content.lines() {
             let trimmed = line.split('#').next().unwrap_or("").trim();
-            if let Some(rest) = trimmed.strip_prefix("nameserver") {
-                if let Some(ip_s) = rest.split_whitespace().next() {
+            let mut parts = trimmed.split_whitespace();
+            if parts.next() == Some("nameserver") {
+                if let Some(ip_s) = parts.next() {
                     if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
                         if !ip.is_unspecified() && !ips.contains(&ip) {
                             ips.push(ip);
@@ -56,6 +57,10 @@ pub fn collect_captured_dns_ips(mode: DnsCaptureMode, resolv_conf_path: &str) ->
 }
 
 pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
+    render_ruleset_with_options(cfg, true)
+}
+
+pub fn render_ruleset_with_options(cfg: &NftConfig, use_ct_zone: bool) -> Result<String> {
     validate_cgroup_name(&cfg.cgroup)?;
     validate_iface_name(&cfg.iface)?;
     if cfg.fwmark == 0 {
@@ -73,6 +78,12 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
 
     let mark = format!("0x{:x}", cfg.fwmark);
     let bypass = format!("0x{:x}", bypass_fwmark(cfg.fwmark));
+    let ct_zone: u16 = ((cfg.fwmark & 0xffff) as u16).max(1);
+    let dns_active = match cfg.dns_capture {
+        DnsCaptureMode::Resolv => !cfg.captured_dns_ips.is_empty(),
+        DnsCaptureMode::All => true,
+        DnsCaptureMode::None => false,
+    };
     let mut out = String::new();
 
     // Atomic idempotent replacement: declare empty table first so delete always succeeds
@@ -81,6 +92,68 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
          delete table inet {NFT_TABLE_NAME}\n\
          table inet {NFT_TABLE_NAME} {{\n"
     ));
+
+    // 0. Raw conntrack-zone isolation for per-app UDP/TCP DNS loopback DNAT:
+    //    prevents cross-cgroup ephemeral port reuse from leaking VPN DNS or hijacking host DNS.
+    if use_ct_zone && !cfg.route_all_host && dns_active {
+        out.push_str("    chain output_raw {\n");
+        out.push_str("        type filter hook output priority -300; policy accept;\n");
+        out.push_str(&format!("        meta mark {mark} return\n"));
+        out.push_str(&format!("        meta mark {bypass} return\n"));
+        match cfg.dns_capture {
+            DnsCaptureMode::Resolv if !cfg.captured_dns_ips.is_empty() => {
+                let ip_set = format_ip_set(&cfg.captured_dns_ips);
+                out.push_str(&format!(
+                    "        socket cgroupv2 level 1 \"{}\" ip daddr {ip_set} udp dport 53 ct zone set {ct_zone}\n",
+                    cfg.cgroup
+                ));
+                out.push_str(&format!(
+                    "        socket cgroupv2 level 1 \"{}\" ip daddr {ip_set} tcp dport 53 ct zone set {ct_zone}\n",
+                    cfg.cgroup
+                ));
+            }
+            DnsCaptureMode::All => {
+                out.push_str(&format!(
+                    "        socket cgroupv2 level 1 \"{}\" meta nfproto ipv4 udp dport 53 ct zone set {ct_zone}\n",
+                    cfg.cgroup
+                ));
+                out.push_str(&format!(
+                    "        socket cgroupv2 level 1 \"{}\" meta nfproto ipv4 tcp dport 53 ct zone set {ct_zone}\n",
+                    cfg.cgroup
+                ));
+            }
+            _ => {}
+        }
+        out.push_str(&format!(
+            "        ip saddr 127.0.0.1 udp sport {} ct zone set {ct_zone}\n",
+            cfg.dns_port
+        ));
+        out.push_str(&format!(
+            "        ip saddr 127.0.0.1 tcp sport {} ct zone set {ct_zone}\n",
+            cfg.dns_port
+        ));
+        out.push_str("    }\n\n");
+
+        out.push_str("    chain prerouting_raw {\n");
+        out.push_str("        type filter hook prerouting priority -300; policy accept;\n");
+        out.push_str(&format!(
+            "        iifname \"lo\" ip daddr 127.0.0.1 udp dport {} ct zone set {ct_zone}\n",
+            cfg.dns_port
+        ));
+        out.push_str(&format!(
+            "        iifname \"lo\" ip daddr 127.0.0.1 tcp dport {} ct zone set {ct_zone}\n",
+            cfg.dns_port
+        ));
+        out.push_str(&format!(
+            "        iifname \"lo\" ip saddr 127.0.0.1 udp sport {} ct zone set {ct_zone}\n",
+            cfg.dns_port
+        ));
+        out.push_str(&format!(
+            "        iifname \"lo\" ip saddr 127.0.0.1 tcp sport {} ct zone set {ct_zone}\n",
+            cfg.dns_port
+        ));
+        out.push_str("    }\n\n");
+    }
 
     // 1. output_route: mark cgroup v2 / mapped / full-PC traffic + persist ct mark
     out.push_str("    chain output_route {\n");
@@ -97,6 +170,12 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
     // Daemon upstream DNS sockets carry SO_MARK; mirror to ct mark before DNS-capture returns
     out.push_str(&format!(
         "        meta nfproto ipv4 meta mark {mark} ct mark set {mark} return\n"
+    ));
+    // Sockets explicitly bound to the VPN interface (e.g. systemd-resolved per-link DNS) must
+    // carry fwmark and return before dns_capture or LAN bypass rules.
+    out.push_str(&format!(
+        "        meta nfproto ipv4 oifname \"{}\" meta mark set {mark} ct mark set {mark} return\n",
+        cfg.iface
     ));
 
     // Skip marking local DNS queries that will be DNATed to 127.0.0.1:<dns_port>
@@ -187,10 +266,8 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
     // Numeric priority -100 (NF_IP_PRI_NAT_DST): nftables < 1.0.7 (e.g. Ubuntu 22.04's 1.0.2) rejects symbolic `dstnat` on hook output.
     out.push_str("    chain output_nat {\n");
     out.push_str("        type nat hook output priority -100; policy accept;\n");
-    if cfg.route_all_host {
-        out.push_str(&format!("        meta mark {mark} return\n"));
-        out.push_str(&format!("        meta mark {bypass} return\n"));
-    }
+    out.push_str(&format!("        meta mark {mark} return\n"));
+    out.push_str(&format!("        meta mark {bypass} return\n"));
     match cfg.dns_capture {
         DnsCaptureMode::Resolv if !cfg.captured_dns_ips.is_empty() => {
             let ip_set = format_ip_set(&cfg.captured_dns_ips);
@@ -239,10 +316,37 @@ pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
     }
     out.push_str("    }\n\n");
 
-    // 3. output_filter: loopback preservation + IPv6 leak blocking
+    // 3. output_filter: daemon mark bypasses, IPv6 DNS & DoT/DoQ blocking, loopback preservation, IPv6 leak blocking
     //    (Note: oifname is still pre-reroute in NF_INET_LOCAL_OUT, so the oifname kill-switch lives in postrouting_filter.)
     out.push_str("    chain output_filter {\n");
     out.push_str("        type filter hook output priority 0; policy accept;\n");
+    out.push_str(&format!("        meta mark {mark} accept\n"));
+    out.push_str(&format!("        meta mark {bypass} accept\n"));
+    if cfg.dns_capture != DnsCaptureMode::None {
+        if cfg.route_all_host {
+            out.push_str("        meta nfproto ipv6 udp dport 53 reject\n");
+            out.push_str("        meta nfproto ipv6 tcp dport 53 reject with tcp reset\n");
+            out.push_str("        udp dport 853 reject\n");
+            out.push_str("        tcp dport 853 reject with tcp reset\n");
+        } else {
+            out.push_str(&format!(
+                "        socket cgroupv2 level 1 \"{}\" meta nfproto ipv6 udp dport 53 reject\n",
+                cfg.cgroup
+            ));
+            out.push_str(&format!(
+                "        socket cgroupv2 level 1 \"{}\" meta nfproto ipv6 tcp dport 53 reject with tcp reset\n",
+                cfg.cgroup
+            ));
+            out.push_str(&format!(
+                "        socket cgroupv2 level 1 \"{}\" udp dport 853 reject\n",
+                cfg.cgroup
+            ));
+            out.push_str(&format!(
+                "        socket cgroupv2 level 1 \"{}\" tcp dport 853 reject with tcp reset\n",
+                cfg.cgroup
+            ));
+        }
+    }
     out.push_str(&format!(
         "        socket cgroupv2 level 1 \"{}\" oifname \"lo\" accept\n",
         cfg.cgroup
@@ -330,7 +434,23 @@ fn nft_bin() -> &'static str {
 }
 
 pub fn apply_ruleset(cfg: &NftConfig) -> Result<()> {
-    let script = render_ruleset(cfg)?;
+    let script = render_ruleset_with_options(cfg, true)?;
+    if let Err(err) = apply_script(&script) {
+        let msg = format!("{err:#}");
+        if msg.contains("zone")
+            || msg.contains("Operation not supported")
+            || msg.contains("not supported")
+        {
+            warn!("nftables ct zone rules unsupported by kernel ({msg}); retrying without ct zone isolation");
+            let fallback_script = render_ruleset_with_options(cfg, false)?;
+            return apply_script(&fallback_script);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn apply_script(script: &str) -> Result<()> {
     debug!("applying nftables ruleset:\n{script}");
 
     let mut child = Command::new(nft_bin())
@@ -558,6 +678,8 @@ mod tests {
             allow_ipv6: false,
         };
         let s = render_ruleset(&cfg).unwrap();
+        assert!(s.contains("type filter hook output priority -300; policy accept;"));
+        assert!(s.contains("type filter hook prerouting priority -300; policy accept;"));
         assert!(s.contains("type route hook output priority -150; policy accept;"));
         assert!(s.contains("type nat hook output priority -100; policy accept;"));
         assert!(s.contains("type filter hook output priority 0; policy accept;"));
@@ -567,6 +689,7 @@ mod tests {
         assert!(s.contains("type filter hook prerouting priority -150; policy accept;"));
 
         for forbidden in [
+            "priority raw",
             "priority dstnat",
             "priority srcnat",
             "priority mangle",
@@ -577,5 +700,108 @@ mod tests {
                 "unexpected symbolic priority `{forbidden}` in ruleset:\n{s}"
             );
         }
+    }
+
+    #[test]
+    fn test_collect_captured_dns_ips_requires_whitespace_after_nameserver() {
+        let dir = std::env::temp_dir().join(format!("rvpn-resolv-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("resolv.conf");
+        fs::write(
+            &path,
+            "nameserver1.2.3.4\n# nameserver 9.9.9.9\nnameserver\t192.168.1.1 # home\nnameserver 10.10.0.2\n",
+        )
+        .unwrap();
+        let ips = collect_captured_dns_ips(DnsCaptureMode::Resolv, path.to_str().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+        assert!(ips.contains(&Ipv4Addr::new(127, 0, 0, 53)));
+        assert!(ips.contains(&Ipv4Addr::new(127, 0, 0, 54)));
+        assert!(ips.contains(&Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(ips.contains(&Ipv4Addr::new(10, 10, 0, 2)));
+        assert!(!ips.contains(&Ipv4Addr::new(1, 2, 3, 4)));
+        assert!(!ips.contains(&Ipv4Addr::new(9, 9, 9, 9)));
+    }
+
+    #[test]
+    fn test_ct_zone_unconditional_nat_oifname_and_ipv6_dot_blocking() {
+        let base_cfg = NftConfig {
+            cgroup: "rusty-vpnclient".into(),
+            iface: "rvpn0".into(),
+            fwmark: 0x5650,
+            dns_port: 53531,
+            dns_capture: DnsCaptureMode::Resolv,
+            captured_dns_ips: vec![Ipv4Addr::new(127, 0, 0, 53)],
+            split_tunnel: false,
+            route_all_host: false,
+            mapped_cidrs: vec![],
+            local_lan_cidrs: vec![],
+            gateway_ip: None,
+            gateway_port: 443,
+            gateway_is_udp: false,
+            allow_ipv6: false,
+        };
+        let per_app = render_ruleset(&base_cfg).unwrap();
+        assert!(per_app.contains("chain output_raw"));
+        assert!(per_app.contains("chain prerouting_raw"));
+        assert!(per_app.contains("ct zone set 22096"));
+        assert!(per_app.contains("ip saddr 127.0.0.1 udp sport 53531 ct zone set 22096"));
+        assert!(
+            per_app.contains("iifname \"lo\" ip daddr 127.0.0.1 udp dport 53531 ct zone set 22096")
+        );
+
+        let nat_sec = per_app.split("chain output_nat").nth(1).unwrap();
+        assert!(nat_sec.contains("meta mark 0x5650 return"));
+        assert!(nat_sec.contains("meta mark 0x5651 return"));
+
+        let route_sec = per_app.split("chain output_route").nth(1).unwrap();
+        let oif_pos = route_sec
+            .find("meta nfproto ipv4 oifname \"rvpn0\" meta mark set 0x5650 ct mark set 0x5650 return")
+            .unwrap();
+        let dns_ret_pos = route_sec.find("udp dport 53 return").unwrap();
+        assert!(oif_pos < dns_ret_pos);
+
+        let filter_sec = per_app.split("chain output_filter").nth(1).unwrap();
+        let mark_accept_pos = filter_sec.find("meta mark 0x5650 accept").unwrap();
+        let ipv6_dns_pos = filter_sec
+            .find(
+                "socket cgroupv2 level 1 \"rusty-vpnclient\" meta nfproto ipv6 udp dport 53 reject",
+            )
+            .unwrap();
+        let dot_pos = filter_sec
+            .find("socket cgroupv2 level 1 \"rusty-vpnclient\" tcp dport 853 reject with tcp reset")
+            .unwrap();
+        let lo_accept_pos = filter_sec.find("oifname \"lo\" accept").unwrap();
+        assert!(mark_accept_pos < ipv6_dns_pos);
+        assert!(ipv6_dns_pos < dot_pos);
+        assert!(dot_pos < lo_accept_pos);
+
+        // Omitted in route_all_host=true, DnsCaptureMode::None, or use_ct_zone=false
+        let host_cfg = NftConfig {
+            route_all_host: true,
+            ..base_cfg.clone()
+        };
+        let host_s = render_ruleset(&host_cfg).unwrap();
+        assert!(!host_s.contains("chain output_raw"));
+        assert!(!host_s.contains("chain prerouting_raw"));
+        let host_filter = host_s.split("chain output_filter").nth(1).unwrap();
+        let h_v6_dns = host_filter
+            .find("meta nfproto ipv6 udp dport 53 reject")
+            .unwrap();
+        let h_dot = host_filter.find("udp dport 853 reject").unwrap();
+        let h_lo = host_filter.find("oifname \"lo\" accept").unwrap();
+        let h_v6_lo = host_filter.find("ip6 daddr ::1 accept").unwrap();
+        let h_v6_ll = host_filter.find("ip6 daddr fe80::/10 accept").unwrap();
+        assert!(h_v6_dns < h_lo && h_dot < h_lo && h_lo < h_v6_lo && h_v6_lo < h_v6_ll);
+
+        let none_cfg = NftConfig {
+            dns_capture: DnsCaptureMode::None,
+            ..base_cfg.clone()
+        };
+        let none_s = render_ruleset(&none_cfg).unwrap();
+        assert!(!none_s.contains("chain output_raw"));
+        assert!(!none_s.contains("dport 853"));
+
+        let no_zone_s = render_ruleset_with_options(&base_cfg, false).unwrap();
+        assert!(!no_zone_s.contains("chain output_raw"));
     }
 }

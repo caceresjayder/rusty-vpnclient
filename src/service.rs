@@ -21,7 +21,11 @@ use crate::ipc::{
     get_peer_cred, ConnectionPhase, DaemonMetrics, DaemonStateSnapshot, IpcRequest, IpcResponse,
     PeerCred, StatusInfo,
 };
-use crate::net::cgroup::{add_pid, cgroup_inode, list_pids, list_procs};
+use crate::net::cgroup::{
+    add_pid, cgroup_inode, collect_process_tree, list_pids, list_procs, load_tracked_procs,
+    pid_tgid, reattach_tracked_procs, save_tracked_procs, snapshot_cgroup_tracked_procs,
+    tracked_procs_path_for_socket, TrackedProcStore,
+};
 use crate::net::tun::TunDevice;
 use crate::net::{cleanup_stale_network, format_dns_list, NetGuard, NetSetupParams};
 use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
@@ -194,6 +198,7 @@ struct ManagerState {
     disconnect_tx: Option<watch::Sender<bool>>,
     reconnect_now: Arc<Notify>,
     pending_otp: Option<oneshot::Sender<Option<String>>>,
+    tracked_procs: TrackedProcStore,
 }
 
 impl Default for ManagerState {
@@ -209,6 +214,7 @@ impl Default for ManagerState {
             disconnect_tx: None,
             reconnect_now: Arc::new(Notify::new()),
             pending_otp: None,
+            tracked_procs: TrackedProcStore::default(),
         }
     }
 }
@@ -225,6 +231,7 @@ pub struct ServiceManager {
     pub allowed_gid: u32,
     pub fallback_cgroup: Option<String>,
     pub allow_cgroup_ops: bool,
+    tracked_procs_path: Option<PathBuf>,
     state: Mutex<ManagerState>,
     logs: Mutex<VecDeque<String>>,
     daemon_shutdown_tx: watch::Sender<bool>,
@@ -242,10 +249,125 @@ impl ServiceManager {
             allowed_gid,
             fallback_cgroup: None,
             allow_cgroup_ops,
+            tracked_procs_path: None,
             state: Mutex::new(ManagerState::default()),
             logs: Mutex::new(VecDeque::with_capacity(200)),
             daemon_shutdown_tx,
         }
+    }
+
+    pub fn with_tracked_procs_path(mut self, path: PathBuf) -> Self {
+        if self.allow_cgroup_ops {
+            let store = load_tracked_procs(&path);
+            self.state.get_mut().tracked_procs = store;
+        }
+        self.tracked_procs_path = Some(path);
+        self
+    }
+
+    fn persist_tracked_store(&self, store: &TrackedProcStore) {
+        if let Some(ref path) = self.tracked_procs_path {
+            if let Err(e) = save_tracked_procs(path, store) {
+                warn!(
+                    "failed persisting tracked VPN processes to {}: {e:#}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    async fn snapshot_and_remember_cgroup(&self, cgroup: &str) {
+        if !self.allow_cgroup_ops {
+            return;
+        }
+        let live = snapshot_cgroup_tracked_procs(cgroup, self.allowed_uid);
+        let store_snap = {
+            let mut guard = self.state.lock().await;
+            if live.is_empty() {
+                guard.tracked_procs.by_cgroup.remove(cgroup);
+            } else {
+                guard
+                    .tracked_procs
+                    .by_cgroup
+                    .insert(cgroup.to_string(), live);
+            }
+            guard.tracked_procs.clone()
+        };
+        self.persist_tracked_store(&store_snap);
+    }
+
+    async fn reattach_remembered_procs(&self, cgroup: &str) -> usize {
+        if !self.allow_cgroup_ops {
+            return 0;
+        }
+        let remembered = {
+            let guard = self.state.lock().await;
+            guard
+                .tracked_procs
+                .by_cgroup
+                .get(cgroup)
+                .cloned()
+                .unwrap_or_default()
+        };
+        if remembered.is_empty() {
+            let live = snapshot_cgroup_tracked_procs(cgroup, self.allowed_uid);
+            if !live.is_empty() {
+                let store_snap = {
+                    let mut guard = self.state.lock().await;
+                    guard
+                        .tracked_procs
+                        .by_cgroup
+                        .insert(cgroup.to_string(), live);
+                    guard.tracked_procs.clone()
+                };
+                self.persist_tracked_store(&store_snap);
+            }
+            return 0;
+        }
+        let (reattached, surviving) = reattach_tracked_procs(cgroup, self.allowed_uid, &remembered);
+        let store_snap = {
+            let mut guard = self.state.lock().await;
+            if surviving.is_empty() {
+                guard.tracked_procs.by_cgroup.remove(cgroup);
+            } else {
+                guard
+                    .tracked_procs
+                    .by_cgroup
+                    .insert(cgroup.to_string(), surviving);
+            }
+            guard.tracked_procs.clone()
+        };
+        self.persist_tracked_store(&store_snap);
+        reattached
+    }
+
+    async fn untrack_pids(&self, cgroup: &str, pids: &[u32]) {
+        if !self.allow_cgroup_ops || pids.is_empty() {
+            return;
+        }
+        let store_snap = {
+            let mut guard = self.state.lock().await;
+            if let Some(entries) = guard.tracked_procs.by_cgroup.get_mut(cgroup) {
+                entries.retain(|tp| !pids.contains(&tp.pid));
+                if entries.is_empty() {
+                    guard.tracked_procs.by_cgroup.remove(cgroup);
+                }
+            }
+            guard.tracked_procs.clone()
+        };
+        self.persist_tracked_store(&store_snap);
+    }
+
+    async fn clear_tracked_cgroup(&self, cgroup: &str) {
+        if !self.allow_cgroup_ops {
+            return;
+        }
+        let store_snap = {
+            let mut guard = self.state.lock().await;
+            guard.tracked_procs.by_cgroup.remove(cgroup);
+            guard.tracked_procs.clone()
+        };
+        self.persist_tracked_store(&store_snap);
     }
 
     async fn push_log(&self, msg: impl Into<String>) {
@@ -337,6 +459,22 @@ pub async fn run_persistent_daemon(opts: ServiceOptions) -> Result<()> {
         bail!("/dev/net/tun does not exist; ensure the Linux `tun` kernel module is loaded");
     }
 
+    let tracked_path = tracked_procs_path_for_socket(&opts.socket_path);
+    let stranded = snapshot_cgroup_tracked_procs(DEFAULT_CGROUP, opts.allowed_uid);
+    if !stranded.is_empty() {
+        let mut store = load_tracked_procs(&tracked_path);
+        let entry = store
+            .by_cgroup
+            .entry(DEFAULT_CGROUP.to_string())
+            .or_default();
+        for tp in stranded {
+            if !entry.contains(&tp) {
+                entry.push(tp);
+            }
+        }
+        let _ = save_tracked_procs(&tracked_path, &store);
+    }
+
     if let Err(e) = cleanup_stale_network(
         DEFAULT_IFACE,
         DEFAULT_CGROUP,
@@ -349,12 +487,15 @@ pub async fn run_persistent_daemon(opts: ServiceOptions) -> Result<()> {
 
     let listener = bind_control_socket(&opts.socket_path, opts.allowed_uid, opts.allowed_gid)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mgr = Arc::new(ServiceManager::new(
-        opts.allowed_uid,
-        opts.allowed_gid,
-        shutdown_tx.clone(),
-        true,
-    ));
+    let mgr = Arc::new(
+        ServiceManager::new(
+            opts.allowed_uid,
+            opts.allowed_gid,
+            shutdown_tx.clone(),
+            true,
+        )
+        .with_tracked_procs_path(tracked_path),
+    );
 
     mgr.push_log(format!(
         "rusty-vpnclient persistent daemon listening on {} (allowed_uid={})",
@@ -666,6 +807,7 @@ async fn dispatch_service_request(
             }
             match cleanup_stale_network(&iface, &cgroup, table, fwmark, mgr.allowed_uid) {
                 Ok(()) => {
+                    mgr.clear_tracked_cgroup(&cgroup).await;
                     mgr.set_phase(ConnectionPhase::Idle).await;
                     IpcResponse::Ok
                 }
@@ -710,7 +852,10 @@ async fn dispatch_service_request(
                 }
             }
             match add_pid(&cgroup, cred.pid) {
-                Ok(()) => IpcResponse::Ok,
+                Ok(()) => {
+                    mgr.snapshot_and_remember_cgroup(&cgroup).await;
+                    IpcResponse::Ok
+                }
                 Err(e) => IpcResponse::Error {
                     message: format!("{e:#}"),
                 },
@@ -732,7 +877,12 @@ async fn dispatch_service_request(
                             .to_string(),
                 };
             }
-            attach_pid_checked(&cgroup, expected_ino, cred, pid, tree, mgr.allow_cgroup_ops)
+            let resp =
+                attach_pid_checked(&cgroup, expected_ino, cred, pid, tree, mgr.allow_cgroup_ops);
+            if matches!(resp, IpcResponse::Ok) {
+                mgr.snapshot_and_remember_cgroup(&cgroup).await;
+            }
+            resp
         }
         IpcRequest::AttachScope { scope_cgroup } => {
             let (cgroup, expected_ino, active) = {
@@ -750,21 +900,36 @@ async fn dispatch_service_request(
                             .to_string(),
                 };
             }
-            attach_scope_checked(
+            let resp = attach_scope_checked(
                 &cgroup,
                 expected_ino,
                 cred,
                 &scope_cgroup,
                 mgr.allow_cgroup_ops,
-            )
+            );
+            if matches!(resp, IpcResponse::Ok) {
+                mgr.snapshot_and_remember_cgroup(&cgroup).await;
+            }
+            resp
         }
         IpcRequest::Detach {
             pid,
             tree,
             target_cgroup,
         } => {
-            let cgroup = mgr.state.lock().await.active_cgroup.clone();
-            detach_pid_checked(
+            let (cgroup, active) = {
+                let guard = mgr.state.lock().await;
+                (
+                    guard.active_cgroup.clone(),
+                    is_cgroup_isolation_active(&guard.phase),
+                )
+            };
+            let detached_pids = if tree {
+                collect_process_tree(pid)
+            } else {
+                vec![pid_tgid(pid).unwrap_or(pid)]
+            };
+            let resp = detach_pid_checked(
                 &cgroup,
                 cred,
                 pid,
@@ -773,7 +938,15 @@ async fn dispatch_service_request(
                 mgr.fallback_cgroup.as_deref(),
                 mgr.allowed_uid,
                 mgr.allow_cgroup_ops,
-            )
+            );
+            if matches!(resp, IpcResponse::Ok) {
+                if active {
+                    mgr.snapshot_and_remember_cgroup(&cgroup).await;
+                } else {
+                    mgr.untrack_pids(&cgroup, &detached_pids).await;
+                }
+            }
+            resp
         }
         IpcRequest::Status => {
             let snap = mgr.snapshot().await;
@@ -827,6 +1000,17 @@ struct ManagedSessionConfig {
     reconnect_now: Arc<Notify>,
 }
 
+async fn teardown_guard_preserving_procs(
+    mgr: &ServiceManager,
+    cgroup: &str,
+    net_guard: &mut Option<NetGuard>,
+) {
+    if let Some(mut ng) = net_guard.take() {
+        mgr.snapshot_and_remember_cgroup(cgroup).await;
+        ng.teardown();
+    }
+}
+
 async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionConfig) {
     let host_header = if cfg.port == 443 {
         cfg.host.clone()
@@ -867,6 +1051,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
 
         let mut cookie_for_attempt = cfg.secrets.last_cookie.clone();
         let initial_otp = cfg.initial_otp.take();
+        let prefer_fallback = attempt == 1 && last_resolved_addr.is_some();
         let mut session_res = try_connect_once(
             &mgr,
             &cfg,
@@ -874,6 +1059,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
             cookie_for_attempt.clone(),
             initial_otp,
             last_resolved_addr,
+            prefer_fallback,
         )
         .await;
 
@@ -887,9 +1073,16 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 mgr.push_log("Cached session token expired; re-authenticating with credentials...")
                     .await;
                 cfg.secrets.last_cookie = None;
-                session_res =
-                    try_connect_once(&mgr, &cfg, &host_header, None, None, last_resolved_addr)
-                        .await;
+                session_res = try_connect_once(
+                    &mgr,
+                    &cfg,
+                    &host_header,
+                    None,
+                    None,
+                    last_resolved_addr,
+                    last_resolved_addr.is_some(),
+                )
+                .await;
             }
         }
 
@@ -907,9 +1100,8 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 mgr.push_log(format!("Connection error: {msg}")).await;
 
                 if let Some(fp) = extract_untrusted_cert_fingerprint(&msg) {
-                    if let Some(mut ng) = net_guard.take() {
-                        ng.teardown();
-                    }
+                    teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard)
+                        .await;
                     mgr.set_phase(ConnectionPhase::CertUntrusted {
                         profile_name: cfg.profile_name.clone(),
                         fingerprint: fp,
@@ -920,9 +1112,8 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 }
 
                 if !has_connected_once || !cfg.auto_reconnect || !is_retryable_connect_error(&msg) {
-                    if let Some(mut ng) = net_guard.take() {
-                        ng.teardown();
-                    }
+                    teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard)
+                        .await;
                     mgr.set_phase(ConnectionPhase::Error {
                         profile_name: cfg.profile_name.clone(),
                         message: msg,
@@ -977,6 +1168,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                         fwmark: cfg.profile.fwmark,
                         rule_prio: cfg.profile.rule_prio,
                         dns_capture: cfg.profile.dns_capture,
+                        dns_fallback_on_nxdomain: cfg.profile.dns_fallback_on_nxdomain,
                         route_all_host: cfg.profile.route_all_host,
                         split_tunnel: cfg.profile.split_tunnel,
                         extra_routes: cfg.profile.extra_routes.clone(),
@@ -1009,9 +1201,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 let msg = format!("Network setup failed: {e:#}");
                 mgr.push_log(msg.clone()).await;
                 session.logout().await;
-                if let Some(mut ng) = net_guard.take() {
-                    ng.teardown();
-                }
+                teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard).await;
                 mgr.state.lock().await.active_cgroup_ino = None;
                 mgr.set_phase(ConnectionPhase::Error {
                     profile_name: cfg.profile_name.clone(),
@@ -1021,6 +1211,15 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 return;
             }
         };
+
+        let reattached = mgr.reattach_remembered_procs(&cfg.profile.cgroup).await;
+        if reattached > 0 {
+            mgr.push_log(format!(
+                "Re-attached {reattached} previously isolated process(es) into /sys/fs/cgroup/{}",
+                cfg.profile.cgroup
+            ))
+            .await;
+        }
 
         has_connected_once = true;
         {
@@ -1073,7 +1272,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
             format!(", mapped=[{}]", canonical_mapped.join(", "))
         };
         mgr.push_log(format!(
-            "VPN active ({provider_label}): profile={}, iface={}, ip={} -> {}, mtu={}, mode=\"{}\", route_all_host={}, split_tunnel={}, dns_capture={}, cgroup={}, table={}, fwmark=0x{:x}, dns=[{}]{mapped_suffix}",
+            "VPN active ({provider_label}): profile={}, iface={}, ip={} -> {}, mtu={}, mode=\"{}\", route_all_host={}, split_tunnel={}, dns_capture={}, dns_fallback={}, cgroup={}, table={}, fwmark=0x{:x}, dns=[{}]{mapped_suffix}",
             cfg.profile_name,
             tun_ref.name(),
             tunnel_cfg.local_ip,
@@ -1083,6 +1282,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
             cfg.profile.route_all_host,
             cfg.profile.split_tunnel,
             cfg.profile.dns_capture,
+            cfg.profile.dns_fallback_on_nxdomain,
             cfg.profile.cgroup,
             cfg.profile.table,
             cfg.profile.fwmark,
@@ -1094,6 +1294,10 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
             .pump(tun_ref, Arc::clone(&cfg.metrics), &mut cfg.disconnect_rx)
             .await;
 
+        if let Some(ref ng) = net_guard {
+            ng.set_tunnel_ready(false);
+        }
+
         if *cfg.disconnect_rx.borrow() {
             break;
         }
@@ -1101,9 +1305,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         mgr.push_log(format!("Tunnel dropped: {drop_reason}")).await;
 
         if !cfg.auto_reconnect {
-            if let Some(mut ng) = net_guard.take() {
-                ng.teardown();
-            }
+            teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard).await;
             mgr.set_phase(ConnectionPhase::Error {
                 profile_name: cfg.profile_name.clone(),
                 message: drop_reason,
@@ -1128,9 +1330,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         }
     }
 
-    if let Some(mut ng) = net_guard.take() {
-        ng.teardown();
-    }
+    teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard).await;
     mgr.state.lock().await.active_cgroup_ino = None;
     drop(tun);
     mgr.set_phase(ConnectionPhase::Idle).await;
@@ -1145,6 +1345,7 @@ async fn try_connect_once(
     pre_cookie: Option<String>,
     initial_otp: Option<String>,
     fallback_addr: Option<SocketAddr>,
+    prefer_fallback_addr: bool,
 ) -> Result<VpnSession> {
     let mut supplied_otp = initial_otp;
     let mgr_c = Arc::clone(mgr);
@@ -1165,6 +1366,7 @@ async fn try_connect_once(
             wg_preshared_key: cfg.secrets.wg_preshared_key.clone(),
             bypass_mark: Some(bypass_fwmark(cfg.profile.fwmark)),
             fallback_addr,
+            prefer_fallback_addr,
         },
         move |chal: AuthChallenge| {
             let pre_otp = supplied_otp.take();

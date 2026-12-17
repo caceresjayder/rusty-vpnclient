@@ -1,6 +1,6 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -128,6 +128,154 @@ pub fn list_procs(name: &str) -> Result<Vec<ProcInfo>> {
         out.push(ProcInfo { pid, comm, cmdline });
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TrackedProc {
+    pub pid: u32,
+    pub start_ticks: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackedProcStore {
+    #[serde(default)]
+    pub by_cgroup: HashMap<String, Vec<TrackedProc>>,
+}
+
+/// Parses field 22 (`starttime`) from a `/proc/<pid>/stat` line, safely skipping
+/// `(comm)` even if `comm` contains spaces or parentheses.
+pub fn parse_stat_start_ticks(stat_content: &str) -> Option<u64> {
+    let rparen = stat_content.rfind(')')?;
+    let after = stat_content.get(rparen + 1..)?.trim_start();
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+pub fn pid_start_ticks(pid: u32) -> Result<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))
+        .with_context(|| format!("failed reading /proc/{pid}/stat"))?;
+    parse_stat_start_ticks(&stat)
+        .with_context(|| format!("failed parsing starttime from /proc/{pid}/stat"))
+}
+
+pub fn tracked_procs_path_for_socket(socket_path: &Path) -> PathBuf {
+    socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/run/rusty-vpnclient"))
+        .join("tracked-procs.json")
+}
+
+pub fn load_tracked_procs(path: &Path) -> TrackedProcStore {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<TrackedProcStore>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_tracked_procs(path: &Path, store: &TrackedProcStore) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating {}", parent.display()))?;
+    }
+    let json =
+        serde_json::to_string_pretty(store).context("failed serializing tracked process store")?;
+    let tmp = path.with_file_name(format!(".tracked-procs.tmp.{}", std::process::id()));
+    fs::write(&tmp, json).with_context(|| format!("failed writing {}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed setting 0600 permissions on {}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("failed renaming {} to {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+/// Captures `(pid, start_ticks)` for every strictly `allowed_uid`-owned process in `cgroup`.
+pub fn snapshot_cgroup_tracked_procs(cgroup: &str, allowed_uid: u32) -> Vec<TrackedProc> {
+    let Ok(pids) = list_pids(cgroup) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for pid in pids {
+        if !pid_is_strictly_owned_by(pid, allowed_uid).unwrap_or(false) {
+            continue;
+        }
+        if let Ok(start_ticks) = pid_start_ticks(pid) {
+            let entry = TrackedProc { pid, start_ticks };
+            if seen.insert(entry.clone()) {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+/// Keeps only remembered `(pid, start_ticks)` entries whose live process still exists,
+/// matches the recorded start time (preventing PID reuse collisions), and is strictly
+/// owned by `allowed_uid`.
+pub fn filter_surviving_tracked_procs(
+    tracked: &[TrackedProc],
+    allowed_uid: u32,
+) -> Vec<TrackedProc> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tp in tracked {
+        if !pid_is_strictly_owned_by(tp.pid, allowed_uid).unwrap_or(false) {
+            continue;
+        }
+        if pid_start_ticks(tp.pid).ok() == Some(tp.start_ticks) && seen.insert(tp.clone()) {
+            out.push(tp.clone());
+        }
+    }
+    out
+}
+
+/// Re-attaches surviving remembered processes (and their live child trees) into `cgroup`,
+/// returning `(newly_reattached_count, surviving_entries)`.
+pub fn reattach_tracked_procs(
+    cgroup: &str,
+    allowed_uid: u32,
+    tracked: &[TrackedProc],
+) -> (usize, Vec<TrackedProc>) {
+    let mut already_in: HashSet<u32> = list_pids(cgroup).unwrap_or_default().into_iter().collect();
+    let mut surviving_seen = HashSet::new();
+    let mut surviving = Vec::new();
+    let mut reattached = 0usize;
+
+    let mut push_surviving = |pid: u32| {
+        if let Ok(start_ticks) = pid_start_ticks(pid) {
+            let entry = TrackedProc { pid, start_ticks };
+            if surviving_seen.insert(entry.clone()) {
+                surviving.push(entry);
+            }
+        }
+    };
+
+    for &pid in &already_in {
+        if pid_is_strictly_owned_by(pid, allowed_uid).unwrap_or(false) {
+            push_surviving(pid);
+        }
+    }
+
+    for root in filter_surviving_tracked_procs(tracked, allowed_uid) {
+        let mut tree_seen = HashSet::new();
+        for p in collect_process_tree(root.pid) {
+            let tgid = pid_tgid(p).unwrap_or(p);
+            if !tree_seen.insert(tgid) {
+                continue;
+            }
+            if !pid_is_strictly_owned_by(tgid, allowed_uid).unwrap_or(false) {
+                continue;
+            }
+            if already_in.contains(&tgid) || add_pid(cgroup, tgid).is_ok() {
+                if already_in.insert(tgid) {
+                    reattached += 1;
+                }
+                push_surviving(tgid);
+            }
+        }
+    }
+
+    (reattached, surviving)
 }
 
 pub fn pid_uids(pid: u32) -> Result<PidUids> {
@@ -650,5 +798,69 @@ mod tests {
         assert_eq!(collected, vec![1234, 5678]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_tracked_procs_stat_parsing_filtering_and_store_roundtrip() {
+        let normal = "101 (bash) S 100 101 101 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 1 0";
+        assert_eq!(parse_stat_start_ticks(normal), Some(987654));
+
+        let tricky = "202 (Web Content (1)) S 100 202 202 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 123456789 1 1 0";
+        assert_eq!(parse_stat_start_ticks(tricky), Some(123456789));
+        assert_eq!(parse_stat_start_ticks("broken line"), None);
+
+        let me = std::process::id();
+        let my_uid = unsafe { libc::getuid() };
+        let st1 = pid_start_ticks(me).unwrap();
+        let st2 = pid_start_ticks(me).unwrap();
+        assert_eq!(st1, st2);
+
+        let entries = vec![
+            TrackedProc {
+                pid: me,
+                start_ticks: st1,
+            },
+            TrackedProc {
+                pid: me,
+                start_ticks: st1.wrapping_add(1),
+            },
+            TrackedProc {
+                pid: u32::MAX,
+                start_ticks: 1,
+            },
+        ];
+        assert_eq!(
+            filter_surviving_tracked_procs(&entries, my_uid),
+            vec![TrackedProc {
+                pid: me,
+                start_ticks: st1,
+            }]
+        );
+        assert!(filter_surviving_tracked_procs(&entries, my_uid.saturating_add(1)).is_empty());
+
+        let dir = std::env::temp_dir().join(format!("rvpn-tracked-store-test-{}", me));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("control.sock");
+        let path = tracked_procs_path_for_socket(&sock);
+        let mut store = TrackedProcStore::default();
+        store.by_cgroup.insert(
+            "rusty-vpnclient".into(),
+            vec![TrackedProc {
+                pid: me,
+                start_ticks: st1,
+            }],
+        );
+        save_tracked_procs(&path, &store).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded = load_tracked_procs(&path);
+        assert_eq!(
+            loaded.by_cgroup.get("rusty-vpnclient").unwrap(),
+            &vec![TrackedProc {
+                pid: me,
+                start_ticks: st1,
+            }]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -42,20 +42,14 @@ impl GlobalProtectSession {
         Fut: std::future::Future<Output = Result<String>>,
     {
         let mut active_host = ctx.host.clone();
-        let mut resolved_addr = match tls::resolve_gateway_addr(&active_host, ctx.port).await {
-            Ok(addr) => addr,
-            Err(dns_err) => {
-                if let Some(fb) = ctx.fallback_addr {
-                    warn!(
-                        "DNS lookup for {}:{} failed ({dns_err:#}); reusing cached GlobalProtect IP {fb}",
-                        active_host, ctx.port
-                    );
-                    fb
-                } else {
-                    return Err(dns_err);
-                }
-            }
-        };
+        let mut resolved_addr = tls::resolve_gateway_with_fallback(
+            &active_host,
+            ctx.port,
+            ctx.bypass_mark,
+            ctx.fallback_addr,
+            ctx.prefer_fallback_addr,
+        )
+        .await?;
         info!(
             "Resolved GlobalProtect {}:{} -> {resolved_addr}",
             active_host, ctx.port
@@ -139,7 +133,9 @@ impl GlobalProtectSession {
                     .next()
                     .context("GlobalProtect portal returned no external gateways")?;
                 active_host = gw;
-                resolved_addr = tls::resolve_gateway_addr(&active_host, ctx.port).await?;
+                resolved_addr =
+                    tls::resolve_gateway_addr_marked(&active_host, ctx.port, ctx.bypass_mark)
+                        .await?;
                 let gw_ep = HttpEndpoint {
                     tls_mode: &ctx.tls_mode,
                     resolved_addr,
@@ -305,6 +301,7 @@ impl GlobalProtectSession {
                 .map(|m| m.clamp(576, ctx.profile.mtu))
                 .unwrap_or(ctx.profile.mtu),
             dns_servers: gp_cfg.dns_servers,
+            dns_domains: gp_cfg.dns_suffix.iter().cloned().collect(),
             dns_suffix: gp_cfg.dns_suffix,
             split_routes: gp_cfg.split_routes,
             session_timeout_secs: None,

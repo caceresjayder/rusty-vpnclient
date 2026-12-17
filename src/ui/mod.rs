@@ -465,21 +465,23 @@ impl RustyVpnClientApp {
                 }
                 UiEvent::ProfileSaved {
                     name,
+                    profile,
                     has_secret,
                     has_wg_psk,
+                    secret_updated,
                     message,
                 } => {
-                    self.app_config
-                        .profiles
-                        .insert(name.clone(), self.draft.clone());
+                    self.app_config.profiles.insert(name.clone(), profile);
                     if self.set_as_default || self.app_config.default_profile.is_none() {
                         self.app_config.default_profile = Some(name.clone());
                     }
                     self.keyring_status.insert(name.clone(), has_secret);
                     self.wg_psk_status.insert(name, has_wg_psk);
-                    self.draft_password.clear();
-                    self.draft_wg_private_key.clear();
-                    self.draft_wg_preshared_key.clear();
+                    if secret_updated {
+                        self.draft_password.clear();
+                        self.draft_wg_private_key.clear();
+                        self.draft_wg_preshared_key.clear();
+                    }
                     let final_msg = if matches!(
                         self.conn_state,
                         ConnectionUiState::Connected(_)
@@ -771,6 +773,27 @@ impl RustyVpnClientApp {
         true
     }
 
+    fn auto_save_existing_profile_toggles(&mut self) {
+        if !self
+            .app_config
+            .profiles
+            .contains_key(&self.selected_profile)
+        {
+            return;
+        }
+        if self.apply_strings_to_draft().is_ok() {
+            self.sync_strings_from_draft();
+            self.controller.send(UiCommand::SaveProfile {
+                name: self.selected_profile.clone(),
+                profile: self.draft.clone(),
+                password_action: SecretAction::KeepExisting,
+                wg_private_key_action: SecretAction::KeepExisting,
+                wg_preshared_key_action: SecretAction::KeepExisting,
+                set_default: self.set_as_default,
+            });
+        }
+    }
+
     fn connect_current_profile(&mut self) {
         if let Err(msg) = self.apply_strings_to_draft() {
             self.notice = Some((true, msg));
@@ -781,24 +804,27 @@ impl RustyVpnClientApp {
         let has_new_secret = !self.draft_password.is_empty()
             || !self.draft_wg_private_key.is_empty()
             || !self.draft_wg_preshared_key.is_empty();
-        if has_new_secret && self.remember_secret {
+        let profile_changed =
+            self.app_config.profiles.get(&self.selected_profile) != Some(&self.draft);
+        if profile_changed || (has_new_secret && self.remember_secret) {
+            let save_secret = has_new_secret && self.remember_secret;
             self.controller.send(UiCommand::SaveProfile {
                 name: self.selected_profile.clone(),
                 profile: self.draft.clone(),
-                password_action: if self.draft_password.is_empty() {
-                    SecretAction::KeepExisting
-                } else {
+                password_action: if save_secret && !self.draft_password.is_empty() {
                     SecretAction::Save(self.draft_password.clone())
-                },
-                wg_private_key_action: if self.draft_wg_private_key.is_empty() {
-                    SecretAction::KeepExisting
                 } else {
+                    SecretAction::KeepExisting
+                },
+                wg_private_key_action: if save_secret && !self.draft_wg_private_key.is_empty() {
                     SecretAction::Save(self.draft_wg_private_key.trim().to_string())
-                },
-                wg_preshared_key_action: if self.draft_wg_preshared_key.is_empty() {
-                    SecretAction::KeepExisting
                 } else {
+                    SecretAction::KeepExisting
+                },
+                wg_preshared_key_action: if save_secret && !self.draft_wg_preshared_key.is_empty() {
                     SecretAction::Save(self.draft_wg_preshared_key.trim().to_string())
+                } else {
+                    SecretAction::KeepExisting
                 },
                 set_default: self.set_as_default,
             });
@@ -1244,10 +1270,15 @@ impl RustyVpnClientApp {
             ui.separator();
             ui.add_space(6.0);
             ui.strong("Reliability");
-            ui.checkbox(
-                &mut self.draft.auto_reconnect,
-                "Auto-reconnect if connection drops (keeps kill-switch active)",
-            );
+            if ui
+                .checkbox(
+                    &mut self.draft.auto_reconnect,
+                    "Auto-reconnect if connection drops (keeps kill-switch active)",
+                )
+                .changed()
+            {
+                self.auto_save_existing_profile_toggles();
+            }
 
             ui.add_space(10.0);
             ui.separator();
@@ -1255,16 +1286,23 @@ impl RustyVpnClientApp {
             ui.strong("Routing Scope");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut self.draft.route_all_host,
-                    false,
-                    "Selected apps only (per-app isolation + mapped subnets)",
-                );
-                ui.radio_value(
-                    &mut self.draft.route_all_host,
-                    true,
-                    "Entire PC (route all host traffic & DNS through VPN)",
-                );
+                if ui
+                    .radio_value(
+                        &mut self.draft.route_all_host,
+                        false,
+                        "Selected apps only (per-app isolation + mapped subnets)",
+                    )
+                    .changed()
+                    || ui
+                        .radio_value(
+                            &mut self.draft.route_all_host,
+                            true,
+                            "Entire PC (route all host traffic & DNS through VPN)",
+                        )
+                        .changed()
+                {
+                    self.auto_save_existing_profile_toggles();
+                }
             });
             ui.label(
                 egui::RichText::new(
@@ -1309,16 +1347,23 @@ impl RustyVpnClientApp {
                         .show(ui, |ui| {
                             ui.label("Tunnel Mode (isolated apps):");
                             ui.horizontal(|ui| {
-                                ui.radio_value(
-                                    &mut self.draft.split_tunnel,
-                                    false,
-                                    "Full-tunnel (all app traffic via VPN)",
-                                );
-                                ui.radio_value(
-                                    &mut self.draft.split_tunnel,
-                                    true,
-                                    "Split-tunnel (VPN subnets only)",
-                                );
+                                if ui
+                                    .radio_value(
+                                        &mut self.draft.split_tunnel,
+                                        false,
+                                        "Full-tunnel (all app traffic via VPN)",
+                                    )
+                                    .changed()
+                                    || ui
+                                        .radio_value(
+                                            &mut self.draft.split_tunnel,
+                                            true,
+                                            "Split-tunnel (VPN subnets only)",
+                                        )
+                                        .changed()
+                                {
+                                    self.auto_save_existing_profile_toggles();
+                                }
                             });
                             ui.end_row();
 
@@ -1331,6 +1376,7 @@ impl RustyVpnClientApp {
                             ui.end_row();
 
                             ui.label("DNS Capture:");
+                            let prev_dns_capture = self.draft.dns_capture;
                             egui::ComboBox::from_id_salt("dns_capture_combo")
                                 .selected_text(self.draft.dns_capture.to_string())
                                 .show_ui(ui, |ui| {
@@ -1350,6 +1396,24 @@ impl RustyVpnClientApp {
                                         "none",
                                     );
                                 });
+                            if self.draft.dns_capture != prev_dns_capture {
+                                self.auto_save_existing_profile_toggles();
+                            }
+                            ui.end_row();
+
+                            ui.label("Split-Horizon DNS:");
+                            if ui
+                                .checkbox(
+                                    &mut self.draft.dns_fallback_on_nxdomain,
+                                    "Fallback to public DNS (1.1.1.1 / 8.8.8.8) on VPN NXDOMAIN",
+                                )
+                                .on_hover_text(
+                                    "Fixes corporate split-horizon zones where internal VPN DNS lacks public subdomains (tries inside VPN tunnel first, then bypasses if blocked; skips .local/.internal/.lan/.ts.net)",
+                                )
+                                .changed()
+                            {
+                                self.auto_save_existing_profile_toggles();
+                            }
                             ui.end_row();
 
                             ui.label("IPv6 Leak Protection:");
@@ -1362,6 +1426,7 @@ impl RustyVpnClientApp {
                                 .changed()
                             {
                                 self.draft.allow_ipv6 = !block_v6;
+                                self.auto_save_existing_profile_toggles();
                             }
                             ui.end_row();
 
@@ -1442,6 +1507,21 @@ impl RustyVpnClientApp {
                     && self.save_current_profile()
                 {
                     self.connect_current_profile();
+                }
+                let has_unsaved = self
+                    .app_config
+                    .profiles
+                    .get(&self.selected_profile)
+                    .is_some_and(|saved| saved != &self.draft)
+                    || !self.draft_password.is_empty()
+                    || !self.draft_wg_private_key.is_empty()
+                    || !self.draft_wg_preshared_key.is_empty();
+                if has_unsaved {
+                    ui.label(
+                        egui::RichText::new("Unsaved changes")
+                            .small()
+                            .color(egui::Color32::from_rgb(251, 191, 36)),
+                    );
                 }
             });
         });
@@ -1605,10 +1685,15 @@ impl RustyVpnClientApp {
                 ui.end_row();
 
                 ui.label("");
-                ui.checkbox(
-                    &mut self.draft.insecure,
-                    "Allow insecure TLS (skip certificate check — not recommended)",
-                );
+                if ui
+                    .checkbox(
+                        &mut self.draft.insecure,
+                        "Allow insecure TLS (skip certificate check — not recommended)",
+                    )
+                    .changed()
+                {
+                    self.auto_save_existing_profile_toggles();
+                }
                 ui.end_row();
             });
     }

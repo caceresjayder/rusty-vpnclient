@@ -81,8 +81,27 @@ pub struct TunnelConfig {
     pub mtu: u16,
     pub dns_servers: Vec<Ipv4Addr>,
     pub dns_suffix: Option<String>,
+    pub dns_domains: Vec<String>,
     pub split_routes: Vec<SplitTunnelRoute>,
     pub session_timeout_secs: Option<u64>,
+}
+
+impl TunnelConfig {
+    /// Returns all unique corporate DNS domains (merging `dns_suffix` and `dns_domains`).
+    pub fn all_dns_domains(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in self.dns_suffix.iter().chain(self.dns_domains.iter()) {
+            let dom = raw.trim().trim_start_matches('.').trim_end_matches('.');
+            if !dom.is_empty()
+                && !out
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(dom))
+            {
+                out.push(dom.to_string());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +124,7 @@ pub struct ConnectContext {
     pub wg_preshared_key: Option<String>,
     pub bypass_mark: Option<u32>,
     pub fallback_addr: Option<SocketAddr>,
+    pub prefer_fallback_addr: bool,
 }
 
 pub enum VpnSession {
@@ -136,6 +156,7 @@ impl VpnSession {
                         requested_mtu: ctx.profile.mtu,
                         bypass_mark: ctx.bypass_mark,
                         fallback_addr: ctx.fallback_addr,
+                        prefer_fallback_addr: ctx.prefer_fallback_addr,
                     },
                     move |chal| {
                         let prompt = if !chal.chal_msg.is_empty() {
@@ -243,5 +264,32 @@ impl VpnSession {
             Self::GlobalProtect(s) => s.pump(tun, metrics, disconnect_rx).await,
             Self::F5(s) => s.pump(tun, metrics, disconnect_rx).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tunnel_config_all_dns_domains_deduplicates_case_insensitively() {
+        let cfg = TunnelConfig {
+            local_ip: Ipv4Addr::new(10, 0, 0, 2),
+            peer_ip: Ipv4Addr::new(10, 0, 0, 1),
+            mtu: 1354,
+            dns_servers: vec![Ipv4Addr::new(10, 0, 0, 10)],
+            dns_suffix: Some(".Corp.Internal.".into()),
+            dns_domains: vec![
+                "corp.internal".into(),
+                "dev.corp.internal".into(),
+                " ".into(),
+            ],
+            split_routes: vec![],
+            session_timeout_secs: None,
+        };
+        assert_eq!(
+            cfg.all_dns_domains(),
+            vec!["Corp.Internal", "dev.corp.internal"]
+        );
     }
 }

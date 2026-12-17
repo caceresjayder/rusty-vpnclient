@@ -142,6 +142,7 @@ pub fn parse_cstp_connect_headers(
             peer_ip,
             mtu,
             dns_servers,
+            dns_domains: dns_suffix.iter().cloned().collect(),
             dns_suffix,
             split_routes,
             session_timeout_secs: None,

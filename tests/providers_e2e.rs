@@ -146,6 +146,7 @@ async fn test_wireguard_e2e_noise_handshake_and_encrypted_echo() {
             wg_preshared_key: Some(b64.encode(psk)),
             bypass_mark: None,
             fallback_addr: None,
+            prefer_fallback_addr: false,
         },
         |_| async { unreachable!("WireGuard must not trigger OTP callback") },
     )
@@ -321,6 +322,7 @@ async fn test_anyconnect_e2e_xml_2fa_and_cstp_tunnel() {
             wg_preshared_key: None,
             bypass_mark: None,
             fallback_addr: None,
+            prefer_fallback_addr: false,
         },
         |chal| async move {
             assert!(chal.prompt.contains("OTP"));
@@ -483,6 +485,7 @@ async fn test_globalprotect_e2e_portal_2fa_jnlp_and_framing() {
             wg_preshared_key: None,
             bypass_mark: None,
             fallback_addr: None,
+            prefer_fallback_addr: false,
         },
         |chal| async move {
             assert_eq!(chal.prompt, "Enter GP Token");
@@ -637,6 +640,7 @@ async fn test_f5_e2e_login_xml_and_ppp_tunnel() {
             wg_preshared_key: None,
             bypass_mark: None,
             fallback_addr: None,
+            prefer_fallback_addr: false,
         },
         |_| async { panic!("unexpected 2FA") },
     )
