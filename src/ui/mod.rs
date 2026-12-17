@@ -206,6 +206,8 @@ struct RustyVpnClientApp {
     new_app_cmd: String,
     logs: VecDeque<String>,
     daemon_logs: Vec<String>,
+    last_raw_daemon_logs: Vec<String>,
+    cleared_daemon_logs_snapshot: Vec<String>,
     notice: Option<(bool, String)>,
 
     prev_tx_bytes: u64,
@@ -285,6 +287,8 @@ impl RustyVpnClientApp {
             new_app_cmd: String::new(),
             logs: VecDeque::with_capacity(500),
             daemon_logs: Vec::new(),
+            last_raw_daemon_logs: Vec::new(),
+            cleared_daemon_logs_snapshot: Vec::new(),
             notice: None,
             prev_tx_bytes: 0,
             prev_rx_bytes: 0,
@@ -463,6 +467,29 @@ impl RustyVpnClientApp {
                         self.sync_strings_from_draft();
                     }
                 }
+                UiEvent::ConfigReloaded(reloaded) => {
+                    let prev_saved = self
+                        .app_config
+                        .profiles
+                        .get(&self.selected_profile)
+                        .cloned();
+                    let was_clean = prev_saved.as_ref() == Some(&self.draft)
+                        && self.draft_password.is_empty()
+                        && self.draft_wg_private_key.is_empty()
+                        && self.draft_wg_preshared_key.is_empty();
+                    self.app_config = reloaded;
+                    if was_clean {
+                        if let Some(updated) = self
+                            .app_config
+                            .profiles
+                            .get(&self.selected_profile)
+                            .cloned()
+                        {
+                            self.draft = updated;
+                            self.sync_strings_from_draft();
+                        }
+                    }
+                }
                 UiEvent::ProfileSaved {
                     name,
                     profile,
@@ -554,7 +581,23 @@ impl RustyVpnClientApp {
                     self.reconnect_count = snap.reconnect_count;
                     self.active_procs = snap.procs;
                     if !snap.recent_logs.is_empty() {
-                        self.daemon_logs = snap.recent_logs;
+                        self.last_raw_daemon_logs = snap.recent_logs.clone();
+                        if self.cleared_daemon_logs_snapshot.is_empty() {
+                            self.daemon_logs = snap.recent_logs;
+                        } else {
+                            let cleared = &self.cleared_daemon_logs_snapshot;
+                            let recent = &snap.recent_logs;
+                            let max_k = cleared.len().min(recent.len());
+                            let matched_k = (1..=max_k)
+                                .rev()
+                                .find(|&k| cleared[cleared.len() - k..] == recent[..k]);
+                            if let Some(k) = matched_k {
+                                self.daemon_logs = recent[k..].to_vec();
+                            } else {
+                                self.cleared_daemon_logs_snapshot.clear();
+                                self.daemon_logs = snap.recent_logs;
+                            }
+                        }
                     }
 
                     if !matches!(snap.phase, ConnectionPhase::OtpRequired { .. }) {
@@ -1306,11 +1349,23 @@ impl RustyVpnClientApp {
             });
             ui.label(
                 egui::RichText::new(
-                    "In Entire PC mode, localhost and local LAN/Docker networks stay direct, and host routing / /etc/resolv.conf are restored automatically on disconnect.",
+                    "In Entire PC mode, localhost and local LAN/Docker networks stay direct, and host routing / DNS rules are restored automatically on disconnect.",
                 )
                 .small()
                 .weak(),
             );
+            if ui
+                .checkbox(
+                    &mut self.draft.bypass_tailscale,
+                    "Bypass Tailscale (keep 100.64.0.0/10, fd7a:115c:a1e0::/48 & *.ts.net MagicDNS direct)",
+                )
+                .on_hover_text(
+                    "When coexisting with Tailscale in Full-PC mode, keeps Tailscale peer traffic and MagicDNS direct unless the corporate VPN itself uses 100.64.0.0/10",
+                )
+                .changed()
+            {
+                self.auto_save_existing_profile_toggles();
+            }
 
             ui.add_space(10.0);
             ui.separator();
@@ -2165,6 +2220,11 @@ impl RustyVpnClientApp {
                     .num_columns(2)
                     .spacing([16.0, 4.0])
                     .show(ui, |ui| {
+                        if !s.profile_name.is_empty() {
+                            ui.label("Profile:");
+                            ui.label(&s.profile_name);
+                            ui.end_row();
+                        }
                         if !s.provider.is_empty() {
                             ui.label("Provider:");
                             ui.label(&s.provider);
@@ -2182,6 +2242,19 @@ impl RustyVpnClientApp {
                         ui.label("Mode:");
                         ui.label(&s.mode);
                         ui.end_row();
+                        if !s.dns_capture.is_empty() {
+                            ui.label("DNS Capture / IPv6:");
+                            ui.label(format!(
+                                "{}{}",
+                                s.dns_capture,
+                                if s.allow_ipv6 {
+                                    " (IPv6 bypass enabled)"
+                                } else {
+                                    " (IPv6 blocked)"
+                                }
+                            ));
+                            ui.end_row();
+                        }
                         if !s.mapped_cidrs.is_empty() {
                             ui.label("Mapped Subnets (All Apps):");
                             ui.label(s.mapped_cidrs.join(", "));
@@ -2385,6 +2458,7 @@ impl RustyVpnClientApp {
             ui.strong("Daemon Logs");
             if ui.small_button("Clear").clicked() {
                 self.logs.clear();
+                self.cleared_daemon_logs_snapshot = self.last_raw_daemon_logs.clone();
                 self.daemon_logs.clear();
             }
             if ui.small_button("Copy").clicked() {

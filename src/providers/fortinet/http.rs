@@ -9,8 +9,10 @@ use tokio_rustls::client::TlsStream;
 
 use crate::providers::fortinet::xml::{parse_vpn_xml, VpnXmlConfig};
 pub use crate::providers::http_util::percent_encode_form;
-use crate::providers::http_util::{build_cookie_header, send_http_request, HttpEndpoint};
-use crate::providers::tls::{connect_tls_addr_marked, TlsVerifyMode};
+use crate::providers::http_util::{
+    build_cookie_header, send_http_logout_request, send_http_request, HttpEndpoint,
+};
+use crate::providers::tls::{connect_tunnel_tls_addr_marked, TlsVerifyMode};
 
 const USER_AGENT: &str = "Mozilla/5.0 SV1";
 
@@ -333,7 +335,8 @@ pub async fn open_tunnel_stream(
     cookie: &str,
     bypass_mark: Option<u32>,
 ) -> Result<TlsStream<TcpStream>> {
-    let mut stream = connect_tls_addr_marked(resolved_addr, host, tls_mode, bypass_mark).await?;
+    let mut stream =
+        connect_tunnel_tls_addr_marked(resolved_addr, host, tls_mode, bypass_mark).await?;
     let req = format!(
         "GET /remote/sslvpn-tunnel HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -368,7 +371,7 @@ pub async fn logout(
         user_agent: USER_AGENT,
     };
     let cookie_hdr = format!("SVPNCOOKIE={cookie}");
-    let _ = send_http_request(
+    let _ = send_http_logout_request(
         &ep,
         "GET",
         "/remote/logout",
@@ -376,7 +379,6 @@ pub async fn logout(
         None,
         &[],
         None,
-        Duration::from_secs(5),
     )
     .await?;
     Ok(())

@@ -72,12 +72,12 @@ pub fn parse_f5_vpn_xml(xml: &str) -> Result<F5VpnConfig> {
                             {
                                 if let Some((ip_s, mask_s)) = token.split_once('/') {
                                     if let Ok(r) = SplitTunnelRoute::from_ip_mask(ip_s, mask_s) {
-                                        if !cfg.split_routes.contains(&r) {
+                                        if r.prefix > 0 && !cfg.split_routes.contains(&r) {
                                             cfg.split_routes.push(r);
                                         }
                                     }
                                 } else if let Ok(r) = SplitTunnelRoute::from_cidr_str(token) {
-                                    if !cfg.split_routes.contains(&r) {
+                                    if r.prefix > 0 && !cfg.split_routes.contains(&r) {
                                         cfg.split_routes.push(r);
                                     }
                                 }

@@ -5,7 +5,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const FORTI_MAGIC: u16 = 0x5050;
 pub const HEADER_LEN: usize = 6;
-pub const MAX_FRAME_PAYLOAD: usize = 4096;
+pub const MAX_FRAME_PAYLOAD: usize = 16384;
 
 #[derive(Debug, Error)]
 pub enum FrameError {

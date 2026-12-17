@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
-use crate::providers::tls::{connect_tls_addr_marked, TlsVerifyMode};
+use crate::providers::tls::{connect_tls_addr_with_timeouts, TlsVerifyMode};
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -144,8 +144,71 @@ pub async fn send_http_request(
     body: Option<&str>,
     read_timeout: Duration,
 ) -> Result<HttpResponse> {
-    let mut stream =
-        connect_tls_addr_marked(ep.resolved_addr, ep.host, ep.tls_mode, ep.bypass_mark).await?;
+    send_http_request_with_connect_timeout(
+        ep,
+        method,
+        path,
+        cookie_header,
+        content_type,
+        extra_headers,
+        body,
+        Duration::from_secs(15),
+        read_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_http_logout_request(
+    ep: &HttpEndpoint<'_>,
+    method: &str,
+    path: &str,
+    cookie_header: Option<&str>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<HttpResponse> {
+    let dur = Duration::from_secs(2);
+    tokio::time::timeout(
+        dur,
+        send_http_request_with_connect_timeout(
+            ep,
+            method,
+            path,
+            cookie_header,
+            content_type,
+            extra_headers,
+            body,
+            dur,
+            dur,
+        ),
+    )
+    .await
+    .context("VPN logout request timed out after 2s")?
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_http_request_with_connect_timeout(
+    ep: &HttpEndpoint<'_>,
+    method: &str,
+    path: &str,
+    cookie_header: Option<&str>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<HttpResponse> {
+    let mut stream = connect_tls_addr_with_timeouts(
+        ep.resolved_addr,
+        ep.host,
+        ep.tls_mode,
+        ep.bypass_mark,
+        connect_timeout,
+        connect_timeout,
+        false,
+    )
+    .await?;
 
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n",

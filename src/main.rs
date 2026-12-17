@@ -280,6 +280,14 @@ struct UpArgs {
     #[arg(long, conflicts_with = "dns_fallback_on_nxdomain")]
     no_dns_fallback_on_nxdomain: bool,
 
+    /// Keep Tailscale peers (100.64.0.0/10, fd7a:115c:a1e0::/48) & MagicDNS direct in Full-PC mode (default)
+    #[arg(long)]
+    bypass_tailscale: bool,
+
+    /// Do not exempt Tailscale traffic in Full-PC mode
+    #[arg(long, conflicts_with = "bypass_tailscale")]
+    no_bypass_tailscale: bool,
+
     /// Route the entire PC through the VPN instead of only selected apps
     #[arg(long)]
     all_traffic: bool,
@@ -790,6 +798,11 @@ async fn async_main(cli: Cli) -> Result<()> {
                 prof.dns_fallback_on_nxdomain = true;
             } else if args.no_dns_fallback_on_nxdomain {
                 prof.dns_fallback_on_nxdomain = false;
+            }
+            if args.bypass_tailscale {
+                prof.bypass_tailscale = true;
+            } else if args.no_bypass_tailscale {
+                prof.bypass_tailscale = false;
             }
             if args.all_traffic {
                 prof.route_all_host = true;

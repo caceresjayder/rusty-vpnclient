@@ -180,13 +180,16 @@ async fn test_wireguard_e2e_noise_handshake_and_encrypted_echo() {
     let mut rx_buf = vec![0u8; 65536];
     match wg.tunn.encapsulate(&dummy_ipv4, &mut out_buf) {
         TunnResult::WriteToNetwork(enc) => {
-            wg.udp.send(enc).await.unwrap();
+            wg.udp.send_to(enc, wg.resolved_addr).await.unwrap();
         }
         other => panic!("expected WriteToNetwork, got {other:?}"),
     }
 
     let echoed = loop {
-        let n = wg.udp.recv(&mut rx_buf).await.unwrap();
+        let (n, src) = wg.udp.recv_from(&mut rx_buf).await.unwrap();
+        if src != wg.resolved_addr {
+            continue;
+        }
         if let TunnResult::WriteToTunnelV4(pkt, _) =
             wg.tunn.decapsulate(None, &rx_buf[..n], &mut out_buf)
         {

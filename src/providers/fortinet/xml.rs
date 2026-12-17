@@ -181,7 +181,7 @@ fn handle_element_attrs(
 
 fn add_route_from_strs(ip_s: &str, mask_s: &str, cfg: &mut VpnXmlConfig) -> Result<()> {
     let route = SplitTunnelRoute::from_ip_mask(ip_s, mask_s)?;
-    if !cfg.split_routes.contains(&route) {
+    if route.prefix > 0 && !cfg.split_routes.contains(&route) {
         cfg.split_routes.push(route);
     }
     Ok(())

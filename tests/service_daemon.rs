@@ -131,6 +131,7 @@ async fn test_dns_forwarder_hot_config_update() {
         fwmark: None,
         fallback_on_nxdomain: false,
         fallback_bypass_mark: None,
+        tailscale_dns: None,
     })
     .await
     .unwrap();
@@ -144,10 +145,57 @@ async fn test_dns_forwarder_hot_config_update() {
             fwmark: None,
             fallback_on_nxdomain: false,
             fallback_bypass_mark: None,
+            tailscale_dns: None,
         })
         .await;
 
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn test_concurrent_disconnect_and_cancel_auth_serialize_to_idle() {
+    let dir =
+        std::env::temp_dir().join(format!("rusty-vpnclient-race-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("control.sock");
+
+    let my_uid = unsafe { libc::getuid() };
+    let my_gid = unsafe { libc::getgid() };
+    let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mgr = Arc::new(ServiceManager::new(
+        my_uid,
+        my_gid,
+        shutdown_tx.clone(),
+        false,
+    ));
+    let srv = tokio::spawn(run_service_ipc_loop(
+        listener,
+        Arc::clone(&mgr),
+        shutdown_rx,
+    ));
+
+    let (r1, r2, r3) = tokio::join!(
+        send_ipc_request(&sock_path, &IpcRequest::Disconnect),
+        send_ipc_request(&sock_path, &IpcRequest::CancelAuth),
+        send_ipc_request(&sock_path, &IpcRequest::DaemonState),
+    );
+    assert!(matches!(r1.unwrap(), IpcResponse::Ok));
+    assert!(matches!(r2.unwrap(), IpcResponse::Ok));
+    assert!(matches!(r3.unwrap(), IpcResponse::DaemonState(_)));
+
+    let final_state = send_ipc_request(&sock_path, &IpcRequest::DaemonState)
+        .await
+        .unwrap();
+    match final_state {
+        IpcResponse::DaemonState(snap) => assert_eq!(snap.phase, ConnectionPhase::Idle),
+        other => panic!("expected DaemonState, got {other:?}"),
+    }
+
+    let _ = send_ipc_request(&sock_path, &IpcRequest::Shutdown).await;
+    let _ = srv.await;
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -156,6 +204,18 @@ fn test_retry_policy_and_systemd_unit() {
         "FortiGate authentication rejected (ret=0): invalid credentials"
     ));
     assert!(is_retryable_connect_error("TCP connect timed out"));
+    assert!(is_retryable_connect_error(
+        "WireGuard UDP send error: Message too long (os error 90)"
+    ));
+    assert!(is_retryable_connect_error(
+        "GlobalProtect keepalive timed out (no gateway traffic for 35s)"
+    ));
+    assert!(is_retryable_connect_error(
+        "Host route to VPN gateway changed (now dev=surfshark_wg)"
+    ));
+    assert!(is_retryable_connect_error(
+        "FortiGate keepalive control queue saturated"
+    ));
     assert_eq!(reconnect_backoff_secs(1), 2);
     assert_eq!(reconnect_backoff_secs(5), 30);
 

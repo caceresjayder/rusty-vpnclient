@@ -32,6 +32,7 @@ pub struct DnsForwarderConfig {
     pub fwmark: Option<u32>,
     pub fallback_on_nxdomain: bool,
     pub fallback_bypass_mark: Option<u32>,
+    pub tailscale_dns: Option<Ipv4Addr>,
 }
 
 /// Normalizes VPN DNS upstream servers by filtering unspecified/loopback addresses,
@@ -60,6 +61,7 @@ struct DnsForwarderState {
     cfg: RwLock<Arc<DnsForwarderConfig>>,
     target_override: Option<Vec<SocketAddr>>,
     fallback_target_override: Option<Vec<SocketAddr>>,
+    tailscale_target_override: Option<SocketAddr>,
     tunnel_ready: AtomicBool,
     health: std::sync::Mutex<HashMap<SocketAddr, UpstreamHealth>>,
     vpn_fallback_cooldown: std::sync::Mutex<Option<Instant>>,
@@ -70,11 +72,13 @@ impl DnsForwarderState {
         cfg: DnsForwarderConfig,
         target_override: Option<Vec<SocketAddr>>,
         fallback_target_override: Option<Vec<SocketAddr>>,
+        tailscale_target_override: Option<SocketAddr>,
     ) -> Self {
         Self {
             cfg: RwLock::new(Arc::new(cfg)),
             target_override,
             fallback_target_override,
+            tailscale_target_override,
             tunnel_ready: AtomicBool::new(true),
             health: std::sync::Mutex::new(HashMap::new()),
             vpn_fallback_cooldown: std::sync::Mutex::new(None),
@@ -183,6 +187,10 @@ pub struct DnsForwarderHandle {
 }
 
 impl DnsForwarderHandle {
+    pub async fn current_config(&self) -> Arc<DnsForwarderConfig> {
+        Arc::clone(&*self.state.cfg.read().await)
+    }
+
     pub async fn update_config(&self, mut cfg: DnsForwarderConfig) {
         cfg.upstreams = effective_dns_upstreams(&cfg.upstreams);
         *self.state.cfg.write().await = Arc::new(cfg);
@@ -236,6 +244,7 @@ async fn start_dns_forwarder_with_overrides(
         cfg,
         target_override,
         fallback_target_override,
+        None,
     ));
     let udp_arc = Arc::new(udp_listener);
 
@@ -469,6 +478,12 @@ pub fn synthesize_servfail_reply(query: &[u8]) -> Vec<u8> {
     resp[4..6].copy_from_slice(&qdcount.to_be_bytes());
     resp[6..12].fill(0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
     resp
+}
+
+/// Returns `true` when `qname` is `ts.net` or a subdomain (`*.ts.net`).
+pub fn is_tailscale_domain(qname: &str) -> bool {
+    let normalized = qname.trim_end_matches('.').to_ascii_lowercase();
+    normalized == "ts.net" || (normalized.len() > 6 && normalized.ends_with(".ts.net"))
 }
 
 pub fn is_doh_canary_domain(qname: &str) -> bool {
@@ -740,6 +755,27 @@ async fn handle_dns_query_internal(
     let Some(q) = parse_first_question(query) else {
         return Ok(synthesize_servfail_reply(query));
     };
+
+    if let Some(ts_ip) = cfg.tailscale_dns {
+        if is_tailscale_domain(&q.qname) {
+            let target = state
+                .and_then(|st| st.tailscale_target_override)
+                .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(ts_ip, 53)));
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+            let res = if use_tcp {
+                forward_tcp(query, target, None, cfg.fallback_bypass_mark, deadline).await
+            } else {
+                forward_udp(query, target, None, cfg.fallback_bypass_mark, deadline).await
+            };
+            if let Ok(resp) = res {
+                return Ok(resp);
+            }
+            debug!(
+                "Tailscale MagicDNS forward failed for {}; continuing to VPN DNS",
+                q.qname
+            );
+        }
+    }
 
     if let Some(st) = state {
         if !st.is_tunnel_ready() {
@@ -1233,6 +1269,7 @@ mod tests {
             fwmark: None,
             fallback_on_nxdomain: false,
             fallback_bypass_mark: None,
+            tailscale_dns: None,
         };
         let handle = start_dns_forwarder(cfg.clone()).await.unwrap();
 
@@ -1383,6 +1420,7 @@ mod tests {
             fwmark: None,
             fallback_on_nxdomain: false,
             fallback_bypass_mark: None,
+            tailscale_dns: None,
         };
         let handle =
             start_dns_forwarder_with_overrides(cfg, Some(vec![dead_addr, live_addr]), None)
@@ -1544,6 +1582,7 @@ mod tests {
             fwmark: None,
             fallback_on_nxdomain: true,
             fallback_bypass_mark: None,
+            tailscale_dns: None,
         };
         let handle = start_dns_forwarder_with_overrides(
             cfg_on.clone(),
@@ -1613,5 +1652,60 @@ mod tests {
         vpn2_task.abort();
         pub_task.abort();
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_tailscale_magicdns_routing_bypasses_vpn_tunnel() {
+        assert!(is_tailscale_domain("laptop.tail123456.ts.net."));
+        assert!(is_tailscale_domain("TS.NET"));
+        assert!(!is_tailscale_domain("not-ts.net"));
+
+        let vpn_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let vpn_addr = vpn_sock.local_addr().unwrap();
+        let vpn_srv = Arc::clone(&vpn_sock);
+        let vpn_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = vpn_srv.recv_from(&mut buf).await {
+                if let Some(q) = parse_first_question(&buf[..n]) {
+                    let resp = build_rcode_reply(&buf[..n], q.question_end, 3);
+                    let _ = vpn_srv.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let ts_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let ts_addr = ts_sock.local_addr().unwrap();
+        let ts_srv = Arc::clone(&ts_sock);
+        let ts_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = ts_srv.recv_from(&mut buf).await {
+                if let Some(q) = parse_first_question(&buf[..n]) {
+                    let resp = build_a_answer(&buf[..n], q.question_end, [100, 64, 100, 115]);
+                    let _ = ts_srv.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let cfg = DnsForwarderConfig {
+            upstreams: vec![Ipv4Addr::new(10, 99, 0, 53)],
+            dns_suffix: None,
+            allow_ipv6: false,
+            bind_to_iface: None,
+            fwmark: None,
+            fallback_on_nxdomain: false,
+            fallback_bypass_mark: None,
+            tailscale_dns: Some(Ipv4Addr::new(100, 100, 100, 100)),
+        };
+        let state = DnsForwarderState::new(cfg.clone(), Some(vec![vpn_addr]), None, Some(ts_addr));
+        state.tunnel_ready.store(false, Ordering::SeqCst); // Even when VPN tunnel is momentarily down, *.ts.net still resolves!
+        let q = build_dns_query(0x7001, "box.tail123456.ts.net", 1);
+        let resp = handle_dns_query_internal(&q, &cfg, false, Some(&state), &[vpn_addr])
+            .await
+            .unwrap();
+        assert_eq!(resp[3] & 0x0f, 0);
+        assert_eq!(&resp[resp.len() - 4..], &[100, 64, 100, 115]);
+
+        vpn_task.abort();
+        ts_task.abort();
     }
 }

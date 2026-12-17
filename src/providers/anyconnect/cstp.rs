@@ -119,12 +119,12 @@ pub fn parse_cstp_connect_headers(
             let trimmed = v.trim();
             if let Some((ip_s, mask_s)) = trimmed.split_once('/') {
                 if let Ok(r) = SplitTunnelRoute::from_ip_mask(ip_s, mask_s) {
-                    if !split_routes.contains(&r) {
+                    if r.prefix > 0 && !split_routes.contains(&r) {
                         split_routes.push(r);
                     }
                 }
             } else if let Ok(r) = SplitTunnelRoute::from_cidr_str(trimmed) {
-                if !split_routes.contains(&r) {
+                if r.prefix > 0 && !split_routes.contains(&r) {
                     split_routes.push(r);
                 }
             }
@@ -133,7 +133,7 @@ pub fn parse_cstp_connect_headers(
 
     let dpd_secs = find_first("X-CSTP-DPD")
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s >= 5)
+        .map(|s| s.clamp(5, 30))
         .unwrap_or(20);
 
     Ok((
