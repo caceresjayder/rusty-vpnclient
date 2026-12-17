@@ -76,6 +76,41 @@ async fn test_persistent_ipc_daemon_lifecycle() {
         .unwrap();
     assert!(matches!(disc_resp, IpcResponse::Ok));
 
+    // JoinCgroup, Attach, AttachScope must fail closed when daemon is Idle, and ListProcs must be empty
+    let join_idle = send_ipc_request(&sock_path, &IpcRequest::JoinCgroup)
+        .await
+        .unwrap();
+    assert!(matches!(join_idle, IpcResponse::Error { .. }));
+
+    let attach_idle = send_ipc_request(
+        &sock_path,
+        &IpcRequest::Attach {
+            pid: std::process::id(),
+            tree: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(attach_idle, IpcResponse::Error { .. }));
+
+    let scope_idle = send_ipc_request(
+        &sock_path,
+        &IpcRequest::AttachScope {
+            scope_cgroup: "user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-1.scope".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(scope_idle, IpcResponse::Error { .. }));
+
+    let procs_idle = send_ipc_request(&sock_path, &IpcRequest::ListProcs)
+        .await
+        .unwrap();
+    match procs_idle {
+        IpcResponse::Procs { procs } => assert!(procs.is_empty()),
+        other => panic!("expected empty Procs when idle, got {other:?}"),
+    }
+
     // Shutdown daemon cleanly
     let shut_resp = send_ipc_request(&sock_path, &IpcRequest::Shutdown)
         .await

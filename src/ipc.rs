@@ -16,7 +16,8 @@ use tracing::{debug, warn};
 
 use crate::config::ProfileConfig;
 use crate::net::cgroup::{
-    add_pid, collect_process_tree, detach_pids, list_pids, list_procs, pid_owner_uid, ProcInfo,
+    add_pid, cgroup_inode, collect_process_tree, detach_pids_from, list_pids, list_procs,
+    list_scope_pids, pid_is_strictly_owned_by, pid_tgid, ProcInfo,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +53,9 @@ pub enum IpcRequest {
     Attach {
         pid: u32,
         tree: bool,
+    },
+    AttachScope {
+        scope_cgroup: String,
     },
     Detach {
         pid: u32,
@@ -202,6 +206,7 @@ pub struct IpcServerContext {
     pub profile_name: String,
     pub provider: String,
     pub cgroup: String,
+    pub cgroup_ino: Option<u64>,
     pub allowed_uid: u32,
     pub fallback_cgroup: Option<String>,
     pub gateway: String,
@@ -325,6 +330,7 @@ async fn handle_client(stream: UnixStream, ctx: IpcServerContext) -> Result<()> 
 
 pub fn attach_pid_checked(
     cgroup: &str,
+    expected_ino: Option<u64>,
     cred: PeerCred,
     pid: u32,
     tree: bool,
@@ -333,12 +339,32 @@ pub fn attach_pid_checked(
     if !allow_cgroup_ops {
         return IpcResponse::Ok;
     }
-    if cred.uid != 0 {
-        match pid_owner_uid(pid) {
-            Ok(owner) if owner != cred.uid => {
+    if let Some(want_ino) = expected_ino {
+        match cgroup_inode(cgroup) {
+            Ok(actual) if actual == want_ino => {}
+            Ok(actual) => {
                 return IpcResponse::Error {
                     message: format!(
-                        "permission denied: PID {pid} is owned by UID {owner}, not {}",
+                        "VPN cgroup /sys/fs/cgroup/{cgroup} inode changed ({actual} != {want_ino}); reconnect VPN"
+                    ),
+                };
+            }
+            Err(e) => {
+                return IpcResponse::Error {
+                    message: format!("{e:#}"),
+                };
+            }
+        }
+    }
+
+    let root_pid = pid_tgid(pid).unwrap_or(pid);
+    if cred.uid != 0 {
+        match pid_is_strictly_owned_by(root_pid, cred.uid) {
+            Ok(true) => {}
+            Ok(false) => {
+                return IpcResponse::Error {
+                    message: format!(
+                        "permission denied: PID {root_pid} is not solely owned by UID {}",
                         cred.uid
                     ),
                 };
@@ -348,41 +374,170 @@ pub fn attach_pid_checked(
                     message: format!("{e:#}"),
                 };
             }
-            _ => {}
         }
     }
-    let pids = if tree {
-        collect_process_tree(pid)
-    } else {
-        vec![pid]
-    };
+
     let mut moved = 0usize;
     let mut last_err = None;
-    for p in pids {
-        if cred.uid != 0 {
-            if let Ok(owner) = pid_owner_uid(p) {
-                if owner != cred.uid {
-                    continue;
-                }
+    let passes = if tree { 2 } else { 1 };
+    for _ in 0..passes {
+        let pids = if tree {
+            collect_process_tree(root_pid)
+        } else {
+            vec![root_pid]
+        };
+        for p in pids {
+            if cred.uid != 0 && !matches!(pid_is_strictly_owned_by(p, cred.uid), Ok(true)) {
+                continue;
+            }
+            match add_pid(cgroup, p) {
+                Ok(()) => moved += 1,
+                Err(e) => last_err = Some(e),
             }
         }
-        match add_pid(cgroup, p) {
-            Ok(()) => moved += 1,
-            Err(e) => last_err = Some(e),
-        }
     }
+
     if moved == 0 {
         IpcResponse::Error {
             message: last_err
                 .map(|e| format!("{e:#}"))
-                .unwrap_or_else(|| format!("failed attaching PID {pid}")),
+                .unwrap_or_else(|| format!("failed attaching PID {root_pid}")),
         }
     } else {
         IpcResponse::Ok
     }
 }
 
+/// Validates that `scope_cgroup` refers to a transient Snap, Flatpak, or desktop `app-*.scope`
+/// unit owned by `uid` (when non-root).
+pub fn validate_attachable_scope(scope_cgroup: &str, uid: u32) -> Result<String> {
+    let clean = scope_cgroup
+        .trim()
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if clean.is_empty()
+        || clean.contains("..")
+        || clean.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        bail!("invalid scope cgroup path '{scope_cgroup}'");
+    }
+    let basename = Path::new(clean)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let is_transient_app = basename.ends_with(".scope")
+        && (basename.starts_with("snap.") || basename.starts_with("app-"));
+    if !is_transient_app {
+        bail!("scope '{clean}' is not a Snap, Flatpak, or desktop app-*.scope transient unit");
+    }
+    if uid != 0 {
+        let expected_prefix = format!("user.slice/user-{uid}.slice/");
+        if !clean.starts_with(&expected_prefix) {
+            bail!("permission denied: scope '{clean}' is outside user-{uid}.slice");
+        }
+    }
+    Ok(clean.to_string())
+}
+
+pub fn attach_scope_checked(
+    cgroup: &str,
+    expected_ino: Option<u64>,
+    cred: PeerCred,
+    scope_cgroup: &str,
+    allow_cgroup_ops: bool,
+) -> IpcResponse {
+    if !allow_cgroup_ops {
+        return IpcResponse::Ok;
+    }
+    if let Some(want_ino) = expected_ino {
+        match cgroup_inode(cgroup) {
+            Ok(actual) if actual == want_ino => {}
+            Ok(actual) => {
+                return IpcResponse::Error {
+                    message: format!(
+                        "VPN cgroup /sys/fs/cgroup/{cgroup} inode changed ({actual} != {want_ino}); reconnect VPN"
+                    ),
+                };
+            }
+            Err(e) => {
+                return IpcResponse::Error {
+                    message: format!("{e:#}"),
+                };
+            }
+        }
+    }
+    let clean_scope = match validate_attachable_scope(scope_cgroup, cred.uid) {
+        Ok(s) => s,
+        Err(e) => {
+            return IpcResponse::Error {
+                message: format!("{e:#}"),
+            };
+        }
+    };
+    let pids = match list_scope_pids(&clean_scope) {
+        Ok(p) => p,
+        Err(e) => {
+            return IpcResponse::Error {
+                message: format!("{e:#}"),
+            };
+        }
+    };
+    if pids.is_empty() {
+        return IpcResponse::Ok;
+    }
+
+    let mut moved = 0usize;
+    let mut live_owned = 0usize;
+    let mut last_err = None;
+    for p in pids {
+        if cred.uid != 0 && !matches!(pid_is_strictly_owned_by(p, cred.uid), Ok(true)) {
+            continue;
+        }
+        live_owned += 1;
+        match add_pid(cgroup, p) {
+            Ok(()) => moved += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if live_owned > 0 && moved == 0 {
+        if let Some(err) = last_err {
+            return IpcResponse::Error {
+                message: format!("{err:#}"),
+            };
+        }
+    }
+    IpcResponse::Ok
+}
+
+fn sanitize_detach_target_for_peer<'a>(
+    target_cgroup: &'a str,
+    vpn_cgroup: &str,
+    peer_uid: u32,
+) -> Option<&'a str> {
+    let clean = target_cgroup
+        .trim()
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if clean.is_empty() || clean.contains("..") {
+        return None;
+    }
+    let vpn_clean = vpn_cgroup.trim().trim_start_matches('/');
+    if clean == vpn_clean || clean.starts_with(&format!("{vpn_clean}/")) {
+        return None;
+    }
+    if Path::new(clean).file_name().and_then(|s| s.to_str()) == Some("rusty-vpnclient-tray.service")
+    {
+        return None;
+    }
+    if peer_uid != 0 && !clean.starts_with(&format!("user.slice/user-{peer_uid}.slice/")) {
+        return None;
+    }
+    Some(clean)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn detach_pid_checked(
+    vpn_cgroup: &str,
     cred: PeerCred,
     pid: u32,
     tree: bool,
@@ -394,27 +549,46 @@ pub fn detach_pid_checked(
     if !allow_cgroup_ops {
         return IpcResponse::Ok;
     }
+    let root_pid = pid_tgid(pid).unwrap_or(pid);
     if cred.uid != 0 {
-        if let Ok(owner) = pid_owner_uid(pid) {
-            if owner != cred.uid {
+        match pid_is_strictly_owned_by(root_pid, cred.uid) {
+            Ok(true) => {}
+            Ok(false) => {
                 return IpcResponse::Error {
-                    message: format!("permission denied: PID {pid} is owned by UID {owner}"),
+                    message: format!(
+                        "permission denied: PID {root_pid} is not solely owned by UID {}",
+                        cred.uid
+                    ),
+                };
+            }
+            Err(e) => {
+                return IpcResponse::Error {
+                    message: format!("{e:#}"),
                 };
             }
         }
     }
-    let pids = if tree {
-        collect_process_tree(pid)
+    let raw_pids = if tree {
+        collect_process_tree(root_pid)
     } else {
-        vec![pid]
+        vec![root_pid]
     };
-    let preferred = if target_cgroup.trim().is_empty() {
-        fallback_cgroup
+    let pids: Vec<u32> = if cred.uid != 0 {
+        raw_pids
+            .into_iter()
+            .filter(|&p| matches!(pid_is_strictly_owned_by(p, cred.uid), Ok(true)))
+            .collect()
     } else {
-        Some(target_cgroup)
+        raw_pids
     };
-    match detach_pids(&pids, preferred, allowed_uid) {
-        Ok(()) => IpcResponse::Ok,
+    if pids.is_empty() {
+        return IpcResponse::Ok;
+    }
+
+    let preferred =
+        sanitize_detach_target_for_peer(target_cgroup, vpn_cgroup, cred.uid).or(fallback_cgroup);
+    match detach_pids_from(&pids, Some(vpn_cgroup), preferred, allowed_uid) {
+        Ok(_) => IpcResponse::Ok,
         Err(e) => IpcResponse::Error {
             message: format!("{e:#}"),
         },
@@ -451,14 +625,27 @@ fn dispatch_request(req: IpcRequest, cred: PeerCred, ctx: &IpcServerContext) -> 
                 },
             }
         }
-        IpcRequest::Attach { pid, tree } => {
-            attach_pid_checked(&ctx.cgroup, cred, pid, tree, ctx.allow_cgroup_ops)
-        }
+        IpcRequest::Attach { pid, tree } => attach_pid_checked(
+            &ctx.cgroup,
+            ctx.cgroup_ino,
+            cred,
+            pid,
+            tree,
+            ctx.allow_cgroup_ops,
+        ),
+        IpcRequest::AttachScope { scope_cgroup } => attach_scope_checked(
+            &ctx.cgroup,
+            ctx.cgroup_ino,
+            cred,
+            &scope_cgroup,
+            ctx.allow_cgroup_ops,
+        ),
         IpcRequest::Detach {
             pid,
             tree,
             target_cgroup,
         } => detach_pid_checked(
+            &ctx.cgroup,
             cred,
             pid,
             tree,
@@ -571,6 +758,7 @@ mod tests {
             profile_name: "work".into(),
             provider: "FortiGate".into(),
             cgroup: "rusty-vpnclient".into(),
+            cgroup_ino: None,
             allowed_uid: my_uid,
             fallback_cgroup: None,
             gateway: "vpn.test:443".into(),
@@ -640,6 +828,7 @@ mod tests {
             profile_name: "work".into(),
             provider: "FortiGate".into(),
             cgroup: "rusty-vpnclient".into(),
+            cgroup_ino: None,
             allowed_uid: my_uid.wrapping_add(1), // different UID
             fallback_cgroup: None,
             gateway: "vpn.test:443".into(),
@@ -694,5 +883,89 @@ mod tests {
             }
             other => panic!("expected Procs, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_attach_scope_validation_and_request_roundtrip() {
+        let req = IpcRequest::AttachScope {
+            scope_cgroup: "user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-123.scope".into(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let parsed: IpcRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed, IpcRequest::AttachScope { .. }));
+
+        assert!(validate_attachable_scope(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-123.scope",
+            1000
+        )
+        .is_ok());
+        assert!(validate_attachable_scope(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-456.scope",
+            1000
+        )
+        .is_ok());
+        assert!(validate_attachable_scope(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-com.google.Chrome-677702.scope",
+            1000
+        )
+        .is_ok());
+        assert!(validate_attachable_scope(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-com.google.Chrome-677702.scope",
+            1001
+        )
+        .is_err());
+
+        assert!(validate_attachable_scope("system.slice/foo.scope", 1000).is_err());
+        assert!(
+            validate_attachable_scope("user.slice/user-1000.slice/session-2.scope", 1000).is_err()
+        );
+        assert!(validate_attachable_scope(
+            "user.slice/user-1000.slice/user@1000.service/init.scope",
+            1000
+        )
+        .is_err());
+        assert!(
+            validate_attachable_scope("user.slice/user-0.slice/snap.foo.bar.scope", 1000).is_err()
+        );
+        assert!(validate_attachable_scope(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/rusty-vpnclient-tray.service",
+            1000
+        )
+        .is_err());
+        assert!(validate_attachable_scope(
+            "user.slice/user-1000.slice/../snap.firefox.firefox-1.scope",
+            1000
+        )
+        .is_err());
+
+        // Detach target sanitizer rejects VPN cgroup, tray service, and foreign UID slices
+        assert_eq!(
+            sanitize_detach_target_for_peer(
+                "/user.slice/user-1000.slice/session-3.scope",
+                "rusty-vpnclient",
+                1000
+            ),
+            Some("user.slice/user-1000.slice/session-3.scope")
+        );
+        assert_eq!(
+            sanitize_detach_target_for_peer("rusty-vpnclient", "rusty-vpnclient", 1000),
+            None
+        );
+        assert_eq!(
+            sanitize_detach_target_for_peer(
+                "user.slice/user-1000.slice/user@1000.service/app.slice/rusty-vpnclient-tray.service",
+                "rusty-vpnclient",
+                1000
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_detach_target_for_peer(
+                "user.slice/user-0.slice/session-1.scope",
+                "rusty-vpnclient",
+                1000
+            ),
+            None
+        );
     }
 }

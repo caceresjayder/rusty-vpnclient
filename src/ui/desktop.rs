@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::process::CommandExt;
@@ -9,6 +10,7 @@ use anyhow::{Context, Result};
 
 use crate::config::invoking_user_identity;
 use crate::net::cgroup::pid_owner_uid;
+use crate::ui::apps::current_exe_sanitized;
 
 const SVG_ICON: &str = include_str!("../../assets/logo.svg");
 
@@ -73,6 +75,7 @@ pub fn render_desktop_entry(exe_path: &Path) -> String {
          Exec={quoted_exec}\n\
          Icon=rusty-vpnclient\n\
          Terminal=false\n\
+         StartupNotify=true\n\
          Categories=Network;System;\n\
          StartupWMClass=rusty-vpnclient\n"
     )
@@ -102,9 +105,8 @@ pub fn install_desktop_entry_for(
 pub fn install_desktop_entry() -> Result<(PathBuf, PathBuf)> {
     let (uid, gid, user_home) = invoking_user_identity();
     let home = user_home.context("could not resolve user home directory")?;
-    let exe = std::env::current_exe().context("failed finding rusty-vpnclient executable path")?;
-    let canonical_exe = fs::canonicalize(&exe).unwrap_or(exe);
-    install_desktop_entry_for(&home, uid, gid, &canonical_exe)
+    let exe = current_exe_sanitized()?;
+    install_desktop_entry_for(&home, uid, gid, &exe)
 }
 
 pub fn uninstall_desktop_entry_for(home: &Path) -> Result<bool> {
@@ -120,14 +122,40 @@ pub fn uninstall_desktop_entry_for(home: &Path) -> Result<bool> {
     Ok(removed)
 }
 
+const SYSTEM_TRAY_AUTOSTART: &str = "/etc/xdg/autostart/rusty-vpnclient-tray.desktop";
+
 pub fn tray_autostart_path() -> Result<PathBuf> {
     let (_, _, user_home) = invoking_user_identity();
     let home = user_home.context("could not resolve user home directory")?;
     Ok(home.join(".config/autostart/rusty-vpnclient-tray.desktop"))
 }
 
+fn autostart_file_is_hidden(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|raw| {
+            raw.lines().any(|l| {
+                let t = l.trim();
+                t.eq_ignore_ascii_case("Hidden=true")
+                    || t.eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false")
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub fn is_tray_autostart_enabled_in(home: &Path, system_autostart_exists: bool) -> bool {
+    let user_path = home.join(".config/autostart/rusty-vpnclient-tray.desktop");
+    if user_path.exists() {
+        return !autostart_file_is_hidden(&user_path);
+    }
+    system_autostart_exists
+}
+
 pub fn is_tray_autostart_enabled() -> bool {
-    tray_autostart_path().map(|p| p.exists()).unwrap_or(false)
+    let (_, _, user_home) = invoking_user_identity();
+    let Some(home) = user_home else {
+        return false;
+    };
+    is_tray_autostart_enabled_in(&home, Path::new(SYSTEM_TRAY_AUTOSTART).exists())
 }
 
 pub fn render_tray_autostart_entry(exe_path: &Path) -> String {
@@ -140,6 +168,7 @@ pub fn render_tray_autostart_entry(exe_path: &Path) -> String {
          Exec={quoted_exec}\n\
          Icon=rusty-vpnclient\n\
          Terminal=false\n\
+         Hidden=false\n\
          X-GNOME-Autostart-enabled=true\n\
          X-GNOME-Autostart-Delay=2\n"
     )
@@ -162,13 +191,27 @@ pub fn install_tray_autostart_for(
 pub fn install_tray_autostart() -> Result<PathBuf> {
     let (uid, gid, user_home) = invoking_user_identity();
     let home = user_home.context("could not resolve user home directory")?;
-    let exe = std::env::current_exe().context("failed finding rusty-vpnclient executable path")?;
-    let canonical_exe = fs::canonicalize(&exe).unwrap_or(exe);
-    install_tray_autostart_for(&home, uid, gid, &canonical_exe)
+    let exe = current_exe_sanitized()?;
+    install_tray_autostart_for(&home, uid, gid, &exe)
 }
 
-pub fn uninstall_tray_autostart_for(home: &Path) -> Result<bool> {
+pub fn uninstall_tray_autostart_in(
+    home: &Path,
+    uid: u32,
+    gid: u32,
+    system_autostart_exists: bool,
+) -> Result<bool> {
     let autostart_path = home.join(".config/autostart/rusty-vpnclient-tray.desktop");
+    if system_autostart_exists {
+        if autostart_path.exists() && autostart_file_is_hidden(&autostart_path) {
+            return Ok(false);
+        }
+        let autostart_dir = home.join(".config/autostart");
+        create_dir_all_owned(&autostart_dir, home, uid, gid)?;
+        let content = "[Desktop Entry]\nType=Application\nName=Rusty VPNClient Tray\nHidden=true\nX-GNOME-Autostart-enabled=false\n";
+        write_file_owned(&autostart_path, content, uid, gid)?;
+        return Ok(true);
+    }
     if autostart_path.exists() {
         fs::remove_file(&autostart_path).with_context(|| {
             format!(
@@ -182,10 +225,15 @@ pub fn uninstall_tray_autostart_for(home: &Path) -> Result<bool> {
     }
 }
 
+pub fn uninstall_tray_autostart_for(home: &Path) -> Result<bool> {
+    let (uid, gid, _) = invoking_user_identity();
+    uninstall_tray_autostart_in(home, uid, gid, Path::new(SYSTEM_TRAY_AUTOSTART).exists())
+}
+
 pub fn uninstall_tray_autostart() -> Result<bool> {
-    let (_, _, user_home) = invoking_user_identity();
+    let (uid, gid, user_home) = invoking_user_identity();
     let home = user_home.context("could not resolve user home directory")?;
-    uninstall_tray_autostart_for(&home)
+    uninstall_tray_autostart_in(&home, uid, gid, Path::new(SYSTEM_TRAY_AUTOSTART).exists())
 }
 
 fn run_as_user_cmd(program: &str, uid: u32, gid: u32, home: &Path) -> Command {
@@ -202,8 +250,150 @@ fn run_as_user_cmd(program: &str, uid: u32, gid: u32, home: &Path) -> Command {
     cmd
 }
 
-fn find_user_tray_pids(uid: u32) -> Vec<u32> {
-    let my_pid = std::process::id();
+/// Extracts the `rusty-vpnclient` subcommand from `/proc/<pid>/cmdline` argv tokens,
+/// ignoring global flags (`--config`, `--profile`, `--socket`, `--verbose`) and stopping before `--`.
+pub fn rusty_subcommand(args: &[String]) -> Option<&str> {
+    let arg0 = args.first()?;
+    let is_bin = Path::new(arg0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n == "rusty-vpnclient")
+        .unwrap_or(false);
+    if !is_bin {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            return None;
+        }
+        if matches!(a.as_str(), "--config" | "-p" | "--profile" | "--socket") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--config=")
+            || a.starts_with("--profile=")
+            || a.starts_with("-p=")
+            || a.starts_with("--socket=")
+            || a == "-v"
+            || a == "--verbose"
+        {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a.as_str());
+    }
+    None
+}
+
+/// Returns true when `args` represents `rusty-vpnclient tray`.
+pub fn is_tray_cmdline(args: &[String]) -> bool {
+    rusty_subcommand(args) == Some("tray")
+}
+
+/// Returns true when `args` represents `rusty-vpnclient ui`.
+pub fn is_ui_cmdline(args: &[String]) -> bool {
+    rusty_subcommand(args) == Some("ui")
+}
+
+/// Returns true when `args` represents `rusty-vpnclient daemon` or `rusty-vpnclient up`.
+pub fn is_daemon_cmdline(args: &[String]) -> bool {
+    matches!(rusty_subcommand(args), Some("daemon" | "up"))
+}
+
+fn proc_stat_state_and_ppid(pid: u32) -> Option<(char, u32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let after = stat[rparen + 1..].trim_start();
+    let mut fields = after.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    Some((state, ppid))
+}
+
+/// Returns `pid` and its ancestor PIDs up to PID 1 so installers invoked from the UI never kill
+/// themselves or their parent process chain.
+pub fn ancestor_pids(pid: u32) -> HashSet<u32> {
+    let mut ancestors = HashSet::new();
+    let mut cur = pid;
+    for _ in 0..64 {
+        if cur == 0 || !ancestors.insert(cur) {
+            break;
+        }
+        match proc_stat_state_and_ppid(cur) {
+            Some((_, ppid)) if ppid > 0 && ppid != cur => {
+                cur = ppid;
+            }
+            _ => break,
+        }
+    }
+    ancestors
+}
+
+fn is_pid_alive_non_zombie(pid: u32) -> bool {
+    match proc_stat_state_and_ppid(pid) {
+        Some((state, _)) => !matches!(state, 'Z' | 'X'),
+        None => false,
+    }
+}
+
+/// Gracefully terminates `pids` with `SIGTERM`, waits up to `grace`, and sends `SIGKILL` to any
+/// stragglers still alive. Returns how many live processes were signaled.
+pub fn terminate_pids_gracefully(pids: &[u32], grace: Duration) -> usize {
+    let alive: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|&pid| is_pid_alive_non_zombie(pid))
+        .collect();
+    if alive.is_empty() {
+        return 0;
+    }
+
+    for &pid in &alive {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if alive.iter().all(|&pid| !is_pid_alive_non_zombie(pid)) {
+            return alive.len();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut sent_kill = false;
+    for &pid in &alive {
+        if is_pid_alive_non_zombie(pid) {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            sent_kill = true;
+        }
+    }
+    if sent_kill {
+        let kill_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < kill_deadline {
+            if alive.iter().all(|&pid| !is_pid_alive_non_zombie(pid)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    alive.len()
+}
+
+/// Finds running `rusty-vpnclient` PIDs matching `matcher` (excluding the current process and its
+/// ancestors), optionally restricted to processes owned by `uid_filter`.
+pub fn find_rusty_pids(uid_filter: Option<u32>, matcher: fn(&[String]) -> bool) -> Vec<u32> {
+    let excluded = ancestor_pids(std::process::id());
     let mut pids = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return pids;
@@ -215,11 +405,13 @@ fn find_user_tray_pids(uid: u32) -> Vec<u32> {
         let Ok(pid) = pid_s.parse::<u32>() else {
             continue;
         };
-        if pid == my_pid {
+        if excluded.contains(&pid) {
             continue;
         }
-        if pid_owner_uid(pid).ok() != Some(uid) {
-            continue;
+        if let Some(uid) = uid_filter {
+            if pid_owner_uid(pid).ok() != Some(uid) {
+                continue;
+            }
         }
         let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
             continue;
@@ -229,15 +421,7 @@ fn find_user_tray_pids(uid: u32) -> Vec<u32> {
             .filter(|s| !s.is_empty())
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect();
-        let Some(arg0) = args.first() else {
-            continue;
-        };
-        let is_tray_bin = Path::new(arg0)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n == "rusty-vpnclient")
-            .unwrap_or(false);
-        if is_tray_bin && args.iter().skip(1).any(|a| a == "tray") {
+        if matcher(&args) {
             pids.push(pid);
         }
     }
@@ -256,24 +440,14 @@ pub fn stop_user_tray_session(uid: u32, gid: u32, home: &Path) {
             .output();
     }
 
-    let pids = find_user_tray_pids(uid);
-    for pid in &pids {
-        unsafe {
-            libc::kill(*pid as libc::pid_t, libc::SIGTERM);
-        }
-    }
-    if !pids.is_empty() {
-        let deadline = Instant::now() + Duration::from_millis(1000);
-        while Instant::now() < deadline {
-            if pids
-                .iter()
-                .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
+    let pids = find_rusty_pids(Some(uid), is_tray_cmdline);
+    let _ = terminate_pids_gracefully(&pids, Duration::from_millis(1500));
+}
+
+/// Closes any running `rusty-vpnclient ui` window owned by `uid`.
+pub fn stop_user_ui_sessions(uid: u32) -> usize {
+    let pids = find_rusty_pids(Some(uid), is_ui_cmdline);
+    terminate_pids_gracefully(&pids, Duration::from_millis(1500))
 }
 
 /// Best-effort starts or restarts `rusty-vpnclient tray` inside the user's active graphical session
@@ -292,6 +466,7 @@ pub fn restart_user_tray_session(exe_path: &Path, uid: u32, gid: u32, home: &Pat
             "--user",
             "--unit=rusty-vpnclient-tray",
             "--collect",
+            "--property=KillMode=process",
             "--description=Rusty VPNClient GNOME top-bar widget",
             "--",
             &exe_str,
@@ -312,6 +487,7 @@ mod tests {
         assert!(ui_plain.contains("Name=Rusty VPNClient\n"));
         assert!(ui_plain.contains("Exec=/usr/local/bin/rusty-vpnclient ui\n"));
         assert!(ui_plain.contains("Icon=rusty-vpnclient\n"));
+        assert!(ui_plain.contains("StartupNotify=true\n"));
 
         let ui_spaces = render_desktop_entry(Path::new("/opt/my tools/rusty-vpnclient"));
         assert!(ui_spaces.contains("Exec=\"/opt/my tools/rusty-vpnclient\" ui\n"));
@@ -361,6 +537,96 @@ mod tests {
         assert!(!icon_path.exists());
         assert!(!uninstall_desktop_entry_for(&home).unwrap());
 
+        // System /etc/xdg/autostart override uses Hidden=true
+        assert!(is_tray_autostart_enabled_in(&home, true));
+        assert!(uninstall_tray_autostart_in(&home, uid, gid, true).unwrap());
+        assert!(!is_tray_autostart_enabled_in(&home, true));
+        assert!(!uninstall_tray_autostart_in(&home, uid, gid, true).unwrap());
+
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_is_tray_cmdline_exact_subcommand() {
+        assert_eq!(
+            rusty_subcommand(&["/usr/local/bin/rusty-vpnclient".into(), "ui".into()]),
+            Some("ui")
+        );
+        assert!(is_tray_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "tray".into()
+        ]));
+        assert!(is_tray_cmdline(&[
+            "rusty-vpnclient".into(),
+            "--config".into(),
+            "/tmp/cfg.toml".into(),
+            "-v".into(),
+            "tray".into()
+        ]));
+        assert!(is_ui_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "--config".into(),
+            "/home/user/.config/rusty-vpnclient/config.toml".into(),
+            "ui".into()
+        ]));
+        assert!(!is_tray_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "--profile".into(),
+            "tray".into(),
+            "ui".into()
+        ]));
+        assert!(is_ui_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "--profile".into(),
+            "ui".into(),
+            "ui".into()
+        ]));
+        assert!(!is_ui_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "--profile".into(),
+            "ui".into(),
+            "tray".into()
+        ]));
+        assert!(!is_tray_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "run".into(),
+            "--".into(),
+            "echo".into(),
+            "tray".into()
+        ]));
+        assert!(!is_ui_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "run".into(),
+            "--".into(),
+            "echo".into(),
+            "ui".into()
+        ]));
+        assert!(is_daemon_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "daemon".into(),
+            "--allowed-uid".into(),
+            "1000".into()
+        ]));
+        assert!(is_daemon_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "up".into(),
+            "--host".into(),
+            "vpn.example.com:443".into()
+        ]));
+        assert!(!is_daemon_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "status".into()
+        ]));
+    }
+
+    #[test]
+    fn test_ancestor_pids_includes_self_and_parent() {
+        let me = std::process::id();
+        let ancestors = ancestor_pids(me);
+        assert!(ancestors.contains(&me));
+        let ppid = unsafe { libc::getppid() };
+        if ppid > 0 {
+            assert!(ancestors.contains(&(ppid as u32)));
+        }
     }
 }

@@ -8,8 +8,9 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{invoking_user_identity, user_home_for_uid};
 use crate::ui::desktop::{
-    install_desktop_entry_for, install_tray_autostart_for, restart_user_tray_session,
-    stop_user_tray_session, uninstall_desktop_entry_for, uninstall_tray_autostart_for,
+    find_rusty_pids, install_desktop_entry_for, install_tray_autostart_for, is_daemon_cmdline,
+    restart_user_tray_session, stop_user_tray_session, stop_user_ui_sessions,
+    terminate_pids_gracefully, uninstall_desktop_entry_for, uninstall_tray_autostart_for,
 };
 
 pub const DEFAULT_INSTALL_BIN: &str = "/usr/local/bin/rusty-vpnclient";
@@ -25,6 +26,17 @@ pub struct FullInstallReport {
     pub icon_path: PathBuf,
     pub tray_autostart: PathBuf,
     pub tray_started: bool,
+    pub stopped_ui_count: usize,
+}
+
+/// Stops `rusty-vpnclient.service` (if installed) and terminates any running standalone
+/// `rusty-vpnclient daemon` / `rusty-vpnclient up` processes before binary replacement or uninstall.
+pub fn stop_running_daemon() -> usize {
+    let _ = Command::new("systemctl")
+        .args(["stop", SYSTEMD_UNIT_NAME])
+        .output();
+    let pids = find_rusty_pids(None, is_daemon_cmdline);
+    terminate_pids_gracefully(&pids, Duration::from_secs(5))
 }
 
 pub fn render_systemd_unit(
@@ -83,6 +95,8 @@ pub fn install_daemon(
         bail!("`rusty-vpnclient install-daemon` requires root privileges (use `sudo rusty-vpnclient install-daemon`)");
     }
 
+    stop_running_daemon();
+
     if copy_binary {
         let current =
             std::env::current_exe().context("failed locating current rusty-vpnclient binary")?;
@@ -121,10 +135,6 @@ pub fn install_daemon(
         .with_context(|| format!("failed setting 0644 permissions on {SYSTEMD_UNIT_PATH}"))?;
 
     run_systemctl(&["daemon-reload"])?;
-    // Restart if already running with older binary/unit, then ensure enabled & started
-    let _ = Command::new("systemctl")
-        .args(["stop", SYSTEMD_UNIT_NAME])
-        .output();
     run_systemctl(&["enable", "--now", SYSTEMD_UNIT_NAME])?;
 
     let sock = Path::new(socket_path);
@@ -150,6 +160,7 @@ pub fn uninstall_daemon() -> Result<()> {
     let _ = Command::new("systemctl")
         .args(["disable", "--now", SYSTEMD_UNIT_NAME])
         .output();
+    stop_running_daemon();
 
     if Path::new(SYSTEMD_UNIT_PATH).exists() {
         fs::remove_file(SYSTEMD_UNIT_PATH)
@@ -173,6 +184,15 @@ pub fn install_all(
         bail!("`rusty-vpnclient install` requires root privileges (use `sudo rusty-vpnclient install`)");
     }
 
+    let home = user_home_for_uid(allowed_uid)
+        .or_else(|| invoking_user_identity().2)
+        .context("could not resolve target user's home directory")?;
+
+    // Stop any older running tray, GUI windows, and daemon before replacing files or starting services.
+    stop_user_tray_session(allowed_uid, allowed_gid, &home);
+    let stopped_ui_count = stop_user_ui_sessions(allowed_uid);
+    stop_running_daemon();
+
     install_daemon(
         target_bin,
         copy_binary,
@@ -180,10 +200,6 @@ pub fn install_all(
         allowed_gid,
         socket_path,
     )?;
-
-    let home = user_home_for_uid(allowed_uid)
-        .or_else(|| invoking_user_identity().2)
-        .context("could not resolve target user's home directory")?;
 
     let (desktop_entry, icon_path) =
         install_desktop_entry_for(&home, allowed_uid, allowed_gid, target_bin)?;
@@ -199,6 +215,7 @@ pub fn install_all(
         icon_path,
         tray_autostart,
         tray_started,
+        stopped_ui_count,
     })
 }
 
@@ -213,12 +230,17 @@ pub fn uninstall_all(
         bail!("`rusty-vpnclient uninstall` requires root privileges (use `sudo rusty-vpnclient uninstall`)");
     }
 
+    let home = user_home_for_uid(allowed_uid).or_else(|| invoking_user_identity().2);
+    if let Some(ref home) = home {
+        stop_user_tray_session(allowed_uid, allowed_gid, home);
+        stop_user_ui_sessions(allowed_uid);
+    }
+
     uninstall_daemon()?;
 
-    if let Some(home) = user_home_for_uid(allowed_uid).or_else(|| invoking_user_identity().2) {
-        stop_user_tray_session(allowed_uid, allowed_gid, &home);
-        let _ = uninstall_tray_autostart_for(&home);
-        let _ = uninstall_desktop_entry_for(&home);
+    if let Some(ref home) = home {
+        let _ = uninstall_tray_autostart_for(home);
+        let _ = uninstall_desktop_entry_for(home);
     }
 
     if remove_binary && target_bin.exists() {

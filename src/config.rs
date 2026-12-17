@@ -4,11 +4,13 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
 pub const DEFAULT_IFACE: &str = "rvpn0";
 pub const DEFAULT_CGROUP: &str = "rusty-vpnclient";
 pub const DEFAULT_TABLE: u32 = 220;
@@ -213,6 +215,8 @@ pub struct SavedApp {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub config_version: u32,
     #[serde(default)]
     pub default_profile: Option<String>,
     #[serde(default)]
@@ -421,6 +425,7 @@ pub fn validate_iface_name(name: &str) -> Result<()> {
 }
 
 /// Validates a single-level cgroup v2 directory name (`1..=64` ASCII chars, `[a-zA-Z0-9_.-]`, no `/` or `..`).
+/// Rejects reserved system/systemd unit names (`.slice`, `.scope`, `.service`, `init`, etc.).
 pub fn validate_cgroup_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 64 {
         bail!("cgroup name '{name}' must be 1..=64 characters");
@@ -433,6 +438,29 @@ pub fn validate_cgroup_name(name: &str) -> Result<()> {
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
     {
         bail!("cgroup name '{name}' contains invalid characters (allowed: a-zA-Z0-9_.-)");
+    }
+    let lower = name.to_ascii_lowercase();
+    const RESERVED_SUFFIXES: &[&str] = &[
+        ".slice",
+        ".scope",
+        ".service",
+        ".mount",
+        ".automount",
+        ".swap",
+        ".socket",
+        ".target",
+        ".device",
+        ".path",
+        ".timer",
+    ];
+    if RESERVED_SUFFIXES.iter().any(|suf| lower.ends_with(suf)) {
+        bail!("cgroup name '{name}' cannot end with a reserved systemd unit suffix");
+    }
+    const RESERVED_NAMES: &[&str] = &[
+        "init", "system", "user", "machine", "kubepods", "docker", "cgroup",
+    ];
+    if RESERVED_NAMES.contains(&lower.as_str()) {
+        bail!("cgroup name '{name}' is reserved and cannot be used as a VPN cgroup");
     }
     Ok(())
 }
@@ -713,11 +741,13 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<()> {
     fs::create_dir_all(parent)
         .with_context(|| format!("failed creating directory {}", parent.display()))?;
 
+    static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.toml");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     fs::write(&tmp_path, content)
         .with_context(|| format!("failed writing temp config {}", tmp_path.display()))?;
@@ -902,9 +932,18 @@ mod tests {
 
         assert!(validate_cgroup_name("rusty-vpnclient").is_ok());
         assert!(validate_cgroup_name("vpn.work_1").is_ok());
+        assert!(validate_cgroup_name("work-vpn_1").is_ok());
         assert!(validate_cgroup_name("a/b").is_err());
+        assert!(validate_cgroup_name(".").is_err());
         assert!(validate_cgroup_name("..").is_err());
         assert!(validate_cgroup_name("bad space").is_err());
+        assert!(validate_cgroup_name("init.scope").is_err());
+        assert!(validate_cgroup_name("system.slice").is_err());
+        assert!(validate_cgroup_name("user.slice").is_err());
+        assert!(validate_cgroup_name("machine.slice").is_err());
+        assert!(validate_cgroup_name("foo.service").is_err());
+        assert!(validate_cgroup_name("init").is_err());
+        assert!(validate_cgroup_name("USER.SLICE").is_err());
     }
 
     #[test]
@@ -977,6 +1016,7 @@ extra_routes = ["10.20.0.0/16"]
         assert!(wg_prof.validate().is_ok());
 
         let mut cfg = AppConfig {
+            config_version: CURRENT_CONFIG_VERSION,
             default_profile: Some("work".into()),
             profiles: HashMap::new(),
             saved_apps: vec![SavedApp {
