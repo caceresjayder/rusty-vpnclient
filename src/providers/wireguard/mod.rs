@@ -88,20 +88,14 @@ impl WireGuardSession {
             }
         }
 
-        let resolved_addr = match tls::resolve_gateway_addr(&ctx.host, ctx.port).await {
-            Ok(addr) => addr,
-            Err(dns_err) => {
-                if let Some(fb) = ctx.fallback_addr {
-                    warn!(
-                        "DNS lookup for {}:{} failed ({dns_err:#}); reusing cached WireGuard endpoint {fb}",
-                        ctx.host, ctx.port
-                    );
-                    fb
-                } else {
-                    return Err(dns_err);
-                }
-            }
-        };
+        let resolved_addr = tls::resolve_gateway_with_fallback(
+            &ctx.host,
+            ctx.port,
+            ctx.bypass_mark,
+            ctx.fallback_addr,
+            ctx.prefer_fallback_addr,
+        )
+        .await?;
         info!(
             "Resolved WireGuard endpoint {}:{} -> {resolved_addr}",
             ctx.host, ctx.port
@@ -201,6 +195,7 @@ impl WireGuardSession {
             mtu: ctx.profile.mtu,
             dns_servers,
             dns_suffix: None,
+            dns_domains: Vec::new(),
             split_routes,
             session_timeout_secs: None,
         };

@@ -129,6 +129,8 @@ async fn test_dns_forwarder_hot_config_update() {
         allow_ipv6: false,
         bind_to_iface: None,
         fwmark: None,
+        fallback_on_nxdomain: false,
+        fallback_bypass_mark: None,
     })
     .await
     .unwrap();
@@ -140,6 +142,8 @@ async fn test_dns_forwarder_hot_config_update() {
             allow_ipv6: false,
             bind_to_iface: None,
             fwmark: None,
+            fallback_on_nxdomain: false,
+            fallback_bypass_mark: None,
         })
         .await;
 
@@ -163,5 +167,7 @@ fn test_retry_policy_and_systemd_unit() {
     );
     assert!(unit.contains("ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000 --allowed-gid 1000 --socket /run/rusty-vpnclient/control.sock"));
     assert!(unit.contains("KillMode=process"));
+    assert!(unit.contains("LimitNOFILE=65536"));
+    assert!(unit.contains("RuntimeDirectoryPreserve=yes"));
     assert!(unit.contains("Restart=on-failure"));
 }

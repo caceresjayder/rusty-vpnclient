@@ -384,6 +384,7 @@ async fn test_fortigate_e2e_plain_and_2fa_and_ppp_tunnel() {
             requested_mtu: 1354,
             bypass_mark: None,
             fallback_addr: None,
+            prefer_fallback_addr: false,
         },
         |_| async { Ok("123456".into()) },
     )
@@ -406,6 +407,7 @@ async fn test_fortigate_e2e_plain_and_2fa_and_ppp_tunnel() {
             requested_mtu: 1354,
             bypass_mark: None,
             fallback_addr: None,
+            prefer_fallback_addr: false,
         },
         |chal| async move {
             assert_eq!(chal.reqid, "4242");
@@ -513,6 +515,7 @@ async fn test_fortigate_e2e_plain_and_2fa_and_ppp_tunnel() {
             requested_mtu: 1354,
             bypass_mark: None,
             fallback_addr: None,
+            prefer_fallback_addr: false,
         },
         |_| async { panic!("2FA callback should not be invoked for plain login") },
     )

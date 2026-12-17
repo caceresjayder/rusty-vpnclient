@@ -59,10 +59,12 @@ pub fn render_systemd_unit(
          RestartSec=3\n\
          RuntimeDirectory=rusty-vpnclient\n\
          RuntimeDirectoryMode=0755\n\
+         RuntimeDirectoryPreserve=yes\n\
          KillMode=process\n\
          TimeoutStopSec=15\n\
+         LimitNOFILE=65536\n\
          \n\
-         [Install]\n\
+         [Install]\n\\
          WantedBy=multi-user.target\n"
     )
 }
@@ -266,7 +268,9 @@ mod tests {
         );
         assert!(unit.contains("ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000 --allowed-gid 1000 --socket /run/rusty-vpnclient/control.sock"));
         assert!(unit.contains("KillMode=process"));
+        assert!(unit.contains("LimitNOFILE=65536"));
         assert!(unit.contains("RuntimeDirectory=rusty-vpnclient"));
+        assert!(unit.contains("RuntimeDirectoryPreserve=yes"));
         assert!(unit.contains("After=network-online.target"));
         assert!(unit.contains("WantedBy=multi-user.target"));
     }

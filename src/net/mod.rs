@@ -1,6 +1,7 @@
 pub mod cgroup;
 pub mod dns;
 pub mod nft;
+pub mod resolved;
 pub mod routing;
 pub mod tun;
 
@@ -9,8 +10,10 @@ use std::net::Ipv4Addr;
 use anyhow::Result;
 use tracing::{info, warn};
 
-use crate::config::DnsCaptureMode;
-use crate::net::dns::{start_dns_forwarder, DnsForwarderConfig, DnsForwarderHandle};
+use crate::config::{bypass_fwmark, DnsCaptureMode};
+use crate::net::dns::{
+    effective_dns_upstreams, start_dns_forwarder, DnsForwarderConfig, DnsForwarderHandle,
+};
 use crate::net::nft::{apply_ruleset, collect_captured_dns_ips, delete_table, NftConfig};
 use crate::net::routing::{setup_routing, teardown_routing, RoutingParams};
 use crate::net::tun::TunDevice;
@@ -24,6 +27,7 @@ pub struct NetSetupParams {
     pub fwmark: u32,
     pub rule_prio: u32,
     pub dns_capture: DnsCaptureMode,
+    pub dns_fallback_on_nxdomain: bool,
     pub route_all_host: bool,
     pub split_tunnel: bool,
     pub extra_routes: Vec<String>,
@@ -41,10 +45,17 @@ pub struct NetGuard {
     dns_handle: Option<DnsForwarderHandle>,
     pub dns_port: u16,
     pub cgroup_ino: u64,
+    resolved_configured: bool,
     torn_down: bool,
 }
 
 impl NetGuard {
+    pub fn set_tunnel_ready(&self, ready: bool) {
+        if let Some(ref dns_handle) = self.dns_handle {
+            dns_handle.set_tunnel_ready(ready);
+        }
+    }
+
     /// Sets up all per-app network isolation resources in strict order:
     /// 1. cgroup v2 directory (must exist before nftables resolves its inode)
     /// 2. TUN device (already opened by caller so packet loop shares ownership)
@@ -70,8 +81,11 @@ impl NetGuard {
             dns_handle: None,
             dns_port: 0,
             cgroup_ino,
+            resolved_configured: false,
             torn_down: false,
         };
+
+        let effective_upstreams = effective_dns_upstreams(&tunnel.dns_servers);
 
         // 2. Configure TUN IP/MTU/rp_filter + policy routing table + ip rule
         let routing_params = RoutingParams {
@@ -86,7 +100,7 @@ impl NetGuard {
             split_routes: tunnel.split_routes.clone(),
             extra_routes: params.extra_routes.clone(),
             mapped_cidrs: params.mapped_cidrs.clone(),
-            dns_servers: tunnel.dns_servers.clone(),
+            dns_servers: effective_upstreams.clone(),
         };
         if let Err(e) = setup_routing(&routing_params) {
             guard.teardown();
@@ -95,11 +109,13 @@ impl NetGuard {
 
         // 3. Start local DNS forwarder
         let dns_cfg = DnsForwarderConfig {
-            upstreams: tunnel.dns_servers.clone(),
+            upstreams: effective_upstreams.clone(),
             dns_suffix: tunnel.dns_suffix.clone(),
             allow_ipv6: params.allow_ipv6,
             bind_to_iface: Some(tun.name().to_string()),
             fwmark: Some(params.fwmark),
+            fallback_on_nxdomain: params.dns_fallback_on_nxdomain,
+            fallback_bypass_mark: Some(bypass_fwmark(params.fwmark)),
         };
         let dns_handle = match start_dns_forwarder(dns_cfg).await {
             Ok(h) => h,
@@ -139,6 +155,31 @@ impl NetGuard {
             return Err(e);
         }
 
+        // 5. Best-effort systemd-resolved integration & nsswitch warning
+        let all_domains = tunnel.all_dns_domains();
+        let resolved_domains = resolved::build_resolved_domains(
+            params.route_all_host,
+            params.split_tunnel,
+            &all_domains,
+            !params.mapped_cidrs.is_empty(),
+        );
+        if params.dns_capture != DnsCaptureMode::None && !resolved_domains.is_empty() {
+            let default_route = params.route_all_host && !params.split_tunnel;
+            guard.resolved_configured = resolved::configure_link_dns(
+                tun.name(),
+                &effective_upstreams,
+                &resolved_domains,
+                default_route,
+            );
+        } else if !params.route_all_host
+            && params.dns_capture != DnsCaptureMode::None
+            && resolved::nsswitch_uses_systemd_resolve()
+        {
+            warn!(
+                "/etc/nsswitch.conf routes host lookups through systemd-resolved (`resolve`), which bypasses per-app port-53 capture; enable Full-PC mode (`route_all_host = true`) or pass `--nofilesystem=/run/systemd/resolve` for Flatpak apps if corporate DNS leaks"
+            );
+        }
+
         Ok(guard)
     }
 
@@ -154,6 +195,8 @@ impl NetGuard {
         cgroup::ensure_cgroup(&self.params.cgroup)?;
         self.cgroup_ino = cgroup::cgroup_inode(&self.params.cgroup)?;
 
+        let effective_upstreams = effective_dns_upstreams(&tunnel.dns_servers);
+
         let routing_params = RoutingParams {
             iface: tun.name().to_string(),
             local_ip: tunnel.local_ip,
@@ -166,18 +209,20 @@ impl NetGuard {
             split_routes: tunnel.split_routes.clone(),
             extra_routes: self.params.extra_routes.clone(),
             mapped_cidrs: self.params.mapped_cidrs.clone(),
-            dns_servers: tunnel.dns_servers.clone(),
+            dns_servers: effective_upstreams.clone(),
         };
         setup_routing(&routing_params)?;
 
         if let Some(ref dns_handle) = self.dns_handle {
             dns_handle
                 .update_config(DnsForwarderConfig {
-                    upstreams: tunnel.dns_servers.clone(),
+                    upstreams: effective_upstreams.clone(),
                     dns_suffix: tunnel.dns_suffix.clone(),
                     allow_ipv6: self.params.allow_ipv6,
                     bind_to_iface: Some(tun.name().to_string()),
                     fwmark: Some(self.params.fwmark),
+                    fallback_on_nxdomain: self.params.dns_fallback_on_nxdomain,
+                    fallback_bypass_mark: Some(bypass_fwmark(self.params.fwmark)),
                 })
                 .await;
         }
@@ -205,6 +250,30 @@ impl NetGuard {
             allow_ipv6: self.params.allow_ipv6,
         };
         apply_ruleset(&nft_cfg)?;
+
+        let all_domains = tunnel.all_dns_domains();
+        let resolved_domains = resolved::build_resolved_domains(
+            self.params.route_all_host,
+            self.params.split_tunnel,
+            &all_domains,
+            !self.params.mapped_cidrs.is_empty(),
+        );
+        if self.params.dns_capture != DnsCaptureMode::None && !resolved_domains.is_empty() {
+            let default_route = self.params.route_all_host && !self.params.split_tunnel;
+            self.resolved_configured = resolved::configure_link_dns(
+                tun.name(),
+                &effective_upstreams,
+                &resolved_domains,
+                default_route,
+            );
+        } else if self.resolved_configured {
+            resolved::revert_link_dns(tun.name());
+            self.resolved_configured = false;
+        }
+
+        if let Some(ref dns_handle) = self.dns_handle {
+            dns_handle.set_tunnel_ready(true);
+        }
         Ok(())
     }
 
@@ -215,6 +284,10 @@ impl NetGuard {
         self.torn_down = true;
 
         delete_table();
+        if self.resolved_configured {
+            resolved::revert_link_dns(&self.params.iface);
+            self.resolved_configured = false;
+        }
         if let Some(h) = self.dns_handle.take() {
             h.shutdown();
         }
@@ -260,6 +333,9 @@ pub fn cleanup_stale_network(
     fallback_uid: u32,
 ) -> Result<()> {
     delete_table();
+    if std::path::Path::new(&format!("/sys/class/net/{iface}")).exists() {
+        resolved::revert_link_dns(iface);
+    }
     teardown_routing(table_id, fwmark, iface);
     cgroup::remove_cgroup(cgroup, None, fallback_uid)?;
     Ok(())

@@ -14,7 +14,10 @@ use crate::config::{
     parse_host_port, ProfileConfig, VpnProvider,
 };
 use crate::ipc::{bind_control_socket, run_ipc_server, DaemonMetrics, IpcServerContext};
-use crate::net::cgroup::{is_valid_detach_dir, pid_cgroup_path};
+use crate::net::cgroup::{
+    is_valid_detach_dir, load_tracked_procs, pid_cgroup_path, reattach_tracked_procs,
+    save_tracked_procs, snapshot_cgroup_tracked_procs, tracked_procs_path_for_socket,
+};
 use crate::net::tun::TunDevice;
 use crate::net::{format_dns_list, NetGuard, NetSetupParams};
 use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
@@ -275,6 +278,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
             wg_preshared_key,
             bypass_mark: Some(bypass_fwmark(opts.profile.fwmark)),
             fallback_addr: None,
+            prefer_fallback_addr: false,
         },
         move |chal: AuthChallenge| {
             let supplied = cli_otp.take();
@@ -337,6 +341,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         fwmark: opts.profile.fwmark,
         rule_prio: opts.profile.rule_prio,
         dns_capture: opts.profile.dns_capture,
+        dns_fallback_on_nxdomain: opts.profile.dns_fallback_on_nxdomain,
         route_all_host: opts.profile.route_all_host,
         split_tunnel: opts.profile.split_tunnel,
         extra_routes: opts.profile.extra_routes.clone(),
@@ -352,6 +357,28 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     let mut net_guard = NetGuard::setup(net_params, &tun, &tunnel_cfg).await?;
 
     let socket_path = PathBuf::from(&opts.profile.socket_path);
+    let tracked_path = tracked_procs_path_for_socket(&socket_path);
+    {
+        let mut store = load_tracked_procs(&tracked_path);
+        if let Some(remembered) = store.by_cgroup.get(&opts.profile.cgroup).cloned() {
+            let (reattached, surviving) =
+                reattach_tracked_procs(&opts.profile.cgroup, allowed_uid, &remembered);
+            if surviving.is_empty() {
+                store.by_cgroup.remove(&opts.profile.cgroup);
+            } else {
+                store
+                    .by_cgroup
+                    .insert(opts.profile.cgroup.clone(), surviving);
+            }
+            let _ = save_tracked_procs(&tracked_path, &store);
+            if reattached > 0 {
+                info!(
+                    "Re-attached {reattached} previously isolated process(es) into /sys/fs/cgroup/{}",
+                    opts.profile.cgroup
+                );
+            }
+        }
+    }
     let ipc_listener = bind_control_socket(&socket_path, allowed_uid, allowed_gid)?;
 
     let metrics = Arc::new(DaemonMetrics::default());
@@ -459,6 +486,17 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
 
     let _ = shutdown_tx.send(true);
     ipc_task.abort();
+    {
+        let live = snapshot_cgroup_tracked_procs(&opts.profile.cgroup, allowed_uid);
+        let mut store = load_tracked_procs(&tracked_path);
+        if live.is_empty() {
+            store.by_cgroup.remove(&opts.profile.cgroup);
+        } else {
+            store.by_cgroup.insert(opts.profile.cgroup.clone(), live);
+        }
+        let _ = save_tracked_procs(&tracked_path, &store);
+    }
+    net_guard.set_tunnel_ready(false);
     net_guard.teardown();
     let _ = std::fs::remove_file(&socket_path);
     info!("rusty-vpnclient stopped cleanly; host network remains untouched.");

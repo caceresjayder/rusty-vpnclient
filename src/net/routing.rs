@@ -158,9 +158,15 @@ pub fn setup_routing(params: &RoutingParams) -> Result<()> {
         }
     }
 
-    // 5. Idempotently install high-priority fwmark policy rule
+    // 5. Idempotently install high-priority fwmark & oif policy rules
+    let oif_prio_str = params.rule_prio.saturating_add(1).to_string();
     for _ in 0..16 {
         if !run_ip_ignore_err(&["rule", "del", "fwmark", &fwmark_str, "lookup", &table_str]) {
+            break;
+        }
+    }
+    for _ in 0..16 {
+        if !run_ip_ignore_err(&["rule", "del", "oif", &params.iface, "lookup", &table_str]) {
             break;
         }
     }
@@ -174,6 +180,16 @@ pub fn setup_routing(params: &RoutingParams) -> Result<()> {
         "lookup",
         &table_str,
     ])?;
+    run_ip(&[
+        "rule",
+        "add",
+        "pref",
+        &oif_prio_str,
+        "oif",
+        &params.iface,
+        "lookup",
+        &table_str,
+    ])?;
 
     Ok(())
 }
@@ -184,6 +200,11 @@ pub fn teardown_routing(table_id: u32, fwmark: u32, iface: &str) {
 
     for _ in 0..16 {
         if !run_ip_ignore_err(&["rule", "del", "fwmark", &fwmark_str, "lookup", &table_str]) {
+            break;
+        }
+    }
+    for _ in 0..16 {
+        if !run_ip_ignore_err(&["rule", "del", "oif", iface, "lookup", &table_str]) {
             break;
         }
     }

@@ -272,6 +272,14 @@ struct UpArgs {
     #[arg(long, value_enum)]
     dns_capture: Option<DnsCaptureArg>,
 
+    /// Fallback to public DNS (1.1.1.1 / 8.8.8.8) when VPN DNS returns NXDOMAIN for public domains
+    #[arg(long)]
+    dns_fallback_on_nxdomain: bool,
+
+    /// Disable public DNS fallback when VPN DNS returns NXDOMAIN
+    #[arg(long, conflicts_with = "dns_fallback_on_nxdomain")]
+    no_dns_fallback_on_nxdomain: bool,
+
     /// Route the entire PC through the VPN instead of only selected apps
     #[arg(long)]
     all_traffic: bool,
@@ -777,6 +785,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
             if let Some(dc) = args.dns_capture {
                 prof.dns_capture = dc.into();
+            }
+            if args.dns_fallback_on_nxdomain {
+                prof.dns_fallback_on_nxdomain = true;
+            } else if args.no_dns_fallback_on_nxdomain {
+                prof.dns_fallback_on_nxdomain = false;
             }
             if args.all_traffic {
                 prof.route_all_host = true;

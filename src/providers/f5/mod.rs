@@ -53,20 +53,14 @@ impl F5Session {
         F: FnMut(AuthChallenge) -> Fut,
         Fut: std::future::Future<Output = Result<String>>,
     {
-        let resolved_addr = match tls::resolve_gateway_addr(&ctx.host, ctx.port).await {
-            Ok(addr) => addr,
-            Err(dns_err) => {
-                if let Some(fb) = ctx.fallback_addr {
-                    warn!(
-                        "DNS lookup for {}:{} failed ({dns_err:#}); reusing cached F5 BIG-IP IP {fb}",
-                        ctx.host, ctx.port
-                    );
-                    fb
-                } else {
-                    return Err(dns_err);
-                }
-            }
-        };
+        let resolved_addr = tls::resolve_gateway_with_fallback(
+            &ctx.host,
+            ctx.port,
+            ctx.bypass_mark,
+            ctx.fallback_addr,
+            ctx.prefer_fallback_addr,
+        )
+        .await?;
         info!(
             "Resolved F5 BIG-IP gateway {}:{} -> {resolved_addr}",
             ctx.host, ctx.port
@@ -287,6 +281,7 @@ impl F5Session {
             peer_ip: params.peer_ip,
             mtu: params.mtu.min(ctx.profile.mtu),
             dns_servers,
+            dns_domains: f5_xml.dns_suffix.iter().cloned().collect(),
             dns_suffix: f5_xml.dns_suffix,
             split_routes: f5_xml.split_routes,
             session_timeout_secs: None,
