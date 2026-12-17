@@ -82,6 +82,7 @@ impl TunDevice {
                     Ok(n as usize)
                 }
             }) {
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(result) => return result,
                 Err(_would_block) => continue,
             }
@@ -105,6 +106,7 @@ impl TunDevice {
                     Ok(n as usize)
                 }
             }) {
+                Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(result) => return result,
                 Err(_would_block) => continue,
             }

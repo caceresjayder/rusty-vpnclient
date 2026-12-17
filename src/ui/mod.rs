@@ -131,12 +131,13 @@ pub fn run_ui(
         ..Default::default()
     };
 
-    eframe::run_native(
+    let rt_handle = rt.handle().clone();
+    let res = eframe::run_native(
         "rusty-vpnclient",
         options,
         Box::new(move |cc| {
             configure_style(&cc.egui_ctx);
-            let (controller, ev_rx) = spawn_controller(Arc::clone(&rt), cc.egui_ctx.clone());
+            let (controller, ev_rx) = spawn_controller(rt_handle, cc.egui_ctx.clone());
             controller.send(UiCommand::LoadInitial {
                 config_path: config_path.clone(),
             });
@@ -149,7 +150,11 @@ pub fn run_ui(
             )))
         }),
     )
-    .map_err(|e| anyhow!("failed launching Rusty VPNClient UI: {e}"))
+    .map_err(|e| anyhow!("failed launching Rusty VPNClient UI: {e}"));
+    // Drop `Arc<Runtime>` strictly on the main OS thread after eframe exits so a Tokio
+    // worker never attempts blocking Runtime shutdown from within an async context.
+    drop(rt);
+    res
 }
 
 fn configure_style(ctx: &egui::Context) {

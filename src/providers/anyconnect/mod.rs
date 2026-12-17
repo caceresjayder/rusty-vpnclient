@@ -324,6 +324,7 @@ impl AnyConnectSession {
         let tun_r = Arc::clone(&tun);
         let data_tx_tun = data_tx.clone();
         let metrics_t = Arc::clone(&metrics);
+        let drop_t = drop_tx.clone();
         let _tun_reader_task = AbortOnDrop(tokio::spawn(async move {
             let buf_len = usize::from(tun_mtu).saturating_add(128).max(4096);
             let mut buf = vec![0u8; buf_len];
@@ -344,6 +345,7 @@ impl AnyConnectSession {
                     Ok(_) => {}
                     Err(e) => {
                         debug!("TUN read ended: {e}");
+                        let _ = drop_t.send(format!("TUN read error: {e}"));
                         break;
                     }
                 }
