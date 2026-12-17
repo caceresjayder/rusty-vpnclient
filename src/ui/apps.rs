@@ -361,8 +361,44 @@ fn terminal_kind_from_name(name: &str) -> Option<TerminalKind> {
     }
 }
 
+fn unwrap_debian_terminal_wrapper(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return path.to_path_buf();
+    };
+    let Some(base) = name.strip_suffix(".wrapper") else {
+        return path.to_path_buf();
+    };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+
+    if let Some(dir) = parent {
+        let sibling = dir.join(base);
+        if is_executable_file(&sibling) {
+            return sibling;
+        }
+    }
+    if let Some(resolved) = resolve_executable_path(base) {
+        return resolved;
+    }
+    if base == "gnome-terminal" {
+        if let Some(dir) = parent {
+            let real_sibling = dir.join("gnome-terminal.real");
+            if is_executable_file(&real_sibling) {
+                return real_sibling;
+            }
+        }
+        if let Some(resolved_real) = resolve_executable_path("gnome-terminal.real") {
+            return resolved_real;
+        }
+    }
+    match parent {
+        Some(dir) => dir.join(base),
+        None => PathBuf::from(base),
+    }
+}
+
 /// Detects D-Bus/server-delegating or transient-cgroup-spawning Linux terminals,
-/// resolving symlinks such as `/usr/bin/x-terminal-emulator -> /usr/bin/ptyxis`.
+/// resolving symlinks such as `/usr/bin/x-terminal-emulator -> /usr/bin/ptyxis`
+/// and unwrapping Debian `*.wrapper` scripts to the underlying terminal binary.
 pub fn detect_terminal_kind(prog: &str) -> Option<(TerminalKind, PathBuf)> {
     let trimmed = prog.trim();
     if trimmed.is_empty() {
@@ -395,7 +431,7 @@ pub fn detect_terminal_kind(prog: &str) -> Option<(TerminalKind, PathBuf)> {
             }
             None => PathBuf::from(trimmed),
         };
-        return Some((kind, bin));
+        return Some((kind, unwrap_debian_terminal_wrapper(&bin)));
     }
 
     if let Some(res) = resolved {
@@ -404,7 +440,7 @@ pub fn detect_terminal_kind(prog: &str) -> Option<(TerminalKind, PathBuf)> {
             .and_then(|s| s.to_str())
             .and_then(terminal_kind_from_name)
         {
-            return Some((kind, res));
+            return Some((kind, unwrap_debian_terminal_wrapper(&res)));
         }
         if let Ok(canon) = fs::canonicalize(&res) {
             if !is_snap_shim_target(&canon) {
@@ -413,7 +449,7 @@ pub fn detect_terminal_kind(prog: &str) -> Option<(TerminalKind, PathBuf)> {
                     .and_then(|s| s.to_str())
                     .and_then(terminal_kind_from_name)
                 {
-                    return Some((kind, canon));
+                    return Some((kind, unwrap_debian_terminal_wrapper(&canon)));
                 }
             }
         }
@@ -494,6 +530,7 @@ fn flag_takes_value(kind: TerminalKind, opt: &str) -> bool {
         | "--working-directory"
         | "-T"
         | "-t"
+        | "-title"
         | "--title"
         | "--profile"
         | "--tab-with-profile"
@@ -513,7 +550,11 @@ fn flag_takes_value(kind: TerminalKind, opt: &str) -> bool {
 }
 
 /// Extracts `(terminal_opts, inner_cmd)` for argv-style terminals supporting `--`, `-x`, `--execute`, `-e`, `--command`.
-fn split_terminal_opts_and_cmd(kind: TerminalKind, rest: &[String]) -> (Vec<String>, Vec<String>) {
+fn split_terminal_opts_and_cmd(
+    kind: TerminalKind,
+    rest: &[String],
+    from_xterm_wrapper: bool,
+) -> (Vec<String>, Vec<String>) {
     let mut opts = Vec::new();
     let mut i = 0usize;
     while i < rest.len() {
@@ -550,6 +591,10 @@ fn split_terminal_opts_and_cmd(kind: TerminalKind, rest: &[String]) -> (Vec<Stri
             }
         }
         if arg == "-e" || arg == "--command" {
+            if from_xterm_wrapper && arg == "-e" && i + 2 < rest.len() {
+                // Debian `x-terminal-emulator -e cmd arg1 ...` passes all remaining tokens as argv.
+                return (opts, rest[i + 1..].to_vec());
+            }
             if matches!(
                 kind,
                 TerminalKind::GnomeTerminal
@@ -647,22 +692,47 @@ pub fn rewrite_dbus_terminal_argv(
         _ => {}
     }
 
+    let raw_prog_name = Path::new(first.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let from_xterm_wrapper =
+        raw_prog_name == "x-terminal-emulator" || raw_prog_name.ends_with(".wrapper");
+
     let term_bin = bin_path.to_string_lossy().into_owned();
     let exe_str = exe.to_string_lossy().into_owned();
     let sock_str = socket_path.to_string_lossy().into_owned();
 
-    let (opts, inner_raw) = match kind {
+    let (mut opts, inner_raw) = match kind {
         TerminalKind::WezTerm => {
             let sub = if rest.first().map(String::as_str) == Some("start") {
                 &rest[1..]
             } else {
                 rest
             };
-            split_terminal_opts_and_cmd(kind, sub)
+            split_terminal_opts_and_cmd(kind, sub, from_xterm_wrapper)
         }
-        TerminalKind::Alacritty => split_terminal_opts_and_cmd(kind, &rest[2..]),
-        _ => split_terminal_opts_and_cmd(kind, rest),
+        TerminalKind::Alacritty => {
+            split_terminal_opts_and_cmd(kind, &rest[2..], from_xterm_wrapper)
+        }
+        _ => split_terminal_opts_and_cmd(kind, rest, from_xterm_wrapper),
     };
+
+    if from_xterm_wrapper
+        && matches!(
+            kind,
+            TerminalKind::GnomeTerminal | TerminalKind::MateTerminal
+        )
+    {
+        let mut i = 0usize;
+        while i < opts.len() {
+            let takes_val = flag_takes_value(kind, &opts[i]);
+            if opts[i] == "-T" || opts[i] == "-title" {
+                opts[i] = "-t".to_string();
+            }
+            i += if takes_val { 2 } else { 1 };
+        }
+    }
 
     if is_already_vpn_run(&inner_raw) {
         return None;
@@ -1445,6 +1515,102 @@ mod tests {
         assert!(
             rewrite_dbus_terminal_argv(&["curl".to_string()], exe, sock, "/bin/bash").is_none()
         );
+
+        // Debian/Ubuntu x-terminal-emulator -> *.wrapper unwrapping
+        let dir =
+            std::env::temp_dir().join(format!("rusty-vpnclient-term-wrap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let make_exec = |name: &str| {
+            let p = dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let real_gt = make_exec("gnome-terminal");
+        let wrap_gt = make_exec("gnome-terminal.wrapper");
+        let xterm_emu = dir.join("x-terminal-emulator");
+        std::os::unix::fs::symlink(&wrap_gt, &xterm_emu).unwrap();
+
+        let (det_kind, det_path) = detect_terminal_kind(xterm_emu.to_str().unwrap()).unwrap();
+        assert_eq!(det_kind, TerminalKind::GnomeTerminal);
+        assert_eq!(det_path, real_gt);
+
+        let out_xte = rewrite_dbus_terminal_argv(
+            &[xterm_emu.to_string_lossy().into_owned()],
+            exe,
+            sock,
+            "/bin/bash",
+        )
+        .unwrap();
+        assert_eq!(out_xte[0], real_gt.to_string_lossy());
+        assert_eq!(
+            out_xte[1..],
+            [
+                "--",
+                "/usr/local/bin/rusty-vpnclient",
+                "run",
+                "--socket",
+                "/run/rusty-vpnclient/control.sock",
+                "--",
+                "/bin/bash",
+                "-i"
+            ]
+        );
+
+        let out_xte_cmd = rewrite_dbus_terminal_argv(
+            &[
+                xterm_emu.to_string_lossy().into_owned(),
+                "-T".to_string(),
+                "VPN Shell".to_string(),
+                "-e".to_string(),
+                "curl".to_string(),
+                "https://ifconfig.me".to_string(),
+            ],
+            exe,
+            sock,
+            "/bin/bash",
+        )
+        .unwrap();
+        assert_eq!(out_xte_cmd[0], real_gt.to_string_lossy());
+        assert_eq!(
+            out_xte_cmd[1..],
+            [
+                "-t",
+                "VPN Shell",
+                "--",
+                "/usr/local/bin/rusty-vpnclient",
+                "run",
+                "--socket",
+                "/run/rusty-vpnclient/control.sock",
+                "--",
+                "curl",
+                "https://ifconfig.me"
+            ]
+        );
+
+        for (wrap_name, real_name, expected_kind) in [
+            (
+                "mate-terminal.wrapper",
+                "mate-terminal",
+                TerminalKind::MateTerminal,
+            ),
+            (
+                "xfce4-terminal.wrapper",
+                "xfce4-terminal",
+                TerminalKind::Xfce4Terminal,
+            ),
+            ("tilix.wrapper", "tilix", TerminalKind::Tilix),
+        ] {
+            let real_bin = make_exec(real_name);
+            let wrap_bin = make_exec(wrap_name);
+            let (kind, resolved_bin) = detect_terminal_kind(wrap_bin.to_str().unwrap()).unwrap();
+            assert_eq!(kind, expected_kind);
+            assert_eq!(resolved_bin, real_bin);
+            assert!(!resolved_bin.to_string_lossy().ends_with(".wrapper"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
