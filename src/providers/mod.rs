@@ -9,9 +9,29 @@ pub mod wireguard;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::sync::watch;
+
+pub(crate) struct AbortOnDrop<T>(pub tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) async fn wait_disconnect(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
 
 use crate::config::{validate_ipv4_cidr, ProfileConfig, VpnProvider};
 use crate::ipc::DaemonMetrics;
@@ -227,6 +247,16 @@ impl VpnSession {
         }
     }
 
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Fortinet(s) => s.stream.get_ref().0.local_addr().ok(),
+            Self::WireGuard(_) => None,
+            Self::AnyConnect(s) => s.stream.get_ref().0.local_addr().ok(),
+            Self::GlobalProtect(s) => s.stream.get_ref().0.local_addr().ok(),
+            Self::F5(s) => s.stream.get_ref().0.local_addr().ok(),
+        }
+    }
+
     pub fn gateway_is_udp(&self) -> bool {
         self.provider().uses_udp()
     }
@@ -242,13 +272,16 @@ impl VpnSession {
     }
 
     pub async fn logout(&self) {
-        match self {
-            Self::Fortinet(s) => s.logout().await,
-            Self::WireGuard(_) => {}
-            Self::AnyConnect(s) => s.logout().await,
-            Self::GlobalProtect(s) => s.logout().await,
-            Self::F5(s) => s.logout().await,
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            match self {
+                Self::Fortinet(s) => s.logout().await,
+                Self::WireGuard(_) => {}
+                Self::AnyConnect(s) => s.logout().await,
+                Self::GlobalProtect(s) => s.logout().await,
+                Self::F5(s) => s.logout().await,
+            }
+        })
+        .await;
     }
 
     pub async fn pump(

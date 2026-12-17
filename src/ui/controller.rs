@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use eframe::egui;
@@ -116,6 +117,7 @@ pub enum UiEvent {
         keyring_available: bool,
         keyring_error: Option<String>,
     },
+    ConfigReloaded(AppConfig),
     ProfileSaved {
         name: String,
         profile: ProfileConfig,
@@ -177,6 +179,7 @@ impl UiControllerHandle {
 struct ControllerState {
     config_path: RwLock<PathBuf>,
     config: RwLock<AppConfig>,
+    last_config_mtime: Mutex<Option<SystemTime>>,
     active_socket: RwLock<PathBuf>,
     bridge_stdin: Mutex<Option<ChildStdin>>,
     keyring: Mutex<Option<Arc<SystemKeyring>>>,
@@ -192,6 +195,7 @@ pub fn spawn_controller(
     let state = Arc::new(ControllerState {
         config_path: RwLock::new(PathBuf::new()),
         config: RwLock::new(AppConfig::default()),
+        last_config_mtime: Mutex::new(None),
         active_socket: RwLock::new(PathBuf::from(DEFAULT_SOCKET_PATH)),
         bridge_stdin: Mutex::new(None),
         keyring: Mutex::new(None),
@@ -205,6 +209,18 @@ pub fn spawn_controller(
             let mut interval = tokio::time::interval(Duration::from_millis(1000));
             loop {
                 interval.tick().await;
+                let cfg_path = st.config_path.read().await.clone();
+                if !cfg_path.as_os_str().is_empty() {
+                    let current_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+                    let mut last_mtime = st.last_config_mtime.lock().await;
+                    if current_mtime.is_some() && current_mtime != *last_mtime {
+                        if let Ok(reloaded) = load_config(&cfg_path) {
+                            *last_mtime = current_mtime;
+                            *st.config.write().await = reloaded.clone();
+                            emit(&ev, &ctx, UiEvent::ConfigReloaded(reloaded));
+                        }
+                    }
+                }
                 let sock = st.active_socket.read().await.clone();
                 match send_ipc_request(&sock, &IpcRequest::DaemonState).await {
                     Ok(IpcResponse::DaemonState(snap)) => {
@@ -355,6 +371,8 @@ async fn handle_command(
             };
 
             *state.config.write().await = cfg.clone();
+            *state.last_config_mtime.lock().await =
+                fs::metadata(&config_path).and_then(|m| m.modified()).ok();
             emit(
                 &ev_tx,
                 &ctx,
@@ -431,6 +449,8 @@ async fn handle_command(
                     );
                     return;
                 }
+                *state.last_config_mtime.lock().await =
+                    fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
             }
             *state.active_socket.write().await = PathBuf::from(&profile.socket_path);
 
@@ -546,6 +566,8 @@ async fn handle_command(
                     );
                     return;
                 }
+                *state.last_config_mtime.lock().await =
+                    fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
             }
             if let Ok(kr) = get_or_connect_keyring(&state).await {
                 let _ = kr.delete_all_profile_secrets(&name).await;
@@ -567,6 +589,8 @@ async fn handle_command(
                     },
                 );
             } else {
+                *state.last_config_mtime.lock().await =
+                    fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
                 emit(
                     &ev_tx,
                     &ctx,
@@ -1679,6 +1703,9 @@ async fn connect_via_pkexec(
                             mode,
                             route_all_host,
                             mapped_cidrs,
+                            dns_capture: String::new(),
+                            split_tunnel: false,
+                            allow_ipv6: false,
                             uptime_secs: 0,
                             tx_bytes: 0,
                             rx_bytes: 0,

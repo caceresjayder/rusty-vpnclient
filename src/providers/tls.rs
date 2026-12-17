@@ -640,6 +640,48 @@ pub async fn resolve_gateway_with_fallback(
     }
 }
 
+/// Applies Linux `TCP_USER_TIMEOUT` and `SO_KEEPALIVE` probe timers on long-lived
+/// tunnel TCP sockets so black-holed routes fail within ~15s instead of ~15m (`tcp_retries2`).
+pub fn configure_tunnel_tcp_socket(fd: RawFd) {
+    let set_i32 = |level: libc::c_int, opt: libc::c_int, val: libc::c_int, name: &str| {
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                opt,
+                &val as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            debug!(
+                "setsockopt({name}={val}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    };
+    let user_timeout_ms: u32 = 15_000;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            &user_timeout_ms as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        debug!(
+            "setsockopt(TCP_USER_TIMEOUT={user_timeout_ms}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    set_i32(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1, "SO_KEEPALIVE");
+    set_i32(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 10, "TCP_KEEPIDLE");
+    set_i32(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5, "TCP_KEEPINTVL");
+    set_i32(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3, "TCP_KEEPCNT");
+}
+
 pub async fn connect_tls_addr(
     addr: SocketAddr,
     sni_host: &str,
@@ -654,6 +696,45 @@ pub async fn connect_tls_addr_marked(
     mode: &TlsVerifyMode,
     so_mark: Option<u32>,
 ) -> Result<TlsStream<TcpStream>> {
+    connect_tls_addr_with_timeouts(
+        addr,
+        sni_host,
+        mode,
+        so_mark,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+        false,
+    )
+    .await
+}
+
+pub async fn connect_tunnel_tls_addr_marked(
+    addr: SocketAddr,
+    sni_host: &str,
+    mode: &TlsVerifyMode,
+    so_mark: Option<u32>,
+) -> Result<TlsStream<TcpStream>> {
+    connect_tls_addr_with_timeouts(
+        addr,
+        sni_host,
+        mode,
+        so_mark,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+        true,
+    )
+    .await
+}
+
+pub async fn connect_tls_addr_with_timeouts(
+    addr: SocketAddr,
+    sni_host: &str,
+    mode: &TlsVerifyMode,
+    so_mark: Option<u32>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    tunnel_keepalive: bool,
+) -> Result<TlsStream<TcpStream>> {
     let tcp = if let Some(mark) = so_mark.filter(|&m| m != 0) {
         let sock = if addr.is_ipv4() {
             TcpSocket::new_v4().context("failed creating IPv4 TCP socket")?
@@ -661,12 +742,12 @@ pub async fn connect_tls_addr_marked(
             TcpSocket::new_v6().context("failed creating IPv6 TCP socket")?
         };
         set_socket_mark(sock.as_raw_fd(), mark)?;
-        tokio::time::timeout(Duration::from_secs(15), sock.connect(addr))
+        tokio::time::timeout(connect_timeout, sock.connect(addr))
             .await
             .with_context(|| format!("TCP connect to {addr} timed out"))?
             .with_context(|| format!("TCP connect to {addr} failed"))?
     } else {
-        tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(addr))
+        tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
             .await
             .with_context(|| format!("TCP connect to {addr} timed out"))?
             .with_context(|| format!("TCP connect to {addr} failed"))?
@@ -674,6 +755,9 @@ pub async fn connect_tls_addr_marked(
 
     tcp.set_nodelay(true)
         .context("failed setting TCP_NODELAY on gateway socket")?;
+    if tunnel_keepalive {
+        configure_tunnel_tcp_socket(tcp.as_raw_fd());
+    }
 
     let server_name = ServerName::try_from(sni_host.to_string())
         .with_context(|| format!("invalid TLS server name '{sni_host}'"))?;
@@ -681,7 +765,7 @@ pub async fn connect_tls_addr_marked(
     let client_cfg = build_client_config(mode)?;
     let connector = TlsConnector::from(client_cfg);
 
-    let tls = tokio::time::timeout(Duration::from_secs(15), connector.connect(server_name, tcp))
+    let tls = tokio::time::timeout(handshake_timeout, connector.connect(server_name, tcp))
         .await
         .with_context(|| format!("TLS handshake with {addr} timed out"))?
         .with_context(|| format!("TLS handshake with {addr} failed"))?;
@@ -878,5 +962,26 @@ fe80::1 vpn.example.local
         assert_eq!(cached, fb);
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_configure_tunnel_tcp_socket_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        configure_tunnel_tcp_socket(stream.as_raw_fd());
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &mut val as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_ne!(val, 0);
     }
 }

@@ -235,7 +235,7 @@ pub fn parse_gp_getconfig_xml(xml: &str) -> Result<GpConfig> {
                     }
                     Some("member") if parent == Some("access-routes") => {
                         if let Ok(r) = SplitTunnelRoute::from_cidr_str(&text) {
-                            if !cfg.split_routes.contains(&r) {
+                            if r.prefix > 0 && !cfg.split_routes.contains(&r) {
                                 cfg.split_routes.push(r);
                             }
                         }

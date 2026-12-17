@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -26,6 +26,8 @@ use crate::net::cgroup::{
     pid_tgid, reattach_tracked_procs, save_tracked_procs, snapshot_cgroup_tracked_procs,
     tracked_procs_path_for_socket, TrackedProcStore,
 };
+use crate::net::netlink::NetlinkRouteWatcher;
+use crate::net::routing::{probe_gateway_route, GatewayRouteInfo};
 use crate::net::tun::TunDevice;
 use crate::net::{cleanup_stale_network, format_dns_list, NetGuard, NetSetupParams};
 use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
@@ -138,6 +140,7 @@ pub fn is_retryable_connect_error(msg: &str) -> bool {
         "network is unreachable",
         "host is unreachable",
         "no route to host",
+        "message too long",
         "timed out",
         "timeout",
         "deadline has elapsed",
@@ -149,7 +152,16 @@ pub fn is_retryable_connect_error(msg: &str) -> bool {
         "lcp",
         "ipcp",
         "ppp",
+        "dpd timed out",
+        "keepalive timed out",
+        "control queue saturated",
+        "route to vpn gateway changed",
+        "host route",
         "wireguard handshake",
+        "wireguard udp",
+        "wireguard session expired",
+        "wireguard keepalive",
+        "wireguard peer unresponsive",
     ];
     retryable.iter().any(|needle| lower.contains(needle))
 }
@@ -188,7 +200,9 @@ impl Drop for SessionSecrets {
 }
 
 struct ManagerState {
+    current_session_id: u64,
     phase: ConnectionPhase,
+    reconnect_at: Option<Instant>,
     active_cgroup: String,
     active_cgroup_ino: Option<u64>,
     auto_reconnect: bool,
@@ -204,7 +218,9 @@ struct ManagerState {
 impl Default for ManagerState {
     fn default() -> Self {
         Self {
+            current_session_id: 0,
             phase: ConnectionPhase::Idle,
+            reconnect_at: None,
             active_cgroup: DEFAULT_CGROUP.to_string(),
             active_cgroup_ino: None,
             auto_reconnect: true,
@@ -232,6 +248,7 @@ pub struct ServiceManager {
     pub fallback_cgroup: Option<String>,
     pub allow_cgroup_ops: bool,
     tracked_procs_path: Option<PathBuf>,
+    lifecycle_lock: Mutex<()>,
     state: Mutex<ManagerState>,
     logs: Mutex<VecDeque<String>>,
     daemon_shutdown_tx: watch::Sender<bool>,
@@ -250,6 +267,7 @@ impl ServiceManager {
             fallback_cgroup: None,
             allow_cgroup_ops,
             tracked_procs_path: None,
+            lifecycle_lock: Mutex::new(()),
             state: Mutex::new(ManagerState::default()),
             logs: Mutex::new(VecDeque::with_capacity(200)),
             daemon_shutdown_tx,
@@ -382,12 +400,37 @@ impl ServiceManager {
 
     async fn set_phase(&self, phase: ConnectionPhase) {
         let mut guard = self.state.lock().await;
+        guard.reconnect_at = match &phase {
+            ConnectionPhase::Reconnecting {
+                next_retry_secs, ..
+            } => Some(Instant::now() + Duration::from_secs(*next_retry_secs)),
+            _ => None,
+        };
+        guard.phase = phase;
+    }
+
+    async fn set_phase_if_current(&self, session_id: u64, phase: ConnectionPhase) {
+        let mut guard = self.state.lock().await;
+        if guard.current_session_id != session_id {
+            return;
+        }
+        guard.reconnect_at = match &phase {
+            ConnectionPhase::Reconnecting {
+                next_retry_secs, ..
+            } => Some(Instant::now() + Duration::from_secs(*next_retry_secs)),
+            _ => None,
+        };
         guard.phase = phase;
     }
 
     async fn stop_active_session(&self) {
+        let active_cgroup = { self.state.lock().await.active_cgroup.clone() };
+        self.snapshot_and_remember_cgroup(&active_cgroup).await;
+
         let (disc_tx, task, otp_tx) = {
             let mut guard = self.state.lock().await;
+            guard.current_session_id = guard.current_session_id.wrapping_add(1);
+            guard.reconnect_at = None;
             (
                 guard.disconnect_tx.take(),
                 guard.session_task.take(),
@@ -400,16 +443,24 @@ impl ServiceManager {
         if let Some(tx) = disc_tx {
             let _ = tx.send(true);
         }
-        if let Some(handle) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(6), handle).await;
+        if let Some(mut handle) = task {
+            if tokio::time::timeout(Duration::from_secs(4), &mut handle)
+                .await
+                .is_err()
+            {
+                warn!("Active VPN session did not exit within 4s; aborting task cleanly");
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 
     async fn snapshot(&self) -> DaemonStateSnapshot {
-        let (phase, active_cgroup, auto_reconnect, reconnect_count, metrics) = {
+        let (phase, reconnect_at, active_cgroup, auto_reconnect, reconnect_count, metrics) = {
             let guard = self.state.lock().await;
             (
                 guard.phase.clone(),
+                guard.reconnect_at,
                 guard.active_cgroup.clone(),
                 guard.auto_reconnect,
                 guard.reconnect_count,
@@ -435,6 +486,21 @@ impl ServiceManager {
                 s.proc_count = procs.len();
                 ConnectionPhase::Connected(s)
             }
+            ConnectionPhase::Reconnecting {
+                profile_name,
+                gateway,
+                attempt,
+                next_retry_secs,
+                last_error,
+            } => ConnectionPhase::Reconnecting {
+                profile_name,
+                gateway,
+                attempt,
+                next_retry_secs: reconnect_at
+                    .map(|at| at.saturating_duration_since(Instant::now()).as_secs())
+                    .unwrap_or(next_retry_secs),
+                last_error,
+            },
             other => other,
         };
 
@@ -527,7 +593,10 @@ pub async fn run_persistent_daemon(opts: ServiceOptions) -> Result<()> {
     }
 
     let _ = shutdown_tx.send(true);
-    mgr.stop_active_session().await;
+    {
+        let _lc = mgr.lifecycle_lock.lock().await;
+        mgr.stop_active_session().await;
+    }
     ipc_task.abort();
     let _ = std::fs::remove_file(&opts.socket_path);
     info!("rusty-vpnclient daemon stopped cleanly.");
@@ -705,30 +774,33 @@ async fn dispatch_service_request(
                 };
             }
 
+            let _lc = mgr.lifecycle_lock.lock().await;
             mgr.stop_active_session().await;
 
             let (disc_tx, disc_rx) = watch::channel(false);
             let reconnect_now = Arc::new(Notify::new());
             let metrics = Arc::new(DaemonMetrics::default());
 
-            {
-                let mut guard = mgr.state.lock().await;
-                guard.active_cgroup = profile.cgroup.clone();
-                guard.active_cgroup_ino = None;
-                guard.auto_reconnect = auto_reconnect;
-                guard.reconnect_count = 0;
-                guard.metrics = Some(Arc::clone(&metrics));
-                guard.disconnect_tx = Some(disc_tx);
-                guard.reconnect_now = Arc::clone(&reconnect_now);
-                guard.phase = ConnectionPhase::Connecting {
-                    profile_name: profile_name.clone(),
-                    gateway: format!("{host}:{port}"),
-                };
-            }
+            let mut guard = mgr.state.lock().await;
+            let session_id = guard.current_session_id.wrapping_add(1);
+            guard.current_session_id = session_id;
+            guard.reconnect_at = None;
+            guard.active_cgroup = profile.cgroup.clone();
+            guard.active_cgroup_ino = None;
+            guard.auto_reconnect = auto_reconnect;
+            guard.reconnect_count = 0;
+            guard.metrics = Some(Arc::clone(&metrics));
+            guard.disconnect_tx = Some(disc_tx);
+            guard.reconnect_now = Arc::clone(&reconnect_now);
+            guard.phase = ConnectionPhase::Connecting {
+                profile_name: profile_name.clone(),
+                gateway: format!("{host}:{port}"),
+            };
 
             let mgr_c = Arc::clone(mgr);
             let task = tokio::spawn(run_managed_session(
                 mgr_c,
+                session_id,
                 ManagedSessionConfig {
                     profile_name,
                     profile: *profile,
@@ -750,7 +822,7 @@ async fn dispatch_service_request(
                 },
             ));
 
-            mgr.state.lock().await.session_task = Some(task);
+            guard.session_task = Some(task);
             IpcResponse::Ok
         }
         IpcRequest::SubmitOtp { code } => {
@@ -766,16 +838,9 @@ async fn dispatch_service_request(
             }
         }
         IpcRequest::CancelAuth => {
-            let (otp_tx, disc_tx) = {
-                let mut guard = mgr.state.lock().await;
-                (guard.pending_otp.take(), guard.disconnect_tx.clone())
-            };
-            if let Some(sender) = otp_tx {
-                let _ = sender.send(None);
-            }
-            if let Some(dtx) = disc_tx {
-                let _ = dtx.send(true);
-            }
+            let _lc = mgr.lifecycle_lock.lock().await;
+            mgr.stop_active_session().await;
+            mgr.set_phase(ConnectionPhase::Idle).await;
             IpcResponse::Ok
         }
         IpcRequest::ReconnectNow => {
@@ -784,6 +849,7 @@ async fn dispatch_service_request(
             IpcResponse::Ok
         }
         IpcRequest::Disconnect => {
+            let _lc = mgr.lifecycle_lock.lock().await;
             mgr.stop_active_session().await;
             mgr.set_phase(ConnectionPhase::Idle).await;
             IpcResponse::Ok
@@ -794,6 +860,7 @@ async fn dispatch_service_request(
             table,
             fwmark,
         } => {
+            let _lc = mgr.lifecycle_lock.lock().await;
             let phase = mgr.state.lock().await.phase.clone();
             if !matches!(
                 phase,
@@ -1011,7 +1078,35 @@ async fn teardown_guard_preserving_procs(
     }
 }
 
-async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionConfig) {
+fn route_diverged(
+    initial: &Option<GatewayRouteInfo>,
+    current: &Option<GatewayRouteInfo>,
+    session_local_ip: Option<IpAddr>,
+) -> bool {
+    let Some(curr) = current else {
+        return initial.is_some();
+    };
+    if let Some(init) = initial {
+        if curr.dev != init.dev {
+            return true;
+        }
+        if curr.src.is_some() && init.src.is_some() && curr.src != init.src {
+            return true;
+        }
+    }
+    if let (Some(lip), Some(csrc)) = (session_local_ip, curr.src) {
+        if csrc != lip {
+            return true;
+        }
+    }
+    false
+}
+
+async fn run_managed_session(
+    mgr: Arc<ServiceManager>,
+    session_id: u64,
+    mut cfg: ManagedSessionConfig,
+) {
     let host_header = if cfg.port == 443 {
         cfg.host.clone()
     } else {
@@ -1032,10 +1127,13 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         }
 
         if attempt == 0 {
-            mgr.set_phase(ConnectionPhase::Connecting {
-                profile_name: cfg.profile_name.clone(),
-                gateway: gateway_label.clone(),
-            })
+            mgr.set_phase_if_current(
+                session_id,
+                ConnectionPhase::Connecting {
+                    profile_name: cfg.profile_name.clone(),
+                    gateway: gateway_label.clone(),
+                },
+            )
             .await;
             mgr.push_log(format!(
                 "Connecting profile '{}' ({provider_label}) to {gateway_label}...",
@@ -1054,6 +1152,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         let prefer_fallback = attempt == 1 && last_resolved_addr.is_some();
         let mut session_res = try_connect_once(
             &mgr,
+            session_id,
             &cfg,
             &host_header,
             cookie_for_attempt.clone(),
@@ -1065,7 +1164,8 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
 
         if let Err(ref err) = session_res {
             let err_msg = format!("{err:#}");
-            if cookie_for_attempt.take().is_some()
+            if !*cfg.disconnect_rx.borrow()
+                && cookie_for_attempt.take().is_some()
                 && !cfg.secrets.password.is_empty()
                 && !is_retryable_connect_error(&err_msg)
                 && extract_untrusted_cert_fingerprint(&err_msg).is_none()
@@ -1075,6 +1175,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 cfg.secrets.last_cookie = None;
                 session_res = try_connect_once(
                     &mgr,
+                    session_id,
                     &cfg,
                     &host_header,
                     None,
@@ -1102,11 +1203,14 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 if let Some(fp) = extract_untrusted_cert_fingerprint(&msg) {
                     teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard)
                         .await;
-                    mgr.set_phase(ConnectionPhase::CertUntrusted {
-                        profile_name: cfg.profile_name.clone(),
-                        fingerprint: fp,
-                        message: msg,
-                    })
+                    mgr.set_phase_if_current(
+                        session_id,
+                        ConnectionPhase::CertUntrusted {
+                            profile_name: cfg.profile_name.clone(),
+                            fingerprint: fp,
+                            message: msg,
+                        },
+                    )
                     .await;
                     return;
                 }
@@ -1114,23 +1218,29 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 if !has_connected_once || !cfg.auto_reconnect || !is_retryable_connect_error(&msg) {
                     teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard)
                         .await;
-                    mgr.set_phase(ConnectionPhase::Error {
-                        profile_name: cfg.profile_name.clone(),
-                        message: msg,
-                    })
+                    mgr.set_phase_if_current(
+                        session_id,
+                        ConnectionPhase::Error {
+                            profile_name: cfg.profile_name.clone(),
+                            message: msg,
+                        },
+                    )
                     .await;
                     return;
                 }
 
                 attempt = attempt.saturating_add(1);
                 let wait_secs = reconnect_backoff_secs(attempt);
-                mgr.set_phase(ConnectionPhase::Reconnecting {
-                    profile_name: cfg.profile_name.clone(),
-                    gateway: gateway_label.clone(),
-                    attempt,
-                    next_retry_secs: wait_secs,
-                    last_error: msg,
-                })
+                mgr.set_phase_if_current(
+                    session_id,
+                    ConnectionPhase::Reconnecting {
+                        profile_name: cfg.profile_name.clone(),
+                        gateway: gateway_label.clone(),
+                        attempt,
+                        next_retry_secs: wait_secs,
+                        last_error: msg,
+                    },
+                )
                 .await;
 
                 if wait_for_retry_or_cancel(wait_secs, &mut cfg.disconnect_rx, &cfg.reconnect_now)
@@ -1145,10 +1255,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         cfg.secrets.last_cookie = session.session_cookie();
         last_resolved_addr = Some(session.resolved_addr());
         let tunnel_cfg = session.tunnel_config().clone();
-        let gateway_ip = match session.resolved_addr().ip() {
-            IpAddr::V4(ip) => Some(ip),
-            IpAddr::V6(_) => None,
-        };
+        let gateway_ip = Some(session.resolved_addr().ip());
         let gateway_is_udp = session.gateway_is_udp();
         let canonical_mapped =
             canonicalize_mapped_cidrs(&cfg.profile.mapped_cidrs).unwrap_or_default();
@@ -1156,7 +1263,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         let setup_res = if let (Some(ref t), Some(ref mut ng)) = (&tun, &mut net_guard) {
             ng.update_tunnel(t, &tunnel_cfg, gateway_ip)
                 .await
-                .map(|()| (ng.dns_port, ng.cgroup_ino))
+                .map(|()| (ng.dns_port, ng.cgroup_ino, ng.effective_mtu()))
         } else {
             match TunDevice::open(&cfg.profile.iface) {
                 Ok(opened) => {
@@ -1169,6 +1276,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                         rule_prio: cfg.profile.rule_prio,
                         dns_capture: cfg.profile.dns_capture,
                         dns_fallback_on_nxdomain: cfg.profile.dns_fallback_on_nxdomain,
+                        bypass_tailscale: cfg.profile.bypass_tailscale,
                         route_all_host: cfg.profile.route_all_host,
                         split_tunnel: cfg.profile.split_tunnel,
                         extra_routes: cfg.profile.extra_routes.clone(),
@@ -1184,9 +1292,10 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                         Ok(ng) => {
                             let port = ng.dns_port;
                             let ino = ng.cgroup_ino;
+                            let eff_mtu = ng.effective_mtu();
                             tun = Some(t);
                             net_guard = Some(ng);
-                            Ok((port, ino))
+                            Ok((port, ino, eff_mtu))
                         }
                         Err(e) => Err(e),
                     }
@@ -1195,18 +1304,26 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
             }
         };
 
-        let (dns_port, cgroup_ino) = match setup_res {
+        let (dns_port, cgroup_ino, active_mtu) = match setup_res {
             Ok(vals) => vals,
             Err(e) => {
                 let msg = format!("Network setup failed: {e:#}");
                 mgr.push_log(msg.clone()).await;
                 session.logout().await;
                 teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard).await;
-                mgr.state.lock().await.active_cgroup_ino = None;
-                mgr.set_phase(ConnectionPhase::Error {
-                    profile_name: cfg.profile_name.clone(),
-                    message: msg,
-                })
+                {
+                    let mut guard = mgr.state.lock().await;
+                    if guard.current_session_id == session_id {
+                        guard.active_cgroup_ino = None;
+                    }
+                }
+                mgr.set_phase_if_current(
+                    session_id,
+                    ConnectionPhase::Error {
+                        profile_name: cfg.profile_name.clone(),
+                        message: msg,
+                    },
+                )
                 .await;
                 return;
             }
@@ -1224,6 +1341,12 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         has_connected_once = true;
         {
             let mut guard = mgr.state.lock().await;
+            if guard.current_session_id != session_id {
+                drop(guard);
+                session.logout().await;
+                teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard).await;
+                return;
+            }
             guard.active_cgroup_ino = Some(cgroup_ino);
             if attempt > 0 {
                 guard.reconnect_count = guard.reconnect_count.saturating_add(1);
@@ -1239,31 +1362,37 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         let tun_ref = Arc::clone(tun.as_ref().unwrap());
         let proc_count = list_pids(&cfg.profile.cgroup).map(|v| v.len()).unwrap_or(0);
 
-        mgr.set_phase(ConnectionPhase::Connected(StatusInfo {
-            profile_name: cfg.profile_name.clone(),
-            provider: provider_label.clone(),
-            gateway: gateway_label.clone(),
-            iface: tun_ref.name().to_string(),
-            local_ip: tunnel_cfg.local_ip.to_string(),
-            peer_ip: tunnel_cfg.peer_ip.to_string(),
-            mtu: tunnel_cfg.mtu,
-            dns_servers: tunnel_cfg
-                .dns_servers
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            dns_port,
-            cgroup: cfg.profile.cgroup.clone(),
-            mode: mode_label.clone(),
-            route_all_host: cfg.profile.route_all_host,
-            mapped_cidrs: canonical_mapped.clone(),
-            uptime_secs: cfg.metrics.started_at.elapsed().as_secs(),
-            tx_bytes: cfg.metrics.tx_bytes.load(Ordering::Relaxed),
-            rx_bytes: cfg.metrics.rx_bytes.load(Ordering::Relaxed),
-            tx_packets: cfg.metrics.tx_packets.load(Ordering::Relaxed),
-            rx_packets: cfg.metrics.rx_packets.load(Ordering::Relaxed),
-            proc_count,
-        }))
+        mgr.set_phase_if_current(
+            session_id,
+            ConnectionPhase::Connected(StatusInfo {
+                profile_name: cfg.profile_name.clone(),
+                provider: provider_label.clone(),
+                gateway: gateway_label.clone(),
+                iface: tun_ref.name().to_string(),
+                local_ip: tunnel_cfg.local_ip.to_string(),
+                peer_ip: tunnel_cfg.peer_ip.to_string(),
+                mtu: active_mtu,
+                dns_servers: tunnel_cfg
+                    .dns_servers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                dns_port,
+                cgroup: cfg.profile.cgroup.clone(),
+                mode: mode_label.clone(),
+                route_all_host: cfg.profile.route_all_host,
+                mapped_cidrs: canonical_mapped.clone(),
+                dns_capture: cfg.profile.dns_capture.to_string(),
+                split_tunnel: cfg.profile.split_tunnel,
+                allow_ipv6: cfg.profile.allow_ipv6,
+                uptime_secs: cfg.metrics.started_at.elapsed().as_secs(),
+                tx_bytes: cfg.metrics.tx_bytes.load(Ordering::Relaxed),
+                rx_bytes: cfg.metrics.rx_bytes.load(Ordering::Relaxed),
+                tx_packets: cfg.metrics.tx_packets.load(Ordering::Relaxed),
+                rx_packets: cfg.metrics.rx_packets.load(Ordering::Relaxed),
+                proc_count,
+            }),
+        )
         .await;
 
         let mapped_suffix = if canonical_mapped.is_empty() {
@@ -1272,17 +1401,18 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
             format!(", mapped=[{}]", canonical_mapped.join(", "))
         };
         mgr.push_log(format!(
-            "VPN active ({provider_label}): profile={}, iface={}, ip={} -> {}, mtu={}, mode=\"{}\", route_all_host={}, split_tunnel={}, dns_capture={}, dns_fallback={}, cgroup={}, table={}, fwmark=0x{:x}, dns=[{}]{mapped_suffix}",
+            "VPN active ({provider_label}): profile={}, iface={}, ip={} -> {}, mtu={}, mode=\"{}\", route_all_host={}, split_tunnel={}, dns_capture={}, dns_fallback={}, bypass_tailscale={}, cgroup={}, table={}, fwmark=0x{:x}, dns=[{}]{mapped_suffix}",
             cfg.profile_name,
             tun_ref.name(),
             tunnel_cfg.local_ip,
             tunnel_cfg.peer_ip,
-            tunnel_cfg.mtu,
+            active_mtu,
             mode_label,
             cfg.profile.route_all_host,
             cfg.profile.split_tunnel,
             cfg.profile.dns_capture,
             cfg.profile.dns_fallback_on_nxdomain,
+            cfg.profile.bypass_tailscale,
             cfg.profile.cgroup,
             cfg.profile.table,
             cfg.profile.fwmark,
@@ -1290,9 +1420,77 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         ))
         .await;
 
-        let drop_reason = session
-            .pump(tun_ref, Arc::clone(&cfg.metrics), &mut cfg.disconnect_rx)
-            .await;
+        let session_local_ip = session.local_addr().map(|a| a.ip());
+        let bypass = bypass_fwmark(cfg.profile.fwmark);
+        let initial_route = if !gateway_is_udp {
+            gateway_ip.and_then(|ip| probe_gateway_route(ip, bypass))
+        } else {
+            None
+        };
+        let mut nl_watcher = NetlinkRouteWatcher::open().ok();
+        let nl_grace_until = tokio::time::Instant::now() + Duration::from_millis(1500);
+
+        let (drop_reason, immediate_reconnect) = {
+            let pump_fut = session.pump(tun_ref, Arc::clone(&cfg.metrics), &mut cfg.disconnect_rx);
+            tokio::pin!(pump_fut);
+
+            loop {
+                tokio::select! {
+                    reason = &mut pump_fut => {
+                        break (reason, false);
+                    }
+                    nl_res = async {
+                        if let Some(ref mut w) = nl_watcher {
+                            w.wait_change(Duration::from_millis(350)).await
+                        } else {
+                            std::future::pending::<Result<()>>().await
+                        }
+                    } => {
+                        match nl_res {
+                            Ok(()) => {
+                                if tokio::time::Instant::now() < nl_grace_until {
+                                    continue;
+                                }
+                                if !gateway_is_udp {
+                                    if let Some(gw_ip) = gateway_ip {
+                                        let new_route = probe_gateway_route(gw_ip, bypass);
+                                        if route_diverged(&initial_route, &new_route, session_local_ip) {
+                                            let detail = match &new_route {
+                                                Some(r) => format!(
+                                                    "Host route to VPN gateway changed (now dev={} src={:?}); reconnecting immediately...",
+                                                    r.dev, r.src
+                                                ),
+                                                None => "Host route to VPN gateway vanished; reconnecting...".to_string(),
+                                            };
+                                            break (detail, new_route.is_some());
+                                        }
+                                    }
+                                }
+                                if let Some(ref mut ng) = net_guard {
+                                    match ng.refresh_host_env(gateway_is_udp).await {
+                                        Ok(true) => {
+                                            mgr.push_log(
+                                                "Host network changed; dynamically refreshed firewall/MTU."
+                                                    .to_string(),
+                                            )
+                                            .await;
+                                        }
+                                        Ok(false) => {}
+                                        Err(e) => {
+                                            warn!("Failed refreshing host environment after route change: {e:#}");
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                debug!("Netlink watcher ended ({e:#}); continuing without live route watch");
+                                nl_watcher = None;
+                            }
+                        }
+                    }
+                }
+            }
+        };
 
         if let Some(ref ng) = net_guard {
             ng.set_tunnel_ready(false);
@@ -1306,40 +1504,71 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
 
         if !cfg.auto_reconnect {
             teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard).await;
-            mgr.set_phase(ConnectionPhase::Error {
-                profile_name: cfg.profile_name.clone(),
-                message: drop_reason,
-            })
+            mgr.set_phase_if_current(
+                session_id,
+                ConnectionPhase::Error {
+                    profile_name: cfg.profile_name.clone(),
+                    message: drop_reason,
+                },
+            )
             .await;
             return;
         }
 
         attempt = 1;
-        let wait_secs = reconnect_backoff_secs(attempt);
-        mgr.set_phase(ConnectionPhase::Reconnecting {
-            profile_name: cfg.profile_name.clone(),
-            gateway: gateway_label.clone(),
-            attempt,
-            next_retry_secs: wait_secs,
-            last_error: drop_reason,
-        })
+        let wait_secs = if immediate_reconnect {
+            0
+        } else {
+            reconnect_backoff_secs(attempt)
+        };
+        mgr.set_phase_if_current(
+            session_id,
+            ConnectionPhase::Reconnecting {
+                profile_name: cfg.profile_name.clone(),
+                gateway: gateway_label.clone(),
+                attempt,
+                next_retry_secs: wait_secs,
+                last_error: drop_reason,
+            },
+        )
         .await;
 
-        if wait_for_retry_or_cancel(wait_secs, &mut cfg.disconnect_rx, &cfg.reconnect_now).await {
+        if wait_secs > 0
+            && wait_for_retry_or_cancel(wait_secs, &mut cfg.disconnect_rx, &cfg.reconnect_now).await
+        {
             break;
         }
     }
 
     teardown_guard_preserving_procs(&mgr, &cfg.profile.cgroup, &mut net_guard).await;
-    mgr.state.lock().await.active_cgroup_ino = None;
+    {
+        let mut guard = mgr.state.lock().await;
+        if guard.current_session_id == session_id {
+            guard.active_cgroup_ino = None;
+            guard.reconnect_at = None;
+            guard.phase = ConnectionPhase::Idle;
+        }
+    }
     drop(tun);
-    mgr.set_phase(ConnectionPhase::Idle).await;
     mgr.push_log("VPN disconnected cleanly; host network untouched.")
         .await;
 }
 
+async fn wait_for_disconnect(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn try_connect_once(
     mgr: &Arc<ServiceManager>,
+    session_id: u64,
     cfg: &ManagedSessionConfig,
     host_header: &str,
     pre_cookie: Option<String>,
@@ -1351,8 +1580,9 @@ async fn try_connect_once(
     let mgr_c = Arc::clone(mgr);
     let profile_name = cfg.profile_name.clone();
     let disc_rx = cfg.disconnect_rx.clone();
+    let mut cancel_rx = cfg.disconnect_rx.clone();
 
-    VpnSession::connect(
+    let connect_fut = VpnSession::connect(
         ConnectContext {
             profile: cfg.profile.clone(),
             host: cfg.host.clone(),
@@ -1374,6 +1604,9 @@ async fn try_connect_once(
             let pname = profile_name.clone();
             let mut disc = disc_rx.clone();
             async move {
+                if *disc.borrow() {
+                    bail!("2FA cancelled by user");
+                }
                 if let Some(code) = pre_otp {
                     return Ok(code);
                 }
@@ -1381,7 +1614,11 @@ async fn try_connect_once(
                 let (tx, rx) = oneshot::channel();
                 {
                     let mut guard = mgr_inner.state.lock().await;
+                    if guard.current_session_id != session_id {
+                        bail!("2FA cancelled by user");
+                    }
                     guard.pending_otp = Some(tx);
+                    guard.reconnect_at = None;
                     guard.phase = ConnectionPhase::OtpRequired {
                         profile_name: pname,
                         prompt: chal.prompt,
@@ -1390,7 +1627,7 @@ async fn try_connect_once(
                 }
 
                 tokio::select! {
-                    _ = disc.changed() => {
+                    _ = wait_for_disconnect(&mut disc) => {
                         bail!("2FA cancelled by user");
                     }
                     _ = tokio::time::sleep(Duration::from_secs(120)) => {
@@ -1406,8 +1643,14 @@ async fn try_connect_once(
                 }
             }
         },
-    )
-    .await
+    );
+
+    tokio::select! {
+        _ = wait_for_disconnect(&mut cancel_rx) => {
+            bail!("connection cancelled by user");
+        }
+        res = connect_fut => res,
+    }
 }
 
 async fn wait_for_retry_or_cancel(
@@ -1416,7 +1659,7 @@ async fn wait_for_retry_or_cancel(
     reconnect_now: &Notify,
 ) -> bool {
     tokio::select! {
-        _ = disconnect_rx.changed() => *disconnect_rx.borrow(),
+        _ = wait_for_disconnect(disconnect_rx) => true,
         _ = reconnect_now.notified() => false,
         _ = tokio::time::sleep(Duration::from_secs(secs)) => false,
     }

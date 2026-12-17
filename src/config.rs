@@ -251,6 +251,8 @@ pub struct ProfileConfig {
     pub dns_capture: DnsCaptureMode,
     #[serde(default = "default_true")]
     pub dns_fallback_on_nxdomain: bool,
+    #[serde(default = "default_true")]
+    pub bypass_tailscale: bool,
     #[serde(default)]
     pub route_all_host: bool,
     pub split_tunnel: bool,
@@ -283,6 +285,7 @@ impl Default for ProfileConfig {
             rule_prio: DEFAULT_RULE_PRIO,
             dns_capture: DnsCaptureMode::Resolv,
             dns_fallback_on_nxdomain: true,
+            bypass_tailscale: true,
             route_all_host: false,
             split_tunnel: false,
             extra_routes: Vec::new(),
@@ -358,15 +361,30 @@ impl ProfileConfig {
         if self.fwmark == 0 {
             bail!("fwmark must be non-zero");
         }
+        let bypass = bypass_fwmark(self.fwmark);
+        for (label, m) in [("fwmark", self.fwmark), ("bypass_fwmark", bypass)] {
+            if (m & 0x00ff_0000) == 0x0008_0000 || (m & 0x00ff_0000) == 0x0004_0000 {
+                bail!(
+                    "{label} 0x{m:x} collides with Tailscale fwmark mask 0x00ff0000 (0x40000/0x80000)"
+                );
+            }
+            if m == 0x0004_93e0 {
+                bail!("{label} 0x{m:x} collides with Surfshark fwmark 0x493e0");
+            }
+        }
+        if self.rule_prio == 0 || self.rule_prio >= 32766 {
+            bail!(
+                "invalid rule_prio {}: expected 1..=32000 (must precede Linux `main` table rule at priority 32766)",
+                self.rule_prio
+            );
+        }
         if self.mtu < 576 || self.mtu > 9000 {
             bail!("invalid mtu {}: expected 576..=9000", self.mtu);
         }
         for route in &self.extra_routes {
             validate_ipv4_cidr(route)?;
         }
-        for cidr in &self.mapped_cidrs {
-            validate_mapped_cidr(cidr)?;
-        }
+        canonicalize_mapped_cidrs(&self.mapped_cidrs)?;
         if self.provider == VpnProvider::WireGuard {
             if let Some(ref addr) = self.wireguard.address {
                 if !addr.trim().is_empty() {
@@ -399,6 +417,14 @@ impl ProfileConfig {
             }
         }
         Ok(())
+    }
+}
+
+pub fn fwmark_mask(fwmark: u32) -> u32 {
+    if fwmark <= 0xffff && bypass_fwmark(fwmark) <= 0xffff {
+        0x0000_ffff
+    } else {
+        0xffff_ffff
     }
 }
 
@@ -592,6 +618,11 @@ pub fn canonicalize_mapped_cidrs(raw: &[String]) -> Result<Vec<String>> {
         if !out.contains(&c) {
             out.push(c);
         }
+    }
+    if out.iter().any(|c| c == "0.0.0.0/1") && out.iter().any(|c| c == "128.0.0.0/1") {
+        bail!(
+            "mapped_cidrs cannot combine 0.0.0.0/1 and 128.0.0.0/1 (covers entire IPv4 space); use `route_all_host = true` (--all-traffic) instead"
+        );
     }
     Ok(out)
 }
@@ -1119,6 +1150,31 @@ host = "vpn.example.com"
         assert_eq!(bypass_fwmark(0x5650), 0x5651);
         assert_ne!(bypass_fwmark(1), 0);
         assert_ne!(bypass_fwmark(1), 1);
+        assert_eq!(fwmark_mask(0x5650), 0x0000_ffff);
+        assert_eq!(fwmark_mask(0x1_5650), 0xffff_ffff);
+
+        assert!(canonicalize_mapped_cidrs(&["0.0.0.0/1".into(), "128.0.0.0/1".into()]).is_err());
+
+        let mut bad_prio = ProfileConfig {
+            rule_prio: 0,
+            ..Default::default()
+        };
+        assert!(bad_prio.validate().is_err());
+        bad_prio.rule_prio = 32766;
+        assert!(bad_prio.validate().is_err());
+        bad_prio.rule_prio = 100;
+        assert!(bad_prio.validate().is_ok());
+        assert!(bad_prio.bypass_tailscale);
+
+        let mut bad_mark = ProfileConfig {
+            fwmark: 0x80000,
+            ..Default::default()
+        };
+        assert!(bad_mark.validate().is_err());
+        bad_mark.fwmark = 0x493e0;
+        assert!(bad_mark.validate().is_err());
+        bad_mark.fwmark = 0x493e1;
+        assert!(bad_mark.validate().is_err());
 
         let toml_all = r#"
 [profiles.work]

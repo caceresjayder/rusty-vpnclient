@@ -42,8 +42,13 @@ pub enum TrayAction {
     ConnectProfile(String),
     Disconnect,
     ReconnectNow,
-    LaunchApp { name: String, command: String },
-    OpenUi { profile: Option<String> },
+    LaunchApp {
+        name: String,
+        command: String,
+    },
+    OpenUi {
+        profile: Option<String>,
+    },
     ToggleAutostart(bool),
     ToggleRouteAllHost(bool),
     ReloadConfig,
@@ -51,6 +56,10 @@ pub enum TrayAction {
     InstallUpdate(String),
     UpdateCheckFinished(std::result::Result<UpdateCheckResult, String>),
     UpdateInstallFinished(std::result::Result<UpdateOutcome, String>),
+    ActionFinished {
+        notice: Option<String>,
+        refresh_phase: bool,
+    },
     Quit,
 }
 
@@ -149,7 +158,7 @@ impl TrayPhaseKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrayVisualSnapshot {
     phase: TrayPhaseKey,
-    profile_modes: Vec<(String, bool)>,
+    profile_modes: Vec<(String, VpnProvider, Option<String>, bool)>,
     saved_apps: Vec<(String, String)>,
     autostart_enabled: bool,
     last_notice: Option<String>,
@@ -175,10 +184,10 @@ fn build_visual_snapshot(
     update_available: Option<&str>,
     update_busy: bool,
 ) -> TrayVisualSnapshot {
-    let mut profile_modes: Vec<(String, bool)> = cfg
+    let mut profile_modes: Vec<(String, VpnProvider, Option<String>, bool)> = cfg
         .profiles
         .iter()
-        .map(|(k, p)| (k.clone(), p.route_all_host))
+        .map(|(k, p)| (k.clone(), p.provider, p.host.clone(), p.route_all_host))
         .collect();
     profile_modes.sort_by(|a, b| a.0.cmp(&b.0));
     TrayVisualSnapshot {
@@ -570,12 +579,15 @@ impl Tray for VpnTray {
                 .or_else(|| self.config.default_profile.clone())
                 .or_else(|| profile_names.first().cloned());
             if let Some(target_name) = target_prof_name {
-                let route_all = self
-                    .config
-                    .profiles
-                    .get(&target_name)
-                    .map(|p| p.route_all_host)
-                    .unwrap_or(false);
+                let route_all = match &self.phase {
+                    Some(ConnectionPhase::Connected(ref s)) => s.route_all_host,
+                    _ => self
+                        .config
+                        .profiles
+                        .get(&target_name)
+                        .map(|p| p.route_all_host)
+                        .unwrap_or(false),
+                };
                 let tx = self.action_tx.clone();
                 let next_route_all = !route_all;
                 items.push(
@@ -1160,39 +1172,69 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                     }
                     TrayAction::ConnectProfile(name) => {
                         let (new_cfg, new_mtime) = load_config_or_default(&config_path);
-                        cfg = new_cfg;
+                        cfg = new_cfg.clone();
                         last_mtime = new_mtime;
                         last_notice = None;
-                        if let Err(e) = connect_profile_from_tray(&name, &cfg, socket_override.as_deref()).await {
-                            let msg = format!("{e:#}");
-                            warn!("tray connect failed: {msg}");
-                            send_desktop_notification("Rusty VPNClient", &msg);
-                            last_notice = Some(msg);
-                        } else {
-                            let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                            last_phase = poll_daemon_phase(&sock).await;
-                        }
+                        let sock_ov = socket_override.clone();
+                        let tx = action_tx_loop.clone();
+                        tokio::spawn(async move {
+                            let notice = match connect_profile_from_tray(
+                                &name,
+                                &new_cfg,
+                                sock_ov.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(()) => None,
+                                Err(e) => {
+                                    let msg = format!("{e:#}");
+                                    warn!("tray connect failed: {msg}");
+                                    send_desktop_notification("Rusty VPNClient", &msg);
+                                    Some(msg)
+                                }
+                            };
+                            let _ = tx.send(TrayAction::ActionFinished {
+                                notice,
+                                refresh_phase: true,
+                            });
+                        });
                     }
                     TrayAction::Disconnect => {
                         last_notice = None;
-                        let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                        match send_ipc_request(&sock, &IpcRequest::Disconnect).await {
-                            Ok(IpcResponse::Ok) => {
-                                last_phase = poll_daemon_phase(&sock).await;
-                            }
-                            Ok(IpcResponse::Error { message }) => {
-                                last_notice = Some(message);
-                            }
-                            Err(e) => {
-                                last_notice = Some(format!("{e:#}"));
-                            }
-                            _ => {}
-                        }
+                        let sock = active_socket_for_phase(
+                            &cfg,
+                            last_phase.as_ref(),
+                            socket_override.as_deref(),
+                        );
+                        let tx = action_tx_loop.clone();
+                        tokio::spawn(async move {
+                            let notice = match send_ipc_request(&sock, &IpcRequest::Disconnect).await
+                            {
+                                Ok(IpcResponse::Ok) => None,
+                                Ok(IpcResponse::Error { message }) => Some(message),
+                                Err(e) => Some(format!("{e:#}")),
+                                _ => None,
+                            };
+                            let _ = tx.send(TrayAction::ActionFinished {
+                                notice,
+                                refresh_phase: true,
+                            });
+                        });
                     }
                     TrayAction::ReconnectNow => {
-                        let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
-                        let _ = send_ipc_request(&sock, &IpcRequest::ReconnectNow).await;
-                        last_phase = poll_daemon_phase(&sock).await;
+                        let sock = active_socket_for_phase(
+                            &cfg,
+                            last_phase.as_ref(),
+                            socket_override.as_deref(),
+                        );
+                        let tx = action_tx_loop.clone();
+                        tokio::spawn(async move {
+                            let _ = send_ipc_request(&sock, &IpcRequest::ReconnectNow).await;
+                            let _ = tx.send(TrayAction::ActionFinished {
+                                notice: None,
+                                refresh_phase: true,
+                            });
+                        });
                     }
                     TrayAction::LaunchApp { name, command } => {
                         let sock = active_socket_for_phase(
@@ -1271,25 +1313,32 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                                 );
                                 if is_busy {
                                     last_notice = None;
-                                    if let Err(e) = connect_profile_from_tray(
-                                        &name,
-                                        &cfg,
-                                        socket_override.as_deref(),
-                                    )
-                                    .await
-                                    {
-                                        let msg = format!("{e:#}");
-                                        warn!("tray reconnect with updated scope failed: {msg}");
-                                        send_desktop_notification("Rusty VPNClient", &msg);
-                                        last_notice = Some(msg);
-                                    } else {
-                                        let sock = active_socket_for_phase(
-                                            &cfg,
-                                            last_phase.as_ref(),
-                                            socket_override.as_deref(),
-                                        );
-                                        last_phase = poll_daemon_phase(&sock).await;
-                                    }
+                                    let cfg_c = cfg.clone();
+                                    let sock_ov = socket_override.clone();
+                                    let tx = action_tx_loop.clone();
+                                    tokio::spawn(async move {
+                                        let notice = match connect_profile_from_tray(
+                                            &name,
+                                            &cfg_c,
+                                            sock_ov.as_deref(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => None,
+                                            Err(e) => {
+                                                let msg = format!("{e:#}");
+                                                warn!(
+                                                    "tray reconnect with updated scope failed: {msg}"
+                                                );
+                                                send_desktop_notification("Rusty VPNClient", &msg);
+                                                Some(msg)
+                                            }
+                                        };
+                                        let _ = tx.send(TrayAction::ActionFinished {
+                                            notice,
+                                            refresh_phase: true,
+                                        });
+                                    });
                                 } else {
                                     last_notice = Some(if enable {
                                         format!("{name}: Entire PC routing enabled")
@@ -1402,6 +1451,22 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                                 send_desktop_notification("Rusty VPNClient", &text);
                                 last_notice = Some(text);
                             }
+                        }
+                    }
+                    TrayAction::ActionFinished {
+                        notice,
+                        refresh_phase,
+                    } => {
+                        if let Some(msg) = notice {
+                            last_notice = Some(msg);
+                        }
+                        if refresh_phase {
+                            let sock = active_socket_for_phase(
+                                &cfg,
+                                last_phase.as_ref(),
+                                socket_override.as_deref(),
+                            );
+                            last_phase = poll_daemon_phase(&sock).await;
                         }
                     }
                     TrayAction::Quit => {
@@ -1723,6 +1788,9 @@ mod tests {
             mode: "full-tunnel".into(),
             route_all_host: false,
             mapped_cidrs: vec!["10.10.0.0/16".into()],
+            dns_capture: "resolv".into(),
+            split_tunnel: false,
+            allow_ipv6: false,
             uptime_secs: 42,
             tx_bytes: 100,
             rx_bytes: 200,

@@ -1,5 +1,4 @@
 use std::io::{self, BufRead, Write};
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -318,10 +317,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     .await?;
 
     let tunnel_cfg = session.tunnel_config().clone();
-    let gateway_ip = match session.resolved_addr().ip() {
-        IpAddr::V4(ip) => Some(ip),
-        IpAddr::V6(_) => None,
-    };
+    let gateway_ip = Some(session.resolved_addr().ip());
     let gateway_is_udp = session.gateway_is_udp();
     let canonical_mapped = canonicalize_mapped_cidrs(&opts.profile.mapped_cidrs)?;
     info!(
@@ -342,6 +338,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         rule_prio: opts.profile.rule_prio,
         dns_capture: opts.profile.dns_capture,
         dns_fallback_on_nxdomain: opts.profile.dns_fallback_on_nxdomain,
+        bypass_tailscale: opts.profile.bypass_tailscale,
         route_all_host: opts.profile.route_all_host,
         split_tunnel: opts.profile.split_tunnel,
         extra_routes: opts.profile.extra_routes.clone(),
@@ -355,6 +352,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     };
 
     let mut net_guard = NetGuard::setup(net_params, &tun, &tunnel_cfg).await?;
+    let active_mtu = net_guard.effective_mtu();
 
     let socket_path = PathBuf::from(&opts.profile.socket_path);
     let tracked_path = tracked_procs_path_for_socket(&socket_path);
@@ -402,7 +400,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         iface: tun.name().to_string(),
         local_ip: tunnel_cfg.local_ip.to_string(),
         peer_ip: tunnel_cfg.peer_ip.to_string(),
-        mtu: tunnel_cfg.mtu,
+        mtu: active_mtu,
         dns_servers: tunnel_cfg
             .dns_servers
             .iter()
@@ -412,6 +410,9 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         mode: mode_label.clone(),
         route_all_host: opts.profile.route_all_host,
         mapped_cidrs: canonical_mapped.clone(),
+        dns_capture: opts.profile.dns_capture.to_string(),
+        split_tunnel: opts.profile.split_tunnel,
+        allow_ipv6: opts.profile.allow_ipv6,
         metrics: Arc::clone(&metrics),
         shutdown_tx: shutdown_tx.clone(),
         allow_cgroup_ops: true,
@@ -427,7 +428,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
             iface: tun.name().to_string(),
             local_ip: tunnel_cfg.local_ip.to_string(),
             peer_ip: tunnel_cfg.peer_ip.to_string(),
-            mtu: tunnel_cfg.mtu,
+            mtu: active_mtu,
             dns_servers: tunnel_cfg
                 .dns_servers
                 .iter()
@@ -464,19 +465,28 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         _ = sigint.recv() => {
             info!("Received SIGINT; shutting down...");
             let _ = pump_disc_tx.send(true);
-            let _ = pump_task.await;
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut pump_task).await.is_err() {
+                pump_task.abort();
+                let _ = pump_task.await;
+            }
             "VPN disconnected (SIGINT)".to_string()
         }
         _ = sigterm.recv() => {
             info!("Received SIGTERM; shutting down...");
             let _ = pump_disc_tx.send(true);
-            let _ = pump_task.await;
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut pump_task).await.is_err() {
+                pump_task.abort();
+                let _ = pump_task.await;
+            }
             "VPN disconnected (SIGTERM)".to_string()
         }
         _ = shutdown_rx.changed() => {
             info!("Shutdown requested; tearing down...");
             let _ = pump_disc_tx.send(true);
-            let _ = pump_task.await;
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut pump_task).await.is_err() {
+                pump_task.abort();
+                let _ = pump_task.await;
+            }
             "VPN disconnected cleanly".to_string()
         }
         res = &mut pump_task => {

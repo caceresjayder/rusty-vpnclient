@@ -2,9 +2,9 @@ pub mod framing;
 pub mod xml;
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tokio::io::AsyncWriteExt;
@@ -15,9 +15,11 @@ use tracing::{debug, info, warn};
 
 use crate::ipc::DaemonMetrics;
 use crate::net::tun::TunDevice;
-use crate::providers::http_util::{percent_encode_form, send_http_request, HttpEndpoint};
-use crate::providers::tls::{self, connect_tls_addr_marked, TlsVerifyMode};
-use crate::providers::{AuthChallenge, ConnectContext, TunnelConfig};
+use crate::providers::http_util::{
+    percent_encode_form, send_http_logout_request, send_http_request, HttpEndpoint,
+};
+use crate::providers::tls::{self, connect_tunnel_tls_addr_marked, TlsVerifyMode};
+use crate::providers::{wait_disconnect, AbortOnDrop, AuthChallenge, ConnectContext, TunnelConfig};
 
 const USER_AGENT: &str = "PAN GlobalProtect";
 
@@ -268,9 +270,13 @@ impl GlobalProtectSession {
                 IpAddr::V6(_) => local_ip,
             });
 
-        let mut stream =
-            connect_tls_addr_marked(resolved_addr, &active_host, &ctx.tls_mode, ctx.bypass_mark)
-                .await?;
+        let mut stream = connect_tunnel_tls_addr_marked(
+            resolved_addr,
+            &active_host,
+            &ctx.tls_mode,
+            ctx.bypass_mark,
+        )
+        .await?;
 
         let tunnel_path = format!(
             "/ssl-tunnel-connect.sslvpn?user={}&authcookie={}",
@@ -338,7 +344,7 @@ impl GlobalProtectSession {
             percent_encode_form(&self.user),
             percent_encode_form(&self.domain),
         );
-        let _ = send_http_request(
+        let _ = send_http_logout_request(
             &ep,
             "POST",
             "/ssl-vpn/logout.esp",
@@ -346,7 +352,6 @@ impl GlobalProtectSession {
             Some("application/x-www-form-urlencoded"),
             &[],
             Some(&body),
-            Duration::from_secs(5),
         )
         .await;
     }
@@ -366,28 +371,61 @@ impl GlobalProtectSession {
         let portal = self.portal.clone();
         let user = self.user.clone();
         let domain = self.domain.clone();
+        let tun_mtu = self.tunnel_config.mtu;
 
         let (mut tls_rx, mut tls_tx) = tokio::io::split(self.stream);
-        let (out_tx, mut out_rx) = mpsc::channel::<(u16, Vec<u8>)>(1024);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<(u16, Vec<u8>)>(64);
+        let (data_tx, mut data_rx) = mpsc::channel::<(u16, Vec<u8>)>(1024);
         let (drop_tx, mut drop_rx) = mpsc::unbounded_channel::<String>();
+        let started_at = Instant::now();
+        let last_rx_secs = Arc::new(AtomicU64::new(0));
 
         let drop_w = drop_tx.clone();
-        let writer_task = tokio::spawn(async move {
-            while let Some((ethertype, payload)) = out_rx.recv().await {
-                if let Err(e) = framing::write_gp_frame(&mut tls_tx, ethertype, &payload).await {
-                    let _ = drop_w.send(format!("GlobalProtect tunnel write error: {e}"));
-                    break;
+        let _writer_task = AbortOnDrop(tokio::spawn(async move {
+            let mut ctrl_closed = false;
+            let mut data_closed = false;
+            loop {
+                let (ethertype, payload) = tokio::select! {
+                    biased;
+                    c = ctrl_rx.recv(), if !ctrl_closed => match c {
+                        Some(v) => v,
+                        None => { ctrl_closed = true; continue; }
+                    },
+                    d = data_rx.recv(), if !data_closed => match d {
+                        Some(v) => v,
+                        None => { data_closed = true; continue; }
+                    },
+                    else => break,
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    framing::write_gp_frame(&mut tls_tx, ethertype, &payload),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        let _ = drop_w.send(format!("GlobalProtect tunnel write error: {e}"));
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = drop_w
+                            .send("GlobalProtect tunnel write timed out after 10s".to_string());
+                        break;
+                    }
                 }
             }
-        });
+        }));
 
         let tun_w = Arc::clone(&tun);
         let metrics_r = Arc::clone(&metrics);
+        let last_rx_r = Arc::clone(&last_rx_secs);
         let drop_r = drop_tx.clone();
-        let reader_task = tokio::spawn(async move {
+        let _reader_task = AbortOnDrop(tokio::spawn(async move {
             loop {
                 match framing::read_gp_frame(&mut tls_rx).await {
                     Ok(frame) => {
+                        last_rx_r.store(started_at.elapsed().as_secs(), Ordering::Relaxed);
                         if frame.ethertype == framing::GP_ETHERTYPE_IPV4
                             && frame.payload.first().map(|b| b >> 4) == Some(4)
                         {
@@ -407,13 +445,14 @@ impl GlobalProtectSession {
                     }
                 }
             }
-        });
+        }));
 
         let tun_r = Arc::clone(&tun);
-        let out_tx_tun = out_tx.clone();
+        let data_tx_tun = data_tx.clone();
         let metrics_t = Arc::clone(&metrics);
-        let tun_reader_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 4096];
+        let _tun_reader_task = AbortOnDrop(tokio::spawn(async move {
+            let buf_len = usize::from(tun_mtu).saturating_add(128).max(4096);
+            let mut buf = vec![0u8; buf_len];
             loop {
                 match tun_r.read_packet(&mut buf).await {
                     Ok(n) if n > 0 => {
@@ -422,12 +461,11 @@ impl GlobalProtectSession {
                         }
                         metrics_t.tx_packets.fetch_add(1, Ordering::Relaxed);
                         metrics_t.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        if out_tx_tun
-                            .send((framing::GP_ETHERTYPE_IPV4, buf[..n].to_vec()))
-                            .await
-                            .is_err()
+                        match data_tx_tun.try_send((framing::GP_ETHERTYPE_IPV4, buf[..n].to_vec()))
                         {
-                            break;
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
                     Ok(_) => {}
@@ -437,26 +475,40 @@ impl GlobalProtectSession {
                     }
                 }
             }
-        });
+        }));
 
-        let out_tx_k = out_tx.clone();
-        let keepalive_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(20));
+        let ctrl_tx_k = ctrl_tx.clone();
+        let drop_k = drop_tx.clone();
+        let last_rx_k = Arc::clone(&last_rx_secs);
+        let _keepalive_task = AbortOnDrop(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
             interval.tick().await;
             loop {
                 interval.tick().await;
-                if out_tx_k
-                    .send((framing::GP_ETHERTYPE_KEEPALIVE, Vec::new()))
-                    .await
-                    .is_err()
-                {
+                let idle_secs = started_at
+                    .elapsed()
+                    .as_secs()
+                    .saturating_sub(last_rx_k.load(Ordering::Relaxed));
+                if idle_secs >= 35 {
+                    let _ = drop_k.send(format!(
+                        "GlobalProtect keepalive timed out (no gateway traffic for {idle_secs}s)"
+                    ));
                     break;
                 }
+                match ctrl_tx_k.try_send((framing::GP_ETHERTYPE_KEEPALIVE, Vec::new())) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let _ = drop_k
+                            .send("GlobalProtect keepalive control queue saturated".to_string());
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
             }
-        });
+        }));
 
         let reason = tokio::select! {
-            _ = disconnect_rx.changed() => {
+            _ = wait_disconnect(disconnect_rx) => {
                 let ep = HttpEndpoint {
                     tls_mode: &tls_mode,
                     resolved_addr,
@@ -472,7 +524,7 @@ impl GlobalProtectSession {
                     percent_encode_form(&user),
                     percent_encode_form(&domain),
                 );
-                let _ = send_http_request(
+                let _ = send_http_logout_request(
                     &ep,
                     "POST",
                     "/ssl-vpn/logout.esp",
@@ -480,7 +532,6 @@ impl GlobalProtectSession {
                     Some("application/x-www-form-urlencoded"),
                     &[],
                     Some(&body),
-                    Duration::from_secs(5),
                 )
                 .await;
                 "disconnected by user".to_string()
@@ -490,11 +541,8 @@ impl GlobalProtectSession {
             }
         };
 
-        drop(out_tx);
-        tun_reader_task.abort();
-        reader_task.abort();
-        keepalive_task.abort();
-        writer_task.abort();
+        drop(ctrl_tx);
+        drop(data_tx);
         if reason != "disconnected by user" {
             warn!("GlobalProtect VPN session interrupted: {reason}");
         }

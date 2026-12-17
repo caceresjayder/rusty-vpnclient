@@ -86,6 +86,12 @@ pub struct StatusInfo {
     pub route_all_host: bool,
     #[serde(default)]
     pub mapped_cidrs: Vec<String>,
+    #[serde(default)]
+    pub dns_capture: String,
+    #[serde(default)]
+    pub split_tunnel: bool,
+    #[serde(default)]
+    pub allow_ipv6: bool,
     pub uptime_secs: u64,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
@@ -219,6 +225,9 @@ pub struct IpcServerContext {
     pub mode: String,
     pub route_all_host: bool,
     pub mapped_cidrs: Vec<String>,
+    pub dns_capture: String,
+    pub split_tunnel: bool,
+    pub allow_ipv6: bool,
     pub metrics: Arc<DaemonMetrics>,
     pub shutdown_tx: watch::Sender<bool>,
     pub allow_cgroup_ops: bool,
@@ -700,6 +709,9 @@ fn build_foreground_status(ctx: &IpcServerContext) -> StatusInfo {
         mode: ctx.mode.clone(),
         route_all_host: ctx.route_all_host,
         mapped_cidrs: ctx.mapped_cidrs.clone(),
+        dns_capture: ctx.dns_capture.clone(),
+        split_tunnel: ctx.split_tunnel,
+        allow_ipv6: ctx.allow_ipv6,
         uptime_secs: ctx.metrics.started_at.elapsed().as_secs(),
         tx_bytes: ctx.metrics.tx_bytes.load(Ordering::Relaxed),
         rx_bytes: ctx.metrics.rx_bytes.load(Ordering::Relaxed),
@@ -709,29 +721,44 @@ fn build_foreground_status(ctx: &IpcServerContext) -> StatusInfo {
     }
 }
 
-pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse> {
-    let stream = UnixStream::connect(socket_path).await.with_context(|| {
-        format!(
-            "failed connecting to rusty-vpnclient daemon at {} (is `sudo rusty-vpnclient up` running?)",
-            socket_path.display()
-        )
-    })?;
-
-    let (read_half, mut write_half) = stream.into_split();
-    let mut json = serde_json::to_string(req)?;
-    json.push('\n');
-    write_half.write_all(json.as_bytes()).await?;
-    write_half.flush().await?;
-
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
-        bail!("rusty-vpnclient daemon closed IPC connection without a response");
+fn ipc_request_timeout(req: &IpcRequest) -> std::time::Duration {
+    match req {
+        IpcRequest::Connect { .. }
+        | IpcRequest::Disconnect
+        | IpcRequest::CancelAuth
+        | IpcRequest::Cleanup { .. } => std::time::Duration::from_secs(12),
+        _ => std::time::Duration::from_secs(5),
     }
-    let resp: IpcResponse =
-        serde_json::from_str(&line).context("malformed IPC response from daemon")?;
-    Ok(resp)
+}
+
+pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse> {
+    let dur = ipc_request_timeout(req);
+    tokio::time::timeout(dur, async {
+        let stream = UnixStream::connect(socket_path).await.with_context(|| {
+            format!(
+                "failed connecting to rusty-vpnclient daemon at {} (is `sudo rusty-vpnclient up` running?)",
+                socket_path.display()
+            )
+        })?;
+
+        let (read_half, mut write_half) = stream.into_split();
+        let mut json = serde_json::to_string(req)?;
+        json.push('\n');
+        write_half.write_all(json.as_bytes()).await?;
+        write_half.flush().await?;
+
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            bail!("rusty-vpnclient daemon closed IPC connection without a response");
+        }
+        let resp: IpcResponse =
+            serde_json::from_str(&line).context("malformed IPC response from daemon")?;
+        Ok(resp)
+    })
+    .await
+    .with_context(|| format!("IPC request to {} timed out after {}s", socket_path.display(), dur.as_secs()))?
 }
 
 pub fn default_socket_path_buf(s: &str) -> PathBuf {
@@ -771,6 +798,9 @@ mod tests {
             mode: "full-tunnel".into(),
             route_all_host: false,
             mapped_cidrs: vec![],
+            dns_capture: "resolv".into(),
+            split_tunnel: false,
+            allow_ipv6: false,
             metrics: Arc::new(DaemonMetrics::default()),
             shutdown_tx,
             allow_cgroup_ops: false,
@@ -841,6 +871,9 @@ mod tests {
             mode: "full-tunnel".into(),
             route_all_host: false,
             mapped_cidrs: vec![],
+            dns_capture: "resolv".into(),
+            split_tunnel: false,
+            allow_ipv6: false,
             metrics: Arc::new(DaemonMetrics::default()),
             shutdown_tx: shutdown_tx.clone(),
             allow_cgroup_ops: false,

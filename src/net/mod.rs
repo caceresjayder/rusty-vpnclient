@@ -1,11 +1,12 @@
 pub mod cgroup;
 pub mod dns;
+pub mod netlink;
 pub mod nft;
 pub mod resolved;
 pub mod routing;
 pub mod tun;
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::Result;
 use tracing::{info, warn};
@@ -14,10 +15,18 @@ use crate::config::{bypass_fwmark, DnsCaptureMode};
 use crate::net::dns::{
     effective_dns_upstreams, start_dns_forwarder, DnsForwarderConfig, DnsForwarderHandle,
 };
-use crate::net::nft::{apply_ruleset, collect_captured_dns_ips, delete_table, NftConfig};
-use crate::net::routing::{setup_routing, teardown_routing, RoutingParams};
+use crate::net::nft::{apply_ruleset, collect_captured_dns_ips, delete_table_for_iface, NftConfig};
+use crate::net::routing::{
+    clamp_tunnel_mtu, probe_gateway_route, set_iface_mtu, setup_routing, tailscale_is_present,
+    teardown_routing, RoutingParams,
+};
 use crate::net::tun::TunDevice;
 use crate::providers::TunnelConfig;
+
+fn is_in_cgnat(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    oct[0] == 100 && (64..=127).contains(&oct[1])
+}
 
 #[derive(Debug, Clone)]
 pub struct NetSetupParams {
@@ -28,11 +37,12 @@ pub struct NetSetupParams {
     pub rule_prio: u32,
     pub dns_capture: DnsCaptureMode,
     pub dns_fallback_on_nxdomain: bool,
+    pub bypass_tailscale: bool,
     pub route_all_host: bool,
     pub split_tunnel: bool,
     pub extra_routes: Vec<String>,
     pub mapped_cidrs: Vec<String>,
-    pub gateway_ip: Option<Ipv4Addr>,
+    pub gateway_ip: Option<IpAddr>,
     pub gateway_port: u16,
     pub gateway_is_udp: bool,
     pub allow_ipv6: bool,
@@ -45,6 +55,11 @@ pub struct NetGuard {
     dns_handle: Option<DnsForwarderHandle>,
     pub dns_port: u16,
     pub cgroup_ino: u64,
+    effective_mtu: u16,
+    local_ip: Ipv4Addr,
+    last_local_lans: Vec<String>,
+    last_captured_dns: Vec<Ipv4Addr>,
+    last_tailscale_active: bool,
     resolved_configured: bool,
     torn_down: bool,
 }
@@ -56,12 +71,40 @@ impl NetGuard {
         }
     }
 
+    pub fn effective_mtu(&self) -> u16 {
+        self.effective_mtu
+    }
+
+    fn compute_effective_mtu(params: &NetSetupParams, configured_mtu: u16) -> u16 {
+        let Some(gw_ip) = params.gateway_ip else {
+            return configured_mtu;
+        };
+        let outer = probe_gateway_route(gw_ip, bypass_fwmark(params.fwmark)).and_then(|r| r.mtu);
+        let clamped = clamp_tunnel_mtu(
+            configured_mtu,
+            outer,
+            params.gateway_is_udp,
+            gw_ip.is_ipv6(),
+        );
+        if clamped < configured_mtu {
+            warn!(
+                "Clamping tunnel MTU from {configured_mtu} to {clamped} (outer gateway path MTU={:?})",
+                outer
+            );
+        }
+        clamped
+    }
+
+    fn compute_tailscale_active(params: &NetSetupParams, local_ip: Ipv4Addr) -> bool {
+        params.bypass_tailscale && tailscale_is_present() && !is_in_cgnat(local_ip)
+    }
+
     /// Sets up all per-app network isolation resources in strict order:
     /// 1. cgroup v2 directory (must exist before nftables resolves its inode)
     /// 2. TUN device (already opened by caller so packet loop shares ownership)
     /// 3. Policy routing table & fwmark rule
     /// 4. Local DNS forwarder bound upstream via SO_BINDTODEVICE + SO_MARK
-    /// 5. Atomic nftables `table inet rusty_vpnclient`
+    /// 5. Atomic nftables `table inet rusty_vpnclient[_iface]`
     pub async fn setup(
         params: NetSetupParams,
         tun: &TunDevice,
@@ -76,23 +119,37 @@ impl NetGuard {
             params.cgroup, cgroup_ino
         );
 
+        if params.allow_ipv6 {
+            warn!(
+                "allow_ipv6=true: VPN tunnels currently carry IPv4 only; IPv6 traffic and IPv6 DNS will bypass the VPN"
+            );
+        }
+
+        let effective_mtu = Self::compute_effective_mtu(&params, tunnel.mtu);
+        let tailscale_active = Self::compute_tailscale_active(&params, tunnel.local_ip);
+
         let mut guard = Self {
             params: params.clone(),
             dns_handle: None,
             dns_port: 0,
             cgroup_ino,
+            effective_mtu,
+            local_ip: tunnel.local_ip,
+            last_local_lans: Vec::new(),
+            last_captured_dns: Vec::new(),
+            last_tailscale_active: tailscale_active,
             resolved_configured: false,
             torn_down: false,
         };
 
         let effective_upstreams = effective_dns_upstreams(&tunnel.dns_servers);
 
-        // 2. Configure TUN IP/MTU/rp_filter + policy routing table + ip rule
+        // 2. Configure TUN IP/MTU/rp_filter + src_valid_mark + policy routing table + ip rule
         let routing_params = RoutingParams {
             iface: tun.name().to_string(),
             local_ip: tunnel.local_ip,
             peer_ip: tunnel.peer_ip,
-            mtu: tunnel.mtu,
+            mtu: effective_mtu,
             table_id: params.table_id,
             fwmark: params.fwmark,
             rule_prio: params.rule_prio,
@@ -108,6 +165,11 @@ impl NetGuard {
         }
 
         // 3. Start local DNS forwarder
+        let tailscale_dns = if tailscale_active && params.route_all_host {
+            Some(Ipv4Addr::new(100, 100, 100, 100))
+        } else {
+            None
+        };
         let dns_cfg = DnsForwarderConfig {
             upstreams: effective_upstreams.clone(),
             dns_suffix: tunnel.dns_suffix.clone(),
@@ -116,6 +178,7 @@ impl NetGuard {
             fwmark: Some(params.fwmark),
             fallback_on_nxdomain: params.dns_fallback_on_nxdomain,
             fallback_bypass_mark: Some(bypass_fwmark(params.fwmark)),
+            tailscale_dns,
         };
         let dns_handle = match start_dns_forwarder(dns_cfg).await {
             Ok(h) => h,
@@ -129,11 +192,13 @@ impl NetGuard {
 
         // 4. Apply atomic nftables ruleset
         let captured_dns = collect_captured_dns_ips(params.dns_capture, "/etc/resolv.conf");
-        let local_lan_cidrs = if params.route_all_host {
+        let local_lan_cidrs = if params.route_all_host || !params.mapped_cidrs.is_empty() {
             routing::collect_local_lan_cidrs(tun.name())
         } else {
             Vec::new()
         };
+        guard.last_captured_dns = captured_dns.clone();
+        guard.last_local_lans = local_lan_cidrs.clone();
         let nft_cfg = NftConfig {
             cgroup: params.cgroup.clone(),
             iface: tun.name().to_string(),
@@ -145,9 +210,11 @@ impl NetGuard {
             route_all_host: params.route_all_host,
             mapped_cidrs: params.mapped_cidrs.clone(),
             local_lan_cidrs,
+            local_ip: Some(tunnel.local_ip),
             gateway_ip: params.gateway_ip,
             gateway_port: params.gateway_port,
             gateway_is_udp: params.gateway_is_udp,
+            bypass_tailscale: tailscale_active,
             allow_ipv6: params.allow_ipv6,
         };
         if let Err(e) = apply_ruleset(&nft_cfg) {
@@ -189,11 +256,17 @@ impl NetGuard {
         &mut self,
         tun: &TunDevice,
         tunnel: &TunnelConfig,
-        gateway_ip: Option<Ipv4Addr>,
+        gateway_ip: Option<IpAddr>,
     ) -> Result<()> {
         self.params.gateway_ip = gateway_ip;
+        self.local_ip = tunnel.local_ip;
         cgroup::ensure_cgroup(&self.params.cgroup)?;
         self.cgroup_ino = cgroup::cgroup_inode(&self.params.cgroup)?;
+
+        let effective_mtu = Self::compute_effective_mtu(&self.params, tunnel.mtu);
+        self.effective_mtu = effective_mtu;
+        let tailscale_active = Self::compute_tailscale_active(&self.params, tunnel.local_ip);
+        self.last_tailscale_active = tailscale_active;
 
         let effective_upstreams = effective_dns_upstreams(&tunnel.dns_servers);
 
@@ -201,7 +274,7 @@ impl NetGuard {
             iface: tun.name().to_string(),
             local_ip: tunnel.local_ip,
             peer_ip: tunnel.peer_ip,
-            mtu: tunnel.mtu,
+            mtu: effective_mtu,
             table_id: self.params.table_id,
             fwmark: self.params.fwmark,
             rule_prio: self.params.rule_prio,
@@ -213,6 +286,11 @@ impl NetGuard {
         };
         setup_routing(&routing_params)?;
 
+        let tailscale_dns = if tailscale_active && self.params.route_all_host {
+            Some(Ipv4Addr::new(100, 100, 100, 100))
+        } else {
+            None
+        };
         if let Some(ref dns_handle) = self.dns_handle {
             dns_handle
                 .update_config(DnsForwarderConfig {
@@ -223,16 +301,20 @@ impl NetGuard {
                     fwmark: Some(self.params.fwmark),
                     fallback_on_nxdomain: self.params.dns_fallback_on_nxdomain,
                     fallback_bypass_mark: Some(bypass_fwmark(self.params.fwmark)),
+                    tailscale_dns,
                 })
                 .await;
         }
 
         let captured_dns = collect_captured_dns_ips(self.params.dns_capture, "/etc/resolv.conf");
-        let local_lan_cidrs = if self.params.route_all_host {
+        let local_lan_cidrs = if self.params.route_all_host || !self.params.mapped_cidrs.is_empty()
+        {
             routing::collect_local_lan_cidrs(tun.name())
         } else {
             Vec::new()
         };
+        self.last_captured_dns = captured_dns.clone();
+        self.last_local_lans = local_lan_cidrs.clone();
         let nft_cfg = NftConfig {
             cgroup: self.params.cgroup.clone(),
             iface: tun.name().to_string(),
@@ -244,9 +326,11 @@ impl NetGuard {
             route_all_host: self.params.route_all_host,
             mapped_cidrs: self.params.mapped_cidrs.clone(),
             local_lan_cidrs,
+            local_ip: Some(tunnel.local_ip),
             gateway_ip: self.params.gateway_ip,
             gateway_port: self.params.gateway_port,
             gateway_is_udp: self.params.gateway_is_udp,
+            bypass_tailscale: tailscale_active,
             allow_ipv6: self.params.allow_ipv6,
         };
         apply_ruleset(&nft_cfg)?;
@@ -277,13 +361,86 @@ impl NetGuard {
         Ok(())
     }
 
+    /// Refreshes dynamic host LAN/Docker CIDRs, `/etc/resolv.conf` captured DNS servers,
+    /// Tailscale coexistence status, and (optionally) roaming WireGuard outer MTU clamping
+    /// when netlink signals host network changes. Returns `true` if rules or MTU changed.
+    pub async fn refresh_host_env(&mut self, allow_mtu_shrink: bool) -> Result<bool> {
+        let mut changed = false;
+
+        if allow_mtu_shrink {
+            let clamped = Self::compute_effective_mtu(&self.params, self.effective_mtu);
+            if clamped < self.effective_mtu {
+                if let Err(e) = set_iface_mtu(&self.params.iface, clamped) {
+                    warn!(
+                        "failed lowering {} MTU to {clamped}: {e:#}",
+                        self.params.iface
+                    );
+                } else {
+                    self.effective_mtu = clamped;
+                    changed = true;
+                }
+            }
+        }
+
+        let captured_dns = collect_captured_dns_ips(self.params.dns_capture, "/etc/resolv.conf");
+        let local_lan_cidrs = if self.params.route_all_host || !self.params.mapped_cidrs.is_empty()
+        {
+            routing::collect_local_lan_cidrs(&self.params.iface)
+        } else {
+            Vec::new()
+        };
+        let tailscale_active = Self::compute_tailscale_active(&self.params, self.local_ip);
+
+        if captured_dns != self.last_captured_dns
+            || local_lan_cidrs != self.last_local_lans
+            || tailscale_active != self.last_tailscale_active
+        {
+            if let Some(ref dns_handle) = self.dns_handle {
+                if tailscale_active != self.last_tailscale_active && self.params.route_all_host {
+                    let mut cfg = (*dns_handle.current_config().await).clone();
+                    cfg.tailscale_dns = if tailscale_active {
+                        Some(Ipv4Addr::new(100, 100, 100, 100))
+                    } else {
+                        None
+                    };
+                    dns_handle.update_config(cfg).await;
+                }
+            }
+            let nft_cfg = NftConfig {
+                cgroup: self.params.cgroup.clone(),
+                iface: self.params.iface.clone(),
+                fwmark: self.params.fwmark,
+                dns_port: self.dns_port,
+                dns_capture: self.params.dns_capture,
+                captured_dns_ips: captured_dns.clone(),
+                split_tunnel: self.params.split_tunnel,
+                route_all_host: self.params.route_all_host,
+                mapped_cidrs: self.params.mapped_cidrs.clone(),
+                local_lan_cidrs: local_lan_cidrs.clone(),
+                local_ip: Some(self.local_ip),
+                gateway_ip: self.params.gateway_ip,
+                gateway_port: self.params.gateway_port,
+                gateway_is_udp: self.params.gateway_is_udp,
+                bypass_tailscale: tailscale_active,
+                allow_ipv6: self.params.allow_ipv6,
+            };
+            apply_ruleset(&nft_cfg)?;
+            self.last_captured_dns = captured_dns;
+            self.last_local_lans = local_lan_cidrs;
+            self.last_tailscale_active = tailscale_active;
+            changed = true;
+        }
+
+        Ok(changed)
+    }
+
     pub fn teardown(&mut self) {
         if self.torn_down {
             return;
         }
         self.torn_down = true;
 
-        delete_table();
+        delete_table_for_iface(&self.params.iface);
         if self.resolved_configured {
             resolved::revert_link_dns(&self.params.iface);
             self.resolved_configured = false;
@@ -332,7 +489,7 @@ pub fn cleanup_stale_network(
     fwmark: u32,
     fallback_uid: u32,
 ) -> Result<()> {
-    delete_table();
+    delete_table_for_iface(iface);
     if std::path::Path::new(&format!("/sys/class/net/{iface}")).exists() {
         resolved::revert_link_dns(iface);
     }

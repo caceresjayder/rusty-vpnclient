@@ -18,11 +18,11 @@ use crate::net::tun::TunDevice;
 use crate::providers::f5::framing::F5FramingMode;
 use crate::providers::http_util::{
     build_cookie_header, merge_cookies, percent_encode_form, read_http_upgrade_headers,
-    send_http_request, HttpEndpoint,
+    send_http_logout_request, send_http_request, HttpEndpoint,
 };
 use crate::providers::ppp::{PppConfig, PppEngine, PppOutcome};
-use crate::providers::tls::{self, connect_tls_addr_marked, TlsVerifyMode};
-use crate::providers::{AuthChallenge, ConnectContext, TunnelConfig};
+use crate::providers::tls::{self, connect_tunnel_tls_addr_marked, TlsVerifyMode};
+use crate::providers::{wait_disconnect, AbortOnDrop, AuthChallenge, ConnectContext, TunnelConfig};
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) RustyVPNClient/1.0";
 
@@ -176,9 +176,13 @@ impl F5Session {
         };
         let framing_param = if f5_xml.hdlc_framing { "yes" } else { "no" };
 
-        let mut stream =
-            connect_tls_addr_marked(resolved_addr, &ctx.host, &ctx.tls_mode, ctx.bypass_mark)
-                .await?;
+        let mut stream = connect_tunnel_tls_addr_marked(
+            resolved_addr,
+            &ctx.host,
+            &ctx.tls_mode,
+            ctx.bypass_mark,
+        )
+        .await?;
 
         let myvpn_path = format!(
             "/myvpn?sess={}&hdlc_framing={framing_param}&ipv4=1&ipv6=0&Z=none&hostname=rusty-vpnclient",
@@ -311,7 +315,7 @@ impl F5Session {
             user_agent: USER_AGENT,
         };
         let cookie_hdr = format!("MRHSession={}", self.mrh_session);
-        let _ = send_http_request(
+        let _ = send_http_logout_request(
             &ep,
             "GET",
             "/vdesk/hangup.php3",
@@ -319,7 +323,6 @@ impl F5Session {
             None,
             &[],
             None,
-            Duration::from_secs(5),
         )
         .await;
     }
@@ -337,28 +340,56 @@ impl F5Session {
         let cookie = self.mrh_session.clone();
         let bypass_mark = self.bypass_mark;
         let framing_mode = self.framing_mode;
+        let tun_mtu = self.tunnel_config.mtu;
 
         let (mut tls_rx, mut tls_tx) = tokio::io::split(self.stream);
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(1024);
         let ppp = Arc::new(Mutex::new(self.ppp));
         let (drop_tx, mut drop_rx) = mpsc::unbounded_channel::<String>();
 
         let drop_w = drop_tx.clone();
-        let writer_task = tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                if let Err(e) = framing::write_f5_frame(&mut tls_tx, framing_mode, &frame).await {
-                    let _ = drop_w.send(format!("F5 tunnel write error: {e}"));
-                    break;
+        let _writer_task = AbortOnDrop(tokio::spawn(async move {
+            let mut ctrl_closed = false;
+            let mut data_closed = false;
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    c = ctrl_rx.recv(), if !ctrl_closed => match c {
+                        Some(f) => f,
+                        None => { ctrl_closed = true; continue; }
+                    },
+                    d = data_rx.recv(), if !data_closed => match d {
+                        Some(f) => f,
+                        None => { data_closed = true; continue; }
+                    },
+                    else => break,
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    framing::write_f5_frame(&mut tls_tx, framing_mode, &frame),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        let _ = drop_w.send(format!("F5 tunnel write error: {e}"));
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = drop_w.send("F5 tunnel write timed out after 10s".to_string());
+                        break;
+                    }
                 }
             }
-        });
+        }));
 
         let tun_w = Arc::clone(&tun);
         let ppp_r = Arc::clone(&ppp);
-        let out_tx_r = out_tx.clone();
+        let ctrl_tx_r = ctrl_tx.clone();
         let metrics_r = Arc::clone(&metrics);
         let drop_r = drop_tx.clone();
-        let reader_task = tokio::spawn(async move {
+        let _reader_task = AbortOnDrop(tokio::spawn(async move {
             let mut buf = Vec::with_capacity(4096);
             loop {
                 match framing::read_f5_frame(&mut tls_rx, framing_mode, &mut buf).await {
@@ -382,14 +413,14 @@ impl F5Session {
                             }
                             Ok(PppOutcome::Send(frames)) | Ok(PppOutcome::Up { frames, .. }) => {
                                 for f in frames {
-                                    if out_tx_r.send(f).await.is_err() {
+                                    if ctrl_tx_r.send(f).await.is_err() {
                                         break;
                                     }
                                 }
                             }
                             Ok(PppOutcome::Terminate { frames }) => {
                                 for f in frames {
-                                    let _ = out_tx_r.send(f).await;
+                                    let _ = ctrl_tx_r.send(f).await;
                                 }
                                 let _ = drop_r
                                     .send("F5 gateway sent PPP Terminate-Request".to_string());
@@ -407,13 +438,14 @@ impl F5Session {
                     }
                 }
             }
-        });
+        }));
 
         let tun_r = Arc::clone(&tun);
-        let out_tx_tun = out_tx.clone();
+        let data_tx_tun = data_tx.clone();
         let metrics_t = Arc::clone(&metrics);
-        let tun_reader_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 4096];
+        let _tun_reader_task = AbortOnDrop(tokio::spawn(async move {
+            let buf_len = usize::from(tun_mtu).saturating_add(128).max(4096);
+            let mut buf = vec![0u8; buf_len];
             loop {
                 match tun_r.read_packet(&mut buf).await {
                     Ok(n) if n > 0 => {
@@ -423,8 +455,10 @@ impl F5Session {
                         let frame = PppEngine::encode_ip_packet(&buf[..n]);
                         metrics_t.tx_packets.fetch_add(1, Ordering::Relaxed);
                         metrics_t.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        if out_tx_tun.send(frame).await.is_err() {
-                            break;
+                        match data_tx_tun.try_send(frame) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
                     Ok(_) => {}
@@ -434,13 +468,13 @@ impl F5Session {
                     }
                 }
             }
-        });
+        }));
 
         let ppp_k = Arc::clone(&ppp);
-        let out_tx_k = out_tx.clone();
+        let ctrl_tx_k = ctrl_tx.clone();
         let drop_k = drop_tx.clone();
-        let keepalive_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(20));
+        let _keepalive_task = AbortOnDrop(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
             interval.tick().await;
             loop {
                 interval.tick().await;
@@ -455,17 +489,22 @@ impl F5Session {
                         drop_k.send("F5 LCP keepalive timed out (3 missed replies)".to_string());
                     break;
                 }
-                if out_tx_k.send(echo_frame).await.is_err() {
-                    break;
+                match ctrl_tx_k.try_send(echo_frame) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let _ = drop_k.send("F5 keepalive control queue saturated".to_string());
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
-        });
+        }));
 
         let reason = tokio::select! {
-            _ = disconnect_rx.changed() => {
+            _ = wait_disconnect(disconnect_rx) => {
                 let term = ppp.lock().await.build_terminate_request();
-                let _ = tokio::time::timeout(Duration::from_millis(400), out_tx.send(term)).await;
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = tokio::time::timeout(Duration::from_millis(300), ctrl_tx.send(term)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 let ep = HttpEndpoint {
                     tls_mode: &tls_mode,
                     resolved_addr,
@@ -475,7 +514,7 @@ impl F5Session {
                     user_agent: USER_AGENT,
                 };
                 let cookie_hdr = format!("MRHSession={cookie}");
-                let _ = send_http_request(
+                let _ = send_http_logout_request(
                     &ep,
                     "GET",
                     "/vdesk/hangup.php3",
@@ -483,7 +522,6 @@ impl F5Session {
                     None,
                     &[],
                     None,
-                    Duration::from_secs(5),
                 )
                 .await;
                 "disconnected by user".to_string()
@@ -493,11 +531,8 @@ impl F5Session {
             }
         };
 
-        drop(out_tx);
-        tun_reader_task.abort();
-        reader_task.abort();
-        keepalive_task.abort();
-        writer_task.abort();
+        drop(ctrl_tx);
+        drop(data_tx);
         if reason != "disconnected by user" {
             warn!("F5 BIG-IP VPN session interrupted: {reason}");
         }
