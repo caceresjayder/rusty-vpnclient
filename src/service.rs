@@ -450,7 +450,12 @@ impl ServiceManager {
             {
                 warn!("Active VPN session did not exit within 4s; aborting task cleanly");
                 handle.abort();
-                let _ = handle.await;
+                if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    warn!("Aborted VPN session task did not finish within 3s; continuing teardown");
+                }
             }
         }
     }
@@ -593,9 +598,14 @@ pub async fn run_persistent_daemon(opts: ServiceOptions) -> Result<()> {
     }
 
     let _ = shutdown_tx.send(true);
-    {
-        let _lc = mgr.lifecycle_lock.lock().await;
-        mgr.stop_active_session().await;
+    match tokio::time::timeout(Duration::from_secs(5), mgr.lifecycle_lock.lock()).await {
+        Ok(_lc) => {
+            mgr.stop_active_session().await;
+        }
+        Err(_) => {
+            warn!("Timed out waiting for lifecycle lock during daemon shutdown; stopping active session");
+            mgr.stop_active_session().await;
+        }
     }
     ipc_task.abort();
     let _ = std::fs::remove_file(&opts.socket_path);
@@ -1453,7 +1463,12 @@ async fn run_managed_session(
                                 }
                                 if !gateway_is_udp {
                                     if let Some(gw_ip) = gateway_ip {
-                                        let new_route = probe_gateway_route(gw_ip, bypass);
+                                        let new_route = tokio::task::spawn_blocking(move || {
+                                            probe_gateway_route(gw_ip, bypass)
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten();
                                         if route_diverged(&initial_route, &new_route, session_local_ip) {
                                             let detail = match &new_route {
                                                 Some(r) => format!(

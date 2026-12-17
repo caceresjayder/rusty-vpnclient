@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use eframe::egui;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
-use tokio::runtime::Runtime;
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc as tokio_mpsc, Mutex, RwLock};
 
 use crate::config::{
@@ -186,7 +186,7 @@ struct ControllerState {
 }
 
 pub fn spawn_controller(
-    rt: Arc<Runtime>,
+    rt: Handle,
     egui_ctx: egui::Context,
 ) -> (UiControllerHandle, mpsc::Receiver<UiEvent>) {
     let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<UiCommand>();
@@ -235,7 +235,6 @@ pub fn spawn_controller(
     }
 
     {
-        let rt_c = Arc::clone(&rt);
         let st = Arc::clone(&state);
         let ev = ev_tx.clone();
         let ctx = egui_ctx.clone();
@@ -244,9 +243,8 @@ pub fn spawn_controller(
                 let st_c = Arc::clone(&st);
                 let ev_c = ev.clone();
                 let ctx_c = ctx.clone();
-                let rt_inner = Arc::clone(&rt_c);
                 tokio::spawn(async move {
-                    handle_command(cmd, st_c, ev_c, ctx_c, rt_inner).await;
+                    handle_command(cmd, st_c, ev_c, ctx_c).await;
                 });
             }
         });
@@ -307,7 +305,6 @@ async fn handle_command(
     state: Arc<ControllerState>,
     ev_tx: mpsc::Sender<UiEvent>,
     ctx: egui::Context,
-    _rt: Arc<Runtime>,
 ) {
     match cmd {
         UiCommand::LoadInitial { config_path } => {

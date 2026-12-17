@@ -64,7 +64,7 @@ pub fn render_systemd_unit(
          TimeoutStopSec=15\n\
          LimitNOFILE=65536\n\
          \n\
-         [Install]\n\\
+         [Install]\n\
          WantedBy=multi-user.target\n"
     )
 }
@@ -273,5 +273,7 @@ mod tests {
         assert!(unit.contains("RuntimeDirectoryPreserve=yes"));
         assert!(unit.contains("After=network-online.target"));
         assert!(unit.contains("WantedBy=multi-user.target"));
+        assert!(unit.contains("[Install]\nWantedBy=multi-user.target\n"));
+        assert!(!unit.contains('\\'));
     }
 }
