@@ -7,7 +7,7 @@ pub mod tun;
 use std::net::Ipv4Addr;
 
 use anyhow::Result;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::DnsCaptureMode;
 use crate::net::dns::{start_dns_forwarder, DnsForwarderConfig, DnsForwarderHandle};
@@ -40,6 +40,7 @@ pub struct NetGuard {
     params: NetSetupParams,
     dns_handle: Option<DnsForwarderHandle>,
     pub dns_port: u16,
+    pub cgroup_ino: u64,
     torn_down: bool,
 }
 
@@ -55,16 +56,22 @@ impl NetGuard {
         tun: &TunDevice,
         tunnel: &TunnelConfig,
     ) -> Result<Self> {
+        // 1. Ensure cgroup v2 exists before loading nftables and before constructing NetGuard
+        //    so early failures don't run teardown on an uninitialized guard.
+        cgroup::ensure_cgroup(&params.cgroup)?;
+        let cgroup_ino = cgroup::cgroup_inode(&params.cgroup)?;
+        info!(
+            "cgroup v2 ready at /sys/fs/cgroup/{} (ino={})",
+            params.cgroup, cgroup_ino
+        );
+
         let mut guard = Self {
             params: params.clone(),
             dns_handle: None,
             dns_port: 0,
+            cgroup_ino,
             torn_down: false,
         };
-
-        // 1. Ensure cgroup v2 exists before loading nftables
-        cgroup::ensure_cgroup(&params.cgroup)?;
-        info!("cgroup v2 ready at /sys/fs/cgroup/{}", params.cgroup);
 
         // 2. Configure TUN IP/MTU/rp_filter + policy routing table + ip rule
         let routing_params = RoutingParams {
@@ -144,6 +151,9 @@ impl NetGuard {
         gateway_ip: Option<Ipv4Addr>,
     ) -> Result<()> {
         self.params.gateway_ip = gateway_ip;
+        cgroup::ensure_cgroup(&self.params.cgroup)?;
+        self.cgroup_ino = cgroup::cgroup_inode(&self.params.cgroup)?;
+
         let routing_params = RoutingParams {
             iface: tun.name().to_string(),
             local_ip: tunnel.local_ip,
@@ -209,11 +219,16 @@ impl NetGuard {
             h.shutdown();
         }
         teardown_routing(self.params.table_id, self.params.fwmark, &self.params.iface);
-        let _ = cgroup::remove_cgroup(
+        if let Err(e) = cgroup::remove_cgroup(
             &self.params.cgroup,
             self.params.fallback_cgroup.as_deref(),
             self.params.fallback_uid,
-        );
+        ) {
+            warn!(
+                "failed removing cgroup /sys/fs/cgroup/{}: {e:#}",
+                self.params.cgroup
+            );
+        }
     }
 }
 

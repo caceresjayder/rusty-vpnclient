@@ -18,9 +18,10 @@ use tokio_rustls::client::TlsStream;
 
 use crate::config::{invoking_user_identity, user_home_for_uid, DEFAULT_SOCKET_PATH};
 use crate::providers::tls::{connect_tls_addr, TlsVerifyMode};
-use crate::systemd::{SYSTEMD_UNIT_NAME, SYSTEMD_UNIT_PATH};
+use crate::systemd::{stop_running_daemon, SYSTEMD_UNIT_NAME, SYSTEMD_UNIT_PATH};
 use crate::ui::desktop::{
     install_desktop_entry_for, install_tray_autostart_for, restart_user_tray_session,
+    stop_user_tray_session, stop_user_ui_sessions,
 };
 
 pub const GITHUB_REPO: &str = "caceresjayder/rusty-vpnclient";
@@ -1386,6 +1387,10 @@ pub fn apply_staged_update(
     match install_method {
         InstallMethod::UserBinary { binary_path } => {
             verify_file_sha256_and_magic(staged_path, &expected, install_method)?;
+            if let Some(home) = user_home_for_uid(target_uid) {
+                stop_user_tray_session(target_uid, target_gid, &home);
+                stop_user_ui_sessions(target_uid);
+            }
             copy_and_atomic_replace_binary(staged_path, binary_path)?;
             let restarted_tray = user_home_for_uid(target_uid)
                 .map(|home| {
@@ -1430,6 +1435,14 @@ pub fn apply_staged_update(
                 false
             };
 
+            if let Some(home) = user_home_for_uid(target_uid) {
+                stop_user_tray_session(target_uid, target_gid, &home);
+                stop_user_ui_sessions(target_uid);
+            }
+            if *daemon_installed {
+                stop_running_daemon();
+            }
+
             if let Err(e) = copy_and_atomic_replace_binary(&root_bin_copy, binary_path) {
                 let _ = fs::remove_file(&backup_path);
                 return Err(e);
@@ -1453,17 +1466,8 @@ pub fn apply_staged_update(
                         if had_backup {
                             let _ = fs::remove_file(&backup_path);
                         }
-                        let tray_running = user_home_for_uid(target_uid)
-                            .map(|home| {
-                                restart_user_tray_session(
-                                    binary_path,
-                                    target_uid,
-                                    target_gid,
-                                    &home,
-                                )
-                                .unwrap_or(false)
-                            })
-                            .unwrap_or(false);
+                        let tray_running =
+                            String::from_utf8_lossy(&o.stdout).contains("Top-bar tray   : running");
                         Ok(ApplyReport {
                             restarted_daemon: true,
                             restarted_tray: tray_running,
@@ -1529,6 +1533,12 @@ pub fn apply_staged_update(
             // Make root-owned stage readable by unprivileged `_apt` user without granting write access
             fs::set_permissions(&root_stage.path, fs::Permissions::from_mode(0o755))?;
             fs::set_permissions(&root_deb_copy, fs::Permissions::from_mode(0o644))?;
+
+            if let Some(home) = user_home_for_uid(target_uid) {
+                stop_user_tray_session(target_uid, target_gid, &home);
+                stop_user_ui_sessions(target_uid);
+            }
+            stop_running_daemon();
 
             let apt_available = Command::new("apt-get")
                 .arg("--version")

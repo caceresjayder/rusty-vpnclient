@@ -14,13 +14,14 @@ use tracing::{debug, info, warn};
 
 use crate::config::{
     bypass_fwmark, canonicalize_mapped_cidrs, normalize_cert_fingerprint, parse_host_port,
-    ProfileConfig, VpnProvider, DEFAULT_CGROUP,
+    ProfileConfig, VpnProvider, DEFAULT_CGROUP, DEFAULT_FWMARK, DEFAULT_IFACE, DEFAULT_TABLE,
 };
 use crate::ipc::{
-    attach_pid_checked, bind_control_socket, detach_pid_checked, get_peer_cred, ConnectionPhase,
-    DaemonMetrics, DaemonStateSnapshot, IpcRequest, IpcResponse, PeerCred, StatusInfo,
+    attach_pid_checked, attach_scope_checked, bind_control_socket, detach_pid_checked,
+    get_peer_cred, ConnectionPhase, DaemonMetrics, DaemonStateSnapshot, IpcRequest, IpcResponse,
+    PeerCred, StatusInfo,
 };
-use crate::net::cgroup::{add_pid, list_pids, list_procs};
+use crate::net::cgroup::{add_pid, cgroup_inode, list_pids, list_procs};
 use crate::net::tun::TunDevice;
 use crate::net::{cleanup_stale_network, format_dns_list, NetGuard, NetSetupParams};
 use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
@@ -185,6 +186,7 @@ impl Drop for SessionSecrets {
 struct ManagerState {
     phase: ConnectionPhase,
     active_cgroup: String,
+    active_cgroup_ino: Option<u64>,
     auto_reconnect: bool,
     reconnect_count: u32,
     metrics: Option<Arc<DaemonMetrics>>,
@@ -199,6 +201,7 @@ impl Default for ManagerState {
         Self {
             phase: ConnectionPhase::Idle,
             active_cgroup: DEFAULT_CGROUP.to_string(),
+            active_cgroup_ino: None,
             auto_reconnect: true,
             reconnect_count: 0,
             metrics: None,
@@ -208,6 +211,13 @@ impl Default for ManagerState {
             pending_otp: None,
         }
     }
+}
+
+fn is_cgroup_isolation_active(phase: &ConnectionPhase) -> bool {
+    matches!(
+        phase,
+        ConnectionPhase::Connected(_) | ConnectionPhase::Reconnecting { .. }
+    )
 }
 
 pub struct ServiceManager {
@@ -227,19 +237,10 @@ impl ServiceManager {
         daemon_shutdown_tx: watch::Sender<bool>,
         allow_cgroup_ops: bool,
     ) -> Self {
-        let user_slice = format!("user.slice/user-{allowed_uid}.slice");
-        let fallback_cgroup = if std::path::Path::new("/sys/fs/cgroup")
-            .join(&user_slice)
-            .exists()
-        {
-            Some(user_slice)
-        } else {
-            None
-        };
         Self {
             allowed_uid,
             allowed_gid,
-            fallback_cgroup,
+            fallback_cgroup: None,
             allow_cgroup_ops,
             state: Mutex::new(ManagerState::default()),
             logs: Mutex::new(VecDeque::with_capacity(200)),
@@ -294,7 +295,7 @@ impl ServiceManager {
             )
         };
 
-        let procs = if self.allow_cgroup_ops {
+        let procs = if self.allow_cgroup_ops && is_cgroup_isolation_active(&phase) {
             list_procs(&active_cgroup).unwrap_or_default()
         } else {
             Vec::new()
@@ -334,6 +335,16 @@ pub async fn run_persistent_daemon(opts: ServiceOptions) -> Result<()> {
 
     if !std::path::Path::new("/dev/net/tun").exists() {
         bail!("/dev/net/tun does not exist; ensure the Linux `tun` kernel module is loaded");
+    }
+
+    if let Err(e) = cleanup_stale_network(
+        DEFAULT_IFACE,
+        DEFAULT_CGROUP,
+        DEFAULT_TABLE,
+        DEFAULT_FWMARK,
+        opts.allowed_uid,
+    ) {
+        debug!("startup stale-network cleanup note: {e:#}");
     }
 
     let listener = bind_control_socket(&opts.socket_path, opts.allowed_uid, opts.allowed_gid)?;
@@ -562,6 +573,7 @@ async fn dispatch_service_request(
             {
                 let mut guard = mgr.state.lock().await;
                 guard.active_cgroup = profile.cgroup.clone();
+                guard.active_cgroup_ino = None;
                 guard.auto_reconnect = auto_reconnect;
                 guard.reconnect_count = 0;
                 guard.metrics = Some(Arc::clone(&metrics));
@@ -663,10 +675,40 @@ async fn dispatch_service_request(
             }
         }
         IpcRequest::JoinCgroup => {
+            let (cgroup, expected_ino, active) = {
+                let guard = mgr.state.lock().await;
+                (
+                    guard.active_cgroup.clone(),
+                    guard.active_cgroup_ino,
+                    is_cgroup_isolation_active(&guard.phase),
+                )
+            };
+            if !active {
+                return IpcResponse::Error {
+                    message: "VPN is not connected; connect a VPN profile before isolating apps"
+                        .to_string(),
+                };
+            }
             if !mgr.allow_cgroup_ops {
                 return IpcResponse::Ok;
             }
-            let cgroup = mgr.state.lock().await.active_cgroup.clone();
+            if let Some(want_ino) = expected_ino {
+                match cgroup_inode(&cgroup) {
+                    Ok(actual) if actual == want_ino => {}
+                    Ok(actual) => {
+                        return IpcResponse::Error {
+                            message: format!(
+                                "VPN cgroup /sys/fs/cgroup/{cgroup} inode changed ({actual} != {want_ino}); reconnect VPN"
+                            ),
+                        };
+                    }
+                    Err(e) => {
+                        return IpcResponse::Error {
+                            message: format!("{e:#}"),
+                        };
+                    }
+                }
+            }
             match add_pid(&cgroup, cred.pid) {
                 Ok(()) => IpcResponse::Ok,
                 Err(e) => IpcResponse::Error {
@@ -675,22 +717,64 @@ async fn dispatch_service_request(
             }
         }
         IpcRequest::Attach { pid, tree } => {
-            let cgroup = mgr.state.lock().await.active_cgroup.clone();
-            attach_pid_checked(&cgroup, cred, pid, tree, mgr.allow_cgroup_ops)
+            let (cgroup, expected_ino, active) = {
+                let guard = mgr.state.lock().await;
+                (
+                    guard.active_cgroup.clone(),
+                    guard.active_cgroup_ino,
+                    is_cgroup_isolation_active(&guard.phase),
+                )
+            };
+            if !active {
+                return IpcResponse::Error {
+                    message:
+                        "VPN is not connected; connect a VPN profile before attaching processes"
+                            .to_string(),
+                };
+            }
+            attach_pid_checked(&cgroup, expected_ino, cred, pid, tree, mgr.allow_cgroup_ops)
+        }
+        IpcRequest::AttachScope { scope_cgroup } => {
+            let (cgroup, expected_ino, active) = {
+                let guard = mgr.state.lock().await;
+                (
+                    guard.active_cgroup.clone(),
+                    guard.active_cgroup_ino,
+                    is_cgroup_isolation_active(&guard.phase),
+                )
+            };
+            if !active {
+                return IpcResponse::Error {
+                    message:
+                        "VPN is not connected; connect a VPN profile before attaching app scopes"
+                            .to_string(),
+                };
+            }
+            attach_scope_checked(
+                &cgroup,
+                expected_ino,
+                cred,
+                &scope_cgroup,
+                mgr.allow_cgroup_ops,
+            )
         }
         IpcRequest::Detach {
             pid,
             tree,
             target_cgroup,
-        } => detach_pid_checked(
-            cred,
-            pid,
-            tree,
-            &target_cgroup,
-            mgr.fallback_cgroup.as_deref(),
-            mgr.allowed_uid,
-            mgr.allow_cgroup_ops,
-        ),
+        } => {
+            let cgroup = mgr.state.lock().await.active_cgroup.clone();
+            detach_pid_checked(
+                &cgroup,
+                cred,
+                pid,
+                tree,
+                &target_cgroup,
+                mgr.fallback_cgroup.as_deref(),
+                mgr.allowed_uid,
+                mgr.allow_cgroup_ops,
+            )
+        }
         IpcRequest::Status => {
             let snap = mgr.snapshot().await;
             match snap.phase {
@@ -704,7 +788,16 @@ async fn dispatch_service_request(
             if !mgr.allow_cgroup_ops {
                 return IpcResponse::Procs { procs: Vec::new() };
             }
-            let cgroup = mgr.state.lock().await.active_cgroup.clone();
+            let (cgroup, active) = {
+                let guard = mgr.state.lock().await;
+                (
+                    guard.active_cgroup.clone(),
+                    is_cgroup_isolation_active(&guard.phase),
+                )
+            };
+            if !active {
+                return IpcResponse::Procs { procs: Vec::new() };
+            }
             match list_procs(&cgroup) {
                 Ok(procs) => IpcResponse::Procs { procs },
                 Err(e) => IpcResponse::Error {
@@ -872,7 +965,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         let setup_res = if let (Some(ref t), Some(ref mut ng)) = (&tun, &mut net_guard) {
             ng.update_tunnel(t, &tunnel_cfg, gateway_ip)
                 .await
-                .map(|()| ng.dns_port)
+                .map(|()| (ng.dns_port, ng.cgroup_ino))
         } else {
             match TunDevice::open(&cfg.profile.iface) {
                 Ok(opened) => {
@@ -898,9 +991,10 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                     match NetGuard::setup(net_params, &t, &tunnel_cfg).await {
                         Ok(ng) => {
                             let port = ng.dns_port;
+                            let ino = ng.cgroup_ino;
                             tun = Some(t);
                             net_guard = Some(ng);
-                            Ok(port)
+                            Ok((port, ino))
                         }
                         Err(e) => Err(e),
                     }
@@ -909,8 +1003,8 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
             }
         };
 
-        let dns_port = match setup_res {
-            Ok(p) => p,
+        let (dns_port, cgroup_ino) = match setup_res {
+            Ok(vals) => vals,
             Err(e) => {
                 let msg = format!("Network setup failed: {e:#}");
                 mgr.push_log(msg.clone()).await;
@@ -918,6 +1012,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 if let Some(mut ng) = net_guard.take() {
                     ng.teardown();
                 }
+                mgr.state.lock().await.active_cgroup_ino = None;
                 mgr.set_phase(ConnectionPhase::Error {
                     profile_name: cfg.profile_name.clone(),
                     message: msg,
@@ -928,9 +1023,12 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
         };
 
         has_connected_once = true;
-        if attempt > 0 {
+        {
             let mut guard = mgr.state.lock().await;
-            guard.reconnect_count = guard.reconnect_count.saturating_add(1);
+            guard.active_cgroup_ino = Some(cgroup_ino);
+            if attempt > 0 {
+                guard.reconnect_count = guard.reconnect_count.saturating_add(1);
+            }
         }
 
         let mode_label = match (cfg.profile.route_all_host, cfg.profile.split_tunnel) {
@@ -957,7 +1055,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
                 .collect(),
             dns_port,
             cgroup: cfg.profile.cgroup.clone(),
-            mode: mode_label,
+            mode: mode_label.clone(),
             route_all_host: cfg.profile.route_all_host,
             mapped_cidrs: canonical_mapped.clone(),
             uptime_secs: cfg.metrics.started_at.elapsed().as_secs(),
@@ -975,11 +1073,19 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
             format!(", mapped=[{}]", canonical_mapped.join(", "))
         };
         mgr.push_log(format!(
-            "VPN active ({provider_label}): iface={}, ip={} -> {}, mtu={}, dns=[{}]{mapped_suffix}",
+            "VPN active ({provider_label}): profile={}, iface={}, ip={} -> {}, mtu={}, mode=\"{}\", route_all_host={}, split_tunnel={}, dns_capture={}, cgroup={}, table={}, fwmark=0x{:x}, dns=[{}]{mapped_suffix}",
+            cfg.profile_name,
             tun_ref.name(),
             tunnel_cfg.local_ip,
             tunnel_cfg.peer_ip,
             tunnel_cfg.mtu,
+            mode_label,
+            cfg.profile.route_all_host,
+            cfg.profile.split_tunnel,
+            cfg.profile.dns_capture,
+            cfg.profile.cgroup,
+            cfg.profile.table,
+            cfg.profile.fwmark,
             format_dns_list(&tunnel_cfg.dns_servers)
         ))
         .await;
@@ -1025,6 +1131,7 @@ async fn run_managed_session(mgr: Arc<ServiceManager>, mut cfg: ManagedSessionCo
     if let Some(mut ng) = net_guard.take() {
         ng.teardown();
     }
+    mgr.state.lock().await.active_cgroup_ino = None;
     drop(tun);
     mgr.set_phase(ConnectionPhase::Idle).await;
     mgr.push_log("VPN disconnected cleanly; host network untouched.")

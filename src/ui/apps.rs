@@ -6,8 +6,39 @@ use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::SavedApp;
+use crate::config::{invoking_user_identity, SavedApp};
 use crate::net::cgroup::pid_owner_uid;
+
+/// Resolves the current executable path, stripping Linux's `" (deleted)"` suffix
+/// that `/proc/self/exe` acquires after an in-place binary upgrade.
+pub fn current_exe_sanitized() -> Result<PathBuf> {
+    let raw =
+        std::env::current_exe().context("failed locating current rusty-vpnclient executable")?;
+    let raw_str = raw.to_string_lossy();
+    if let Some(stripped) = raw_str.strip_suffix(" (deleted)") {
+        let p = PathBuf::from(stripped);
+        if p.exists() {
+            return Ok(fs::canonicalize(&p).unwrap_or(p));
+        }
+        return Ok(p);
+    }
+    Ok(fs::canonicalize(&raw).unwrap_or(raw))
+}
+
+/// Expands a leading `~` or `~/` to the active user's home directory.
+pub fn expand_tilde(path: &str) -> PathBuf {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home.join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home;
+        }
+    }
+    PathBuf::from(trimmed)
+}
 
 #[derive(Debug, Clone)]
 pub struct UserProcess {
@@ -47,65 +78,164 @@ pub fn command_exists_in_path(prog: &str) -> bool {
     resolve_executable_path(prog).is_some()
 }
 
+fn is_snap_shim_target(path: &Path) -> bool {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    name == "snap" || name == "snapd"
+}
+
+fn read_script_prefix(path: &Path, limit: usize) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > limit as u64 {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(limit.min(meta.len() as usize + 1));
+    file.take(limit as u64).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Returns true if executing `prog` goes through Ubuntu Snap (`snap run` / `/snap/bin/...`),
 /// which moves the launched application into a `snap.<app>.<uuid>.scope` cgroup v2 unit.
 pub fn is_snap_command(prog: &str) -> bool {
     let prog_trim = prog.trim();
-    if prog_trim == "snap" {
+    if prog_trim == "snap" || prog_trim == "/usr/bin/snap" {
         return true;
     }
     let Some(resolved) = resolve_executable_path(prog_trim) else {
         return false;
     };
-    if resolved.starts_with("/snap/bin/") {
+    if resolved.starts_with("/snap/bin/") || resolved.starts_with("/var/lib/snapd/snap/bin/") {
         return true;
     }
     if let Ok(canon) = fs::canonicalize(&resolved) {
-        if canon.file_name().and_then(|s| s.to_str()) == Some("snap") {
+        if canon == Path::new("/usr/bin/snap")
+            || canon.starts_with("/usr/lib/snapd/")
+            || canon.starts_with("/usr/libexec/snapd/")
+        {
             return true;
         }
     }
-    if let Ok(meta) = fs::metadata(&resolved) {
-        if meta.len() <= 16_384 {
-            if let Ok(mut file) = fs::File::open(&resolved) {
-                let mut buf = [0u8; 4096];
-                if let Ok(n) = file.read(&mut buf) {
-                    let head = String::from_utf8_lossy(&buf[..n]);
-                    if head.contains("/snap/bin/") {
-                        return true;
-                    }
-                }
-            }
+    if let Some(head) = read_script_prefix(&resolved, 16_384) {
+        if head.contains("/snap/bin/")
+            || head.contains("/var/lib/snapd/snap/bin/")
+            || head.contains("snap run ")
+        {
+            return true;
         }
     }
     false
 }
 
-/// Returns true if `prog` delegates window creation over D-Bus to an external server
-/// (e.g. `gnome-terminal-server` or Ubuntu's `x-terminal-emulator` -> `gnome-terminal.wrapper`)
-/// rather than keeping child processes directly under the caller's cgroup.
-pub fn is_dbus_delegating_terminal(prog: &str) -> bool {
-    const DBUS_TERMINALS: &[&str] = &[
-        "gnome-terminal",
-        "gnome-terminal.wrapper",
-        "gnome-terminal.real",
-    ];
-    let raw_name = Path::new(prog.trim())
+/// Returns true if `argv` launches a Flatpak app (`flatpak run ...` or exported Flatpak wrapper),
+/// which moves processes into an `app-flatpak-<id>-<pid>.scope` cgroup v2 unit.
+pub fn is_flatpak_command(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let raw_name = Path::new(first.trim())
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if DBUS_TERMINALS.contains(&raw_name) {
+    if raw_name == "flatpak" {
+        return argv.iter().skip(1).any(|a| a == "run");
+    }
+    let Some(resolved) = resolve_executable_path(first) else {
+        return false;
+    };
+    let res_str = resolved.to_string_lossy();
+    if res_str.starts_with("/var/lib/flatpak/exports/bin/")
+        || res_str.contains("/.local/share/flatpak/exports/bin/")
+    {
         return true;
     }
-    if let Some(resolved) = resolve_executable_path(prog) {
-        if let Some(name) = resolved.file_name().and_then(|s| s.to_str()) {
-            if DBUS_TERMINALS.contains(&name) {
-                return true;
-            }
+    if let Some(head) = read_script_prefix(&resolved, 16_384) {
+        if head.contains("flatpak run ") || head.contains("/flatpak/exports/bin/") {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_self_scoping_app_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "chrome"
+            | "chromium"
+            | "chromium-browser"
+            | "ungoogled-chromium"
+            | "brave"
+            | "brave-browser"
+            | "brave-browser-stable"
+            | "brave-browser-beta"
+            | "brave-browser-nightly"
+            | "microsoft-edge"
+            | "microsoft-edge-stable"
+            | "microsoft-edge-beta"
+            | "microsoft-edge-dev"
+            | "vivaldi"
+            | "vivaldi-stable"
+            | "vivaldi-snapshot"
+            | "opera"
+            | "thorium-browser"
+            | "firefox"
+            | "firefox-esr"
+            | "firefox-bin"
+            | "librewolf"
+            | "waterfox"
+            | "zen"
+            | "zen-browser"
+            | "thunderbird"
+            | "code"
+            | "code-insiders"
+            | "codium"
+            | "cursor"
+            | "windsurf"
+            | "slack"
+            | "discord"
+            | "vesktop"
+            | "obsidian"
+            | "spotify"
+            | "signal-desktop"
+            | "bitwarden"
+            | "element-desktop"
+            | "teams-for-linux"
+            | "postman"
+            | "insomnia"
+            | "telegram-desktop"
+    )
+}
+
+/// Returns true if `argv` launches a Chromium/Electron/desktop browser app that calls
+/// `systemd --user`'s `StartTransientUnit` to move itself into a transient `app-*.scope`.
+pub fn is_self_scoping_app_command(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let trimmed = first.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let raw_name = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if matches_self_scoping_app_name(raw_name) {
+        return true;
+    }
+    if let Some(resolved) = resolve_executable_path(trimmed) {
+        let res_name = resolved.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches_self_scoping_app_name(res_name) {
+            return true;
         }
         if let Ok(canon) = fs::canonicalize(&resolved) {
-            if let Some(name) = canon.file_name().and_then(|s| s.to_str()) {
-                if DBUS_TERMINALS.contains(&name) {
+            if !is_snap_shim_target(&canon) {
+                let canon_name = canon.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if matches_self_scoping_app_name(canon_name) {
                     return true;
                 }
             }
@@ -114,8 +244,375 @@ pub fn is_dbus_delegating_terminal(prog: &str) -> bool {
     false
 }
 
-/// Rewrites a `gnome-terminal` / `x-terminal-emulator` command so `gnome-terminal-server` launches
-/// `rusty-vpnclient run --socket <socket_path> -- <inner_cmd...>` inside the new terminal tab/window.
+/// Returns true if `prog` delegates desktop launches over session D-Bus/portals (cannot isolate reliably).
+pub fn is_portal_launcher(prog: &str) -> bool {
+    let name = Path::new(prog.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(name, "xdg-open" | "gio" | "gtk-launch")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwrappedCommand {
+    pub env_vars: Vec<(String, String)>,
+    pub argv: Vec<String>,
+}
+
+fn parse_env_assignment(tok: &str) -> Option<(String, String)> {
+    let (k, v) = tok.split_once('=')?;
+    let mut chars = k.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((k.to_string(), v.to_string()))
+}
+
+/// Peels leading `KEY=VAL` assignments and simple `env [KEY=VAL ...]` wrappers so terminal,
+/// Snap, Flatpak, and Firefox profile handling still work when users set env vars inline.
+pub fn unwrap_command_prefixes(argv: &[String]) -> UnwrappedCommand {
+    let mut env_vars = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < argv.len() {
+        if let Some(kv) = parse_env_assignment(&argv[idx]) {
+            env_vars.push(kv);
+            idx += 1;
+            continue;
+        }
+        let prog_name = Path::new(argv[idx].trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if prog_name == "env" {
+            let mut j = idx + 1;
+            let mut saw_unsupported_flag = false;
+            let mut local_envs = Vec::new();
+            while j < argv.len() {
+                if argv[j] == "--" {
+                    j += 1;
+                    break;
+                }
+                if argv[j].starts_with('-') {
+                    saw_unsupported_flag = true;
+                    break;
+                }
+                if let Some(kv) = parse_env_assignment(&argv[j]) {
+                    local_envs.push(kv);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if !saw_unsupported_flag && j < argv.len() {
+                env_vars.extend(local_envs);
+                idx = j;
+                continue;
+            }
+        }
+        break;
+    }
+
+    UnwrappedCommand {
+        env_vars,
+        argv: argv[idx..].to_vec(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalKind {
+    Ptyxis,
+    GnomeTerminal,
+    Kgx,
+    Konsole,
+    Xfce4Terminal,
+    Tilix,
+    Terminator,
+    MateTerminal,
+    Ghostty,
+    WezTerm,
+    Kitty,
+    FootClient,
+    Alacritty,
+}
+
+fn terminal_kind_from_name(name: &str) -> Option<TerminalKind> {
+    match name {
+        "ptyxis" => Some(TerminalKind::Ptyxis),
+        "gnome-terminal" | "gnome-terminal.wrapper" | "gnome-terminal.real" => {
+            Some(TerminalKind::GnomeTerminal)
+        }
+        "kgx" => Some(TerminalKind::Kgx),
+        "konsole" => Some(TerminalKind::Konsole),
+        "xfce4-terminal" | "xfce4-terminal.wrapper" => Some(TerminalKind::Xfce4Terminal),
+        "tilix" | "tilix.wrapper" => Some(TerminalKind::Tilix),
+        "terminator" => Some(TerminalKind::Terminator),
+        "mate-terminal" | "mate-terminal.wrapper" => Some(TerminalKind::MateTerminal),
+        "ghostty" => Some(TerminalKind::Ghostty),
+        "wezterm" | "wezterm-gui" => Some(TerminalKind::WezTerm),
+        "kitty" => Some(TerminalKind::Kitty),
+        "footclient" => Some(TerminalKind::FootClient),
+        "alacritty" => Some(TerminalKind::Alacritty),
+        _ => None,
+    }
+}
+
+/// Detects D-Bus/server-delegating or transient-cgroup-spawning Linux terminals,
+/// resolving symlinks such as `/usr/bin/x-terminal-emulator -> /usr/bin/ptyxis`.
+pub fn detect_terminal_kind(prog: &str) -> Option<(TerminalKind, PathBuf)> {
+    let trimmed = prog.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_name = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let resolved = resolve_executable_path(trimmed);
+
+    if let Some(kind) = terminal_kind_from_name(raw_name) {
+        let bin = match resolved {
+            Some(ref res) => {
+                if let Ok(canon) = fs::canonicalize(res) {
+                    if !is_snap_shim_target(&canon)
+                        && canon
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .and_then(terminal_kind_from_name)
+                            .is_some()
+                    {
+                        canon
+                    } else {
+                        res.clone()
+                    }
+                } else {
+                    res.clone()
+                }
+            }
+            None => PathBuf::from(trimmed),
+        };
+        return Some((kind, bin));
+    }
+
+    if let Some(res) = resolved {
+        if let Some(kind) = res
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(terminal_kind_from_name)
+        {
+            return Some((kind, res));
+        }
+        if let Ok(canon) = fs::canonicalize(&res) {
+            if !is_snap_shim_target(&canon) {
+                if let Some(kind) = canon
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(terminal_kind_from_name)
+                {
+                    return Some((kind, canon));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if `prog` delegates window creation over D-Bus/IPC or spawns shells into
+/// transient systemd scopes (`ptyxis`, `gnome-terminal`, `kgx`, `ghostty`, `konsole`, etc.).
+pub fn is_dbus_delegating_terminal(prog: &str) -> bool {
+    detect_terminal_kind(prog).is_some()
+}
+
+fn default_shell_argv(shell: &str) -> Vec<String> {
+    let sh = if shell.trim().is_empty() {
+        "/bin/bash"
+    } else {
+        shell.trim()
+    };
+    let name = Path::new(sh)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if matches!(
+        name,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh" | "mksh"
+    ) {
+        vec![sh.to_string(), "-i".to_string()]
+    } else {
+        vec![sh.to_string()]
+    }
+}
+
+fn shell_quote_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=')
+        })
+    {
+        return s.to_string();
+    }
+    let mut out = String::from("'");
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn shell_join_argv(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| shell_quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_already_vpn_run(inner: &[String]) -> bool {
+    let Some(first) = inner.first() else {
+        return false;
+    };
+    let name = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    name == "rusty-vpnclient" && inner.get(1).map(String::as_str) == Some("run")
+}
+
+fn flag_takes_value(kind: TerminalKind, opt: &str) -> bool {
+    if opt.contains('=') {
+        return false;
+    }
+    match opt {
+        "-d"
+        | "--working-directory"
+        | "-T"
+        | "-t"
+        | "--title"
+        | "--profile"
+        | "--tab-with-profile"
+        | "--role"
+        | "--geometry"
+        | "--window-with-profile"
+        | "--working-directory-fd"
+        | "--class"
+        | "--name"
+        | "--config"
+        | "--config-file"
+        | "--hold" => opt != "--hold",
+        "--app-id" | "--listen-on" | "--session" | "--directory" | "-o" | "--option" => true,
+        "-x" | "--execute" if kind == TerminalKind::Ptyxis => false,
+        _ => false,
+    }
+}
+
+/// Extracts `(terminal_opts, inner_cmd)` for argv-style terminals supporting `--`, `-x`, `--execute`, `-e`, `--command`.
+fn split_terminal_opts_and_cmd(kind: TerminalKind, rest: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut opts = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        let arg = &rest[i];
+        if arg == "--" {
+            return (opts, rest[i + 1..].to_vec());
+        }
+        if (arg == "-x" || arg == "--execute")
+            && matches!(
+                kind,
+                TerminalKind::Ptyxis
+                    | TerminalKind::GnomeTerminal
+                    | TerminalKind::MateTerminal
+                    | TerminalKind::Xfce4Terminal
+                    | TerminalKind::Terminator
+            )
+        {
+            let tail = &rest[i + 1..];
+            if kind == TerminalKind::Ptyxis && tail.len() == 1 {
+                if let Ok(parsed) = split_command_line(&tail[0]) {
+                    return (opts, parsed);
+                }
+            }
+            return (opts, tail.to_vec());
+        }
+        if let Some(cmd_str) = arg
+            .strip_prefix("--execute=")
+            .or_else(|| arg.strip_prefix("--command="))
+            .or_else(|| arg.strip_prefix("--initial-command="))
+        {
+            if let Ok(parsed) = split_command_line(cmd_str) {
+                opts.extend_from_slice(&rest[i + 1..]);
+                return (opts, parsed);
+            }
+        }
+        if arg == "-e" || arg == "--command" {
+            if matches!(
+                kind,
+                TerminalKind::GnomeTerminal
+                    | TerminalKind::Xfce4Terminal
+                    | TerminalKind::Tilix
+                    | TerminalKind::Terminator
+                    | TerminalKind::MateTerminal
+            ) {
+                // In VTE terminals `-e`/`--command` consumes a single string argument.
+                let mut inner = Vec::new();
+                if let Some(val) = rest.get(i + 1) {
+                    if let Ok(parsed) = split_command_line(val) {
+                        inner = parsed;
+                    } else {
+                        inner.push(val.clone());
+                    }
+                    opts.extend_from_slice(&rest[i + 2..]);
+                }
+                return (opts, inner);
+            }
+            // Konsole, kgx, ghostty: `-e` takes all remaining tokens as argv.
+            return (opts, rest[i + 1..].to_vec());
+        }
+
+        opts.push(arg.clone());
+        if flag_takes_value(kind, arg) {
+            if let Some(val) = rest.get(i + 1) {
+                opts.push(val.clone());
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (opts, Vec::new())
+}
+
+fn has_non_launch_terminal_flags(kind: TerminalKind, rest: &[String]) -> bool {
+    for a in rest {
+        if a == "--" {
+            break;
+        }
+        if matches!(
+            a.as_str(),
+            "-h" | "--help"
+                | "--help-all"
+                | "--help-gapplication"
+                | "-v"
+                | "--version"
+                | "--preferences"
+                | "--list-actions"
+        ) {
+            return true;
+        }
+        if kind == TerminalKind::Ghostty && a.starts_with('+') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rewrites a D-Bus/scope-delegating terminal command so the spawned terminal invokes
+/// `rusty-vpnclient run --socket <socket_path> -- <inner_cmd...>` inside its new shell/window.
 pub fn rewrite_dbus_terminal_argv(
     argv: &[String],
     exe: &Path,
@@ -123,124 +620,346 @@ pub fn rewrite_dbus_terminal_argv(
     shell: &str,
 ) -> Option<Vec<String>> {
     let first = argv.first()?;
-    if !is_dbus_delegating_terminal(first) {
+    let (kind, bin_path) = detect_terminal_kind(first)?;
+    let rest = &argv[1..];
+
+    if has_non_launch_terminal_flags(kind, rest) {
         return None;
     }
 
-    let term_bin = resolve_executable_path("gnome-terminal")
-        .unwrap_or_else(|| PathBuf::from(first))
-        .to_string_lossy()
-        .into_owned();
+    match kind {
+        TerminalKind::Kitty if !rest.iter().any(|a| a == "-1" || a == "--single-instance") => {
+            return None;
+        }
+        TerminalKind::WezTerm
+            if rest
+                .first()
+                .is_some_and(|s| !s.starts_with('-') && s != "start") =>
+        {
+            return None;
+        }
+        TerminalKind::Alacritty
+            if !(rest.first().map(String::as_str) == Some("msg")
+                && rest.get(1).map(String::as_str) == Some("create-window")) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+
+    let term_bin = bin_path.to_string_lossy().into_owned();
     let exe_str = exe.to_string_lossy().into_owned();
     let sock_str = socket_path.to_string_lossy().into_owned();
 
-    let rest = &argv[1..];
-    let mut out = Vec::new();
-    out.push(term_bin);
-
-    if let Some(dash_pos) = rest.iter().position(|a| a == "--") {
-        out.extend_from_slice(&rest[..dash_pos]);
-        out.push("--".to_string());
-        out.push(exe_str);
-        out.push("run".to_string());
-        out.push("--socket".to_string());
-        out.push(sock_str);
-        out.push("--".to_string());
-        let after = &rest[dash_pos + 1..];
-        if after.is_empty() {
-            out.push(shell.to_string());
-            out.push("-i".to_string());
-        } else {
-            out.extend_from_slice(after);
-        }
-    } else if let Some(e_pos) = rest.iter().position(|a| a == "-e" || a == "--command") {
-        out.extend_from_slice(&rest[..e_pos]);
-        out.push("--".to_string());
-        out.push(exe_str);
-        out.push("run".to_string());
-        out.push("--socket".to_string());
-        out.push(sock_str);
-        out.push("--".to_string());
-        let after = &rest[e_pos + 1..];
-        if after.is_empty() {
-            out.push(shell.to_string());
-            out.push("-i".to_string());
-        } else if after.len() == 1 {
-            if let Ok(parsed) = split_command_line(&after[0]) {
-                out.extend(parsed);
+    let (opts, inner_raw) = match kind {
+        TerminalKind::WezTerm => {
+            let sub = if rest.first().map(String::as_str) == Some("start") {
+                &rest[1..]
             } else {
-                out.push(after[0].clone());
-            }
-        } else {
-            out.extend_from_slice(after);
+                rest
+            };
+            split_terminal_opts_and_cmd(kind, sub)
         }
+        TerminalKind::Alacritty => split_terminal_opts_and_cmd(kind, &rest[2..]),
+        _ => split_terminal_opts_and_cmd(kind, rest),
+    };
+
+    if is_already_vpn_run(&inner_raw) {
+        return None;
+    }
+
+    let inner_cmd = if inner_raw.is_empty() {
+        default_shell_argv(shell)
     } else {
-        out.extend_from_slice(rest);
-        out.push("--".to_string());
-        out.push(exe_str);
-        out.push("run".to_string());
-        out.push("--socket".to_string());
-        out.push(sock_str);
-        out.push("--".to_string());
-        out.push(shell.to_string());
-        out.push("-i".to_string());
+        inner_raw
+    };
+
+    let mut wrapped = vec![
+        exe_str,
+        "run".to_string(),
+        "--socket".to_string(),
+        sock_str,
+        "--".to_string(),
+    ];
+    wrapped.extend(inner_cmd);
+
+    let mut out = vec![term_bin];
+    match kind {
+        TerminalKind::Ptyxis | TerminalKind::GnomeTerminal | TerminalKind::MateTerminal => {
+            out.extend(opts);
+            out.push("--".to_string());
+            out.extend(wrapped);
+        }
+        TerminalKind::Kgx => {
+            out.extend(opts);
+            out.push("-e".to_string());
+            out.extend(wrapped);
+        }
+        TerminalKind::Konsole => {
+            if !opts.iter().any(|o| o == "--separate") {
+                out.push("--separate".to_string());
+            }
+            out.extend(opts);
+            out.push("-e".to_string());
+            out.extend(wrapped);
+        }
+        TerminalKind::Xfce4Terminal => {
+            if !opts.iter().any(|o| o == "--disable-server") {
+                out.push("--disable-server".to_string());
+            }
+            out.extend(opts);
+            out.push("-x".to_string());
+            out.extend(wrapped);
+        }
+        TerminalKind::Terminator => {
+            if !opts.iter().any(|o| o == "--no-dbus" || o == "-u") {
+                out.push("--no-dbus".to_string());
+            }
+            out.extend(opts);
+            out.push("-x".to_string());
+            out.extend(wrapped);
+        }
+        TerminalKind::Tilix => {
+            if !opts.iter().any(|o| o == "--new-process") {
+                out.push("--new-process".to_string());
+            }
+            out.extend(opts);
+            out.push("-e".to_string());
+            out.push(shell_join_argv(&wrapped));
+        }
+        TerminalKind::Ghostty => {
+            if !opts.iter().any(|o| o.starts_with("--gtk-single-instance")) {
+                out.push("--gtk-single-instance=false".to_string());
+            }
+            if !opts.iter().any(|o| o.starts_with("--linux-cgroup")) {
+                out.push("--linux-cgroup=never".to_string());
+            }
+            out.extend(opts);
+            out.push("-e".to_string());
+            out.extend(wrapped);
+        }
+        TerminalKind::WezTerm => {
+            out.push("start".to_string());
+            if !opts.iter().any(|o| o == "--always-new-process") {
+                out.push("--always-new-process".to_string());
+            }
+            out.extend(opts);
+            out.push("--".to_string());
+            out.extend(wrapped);
+        }
+        TerminalKind::Kitty | TerminalKind::FootClient => {
+            out.extend(opts);
+            out.push("--".to_string());
+            out.extend(wrapped);
+        }
+        TerminalKind::Alacritty => {
+            out.push("msg".to_string());
+            out.push("create-window".to_string());
+            out.extend(opts);
+            out.push("-e".to_string());
+            out.extend(wrapped);
+        }
     }
 
     Some(out)
+}
+
+/// Ensures isolated browser `--profile` / `--user-data-dir` directories exist with mode `0700`
+/// before launching Firefox/Chromium/Brave inside the VPN cgroup.
+pub fn ensure_browser_profile_dir(argv: &[String]) {
+    let Some(first) = argv.first() else {
+        return;
+    };
+    let name = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let is_browser = matches!(
+        name,
+        "firefox"
+            | "firefox-esr"
+            | "google-chrome"
+            | "google-chrome-stable"
+            | "chromium"
+            | "chromium-browser"
+            | "brave"
+            | "brave-browser"
+            | "microsoft-edge"
+            | "vivaldi"
+    );
+    if !is_browser && !is_snap_command(first) && !is_flatpak_command(argv) {
+        return;
+    }
+
+    let mut dirs = Vec::new();
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "--profile" || a == "-profile" || a == "--user-data-dir" {
+            if let Some(d) = argv.get(i + 1) {
+                dirs.push(expand_tilde(d));
+                i += 2;
+                continue;
+            }
+        } else if let Some(d) = a
+            .strip_prefix("--profile=")
+            .or_else(|| a.strip_prefix("--user-data-dir="))
+        {
+            dirs.push(expand_tilde(d));
+        }
+        i += 1;
+    }
+
+    for dir in dirs {
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+/// Heuristic to identify long-lived GUI desktop apps whose stdout/stderr should not stay piped
+/// to the UI or Tray (avoiding Chrome/Brave `>(exec cat)` pipe hangs and `SIGPIPE` on UI/Tray exit).
+pub fn is_likely_long_lived_gui_app(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    if detect_terminal_kind(first).is_some() || is_snap_command(first) || is_flatpak_command(argv) {
+        return true;
+    }
+    let name = Path::new(first.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(
+        name,
+        "firefox"
+            | "firefox-esr"
+            | "google-chrome"
+            | "google-chrome-stable"
+            | "chromium"
+            | "chromium-browser"
+            | "brave"
+            | "brave-browser"
+            | "microsoft-edge"
+            | "vivaldi"
+            | "code"
+            | "slack"
+            | "discord"
+            | "dbeaver"
+            | "dbeaver-ce"
+            | "postman"
+            | "insomnia"
+            | "obsidian"
+            | "xterm"
+            | "foot"
+            | "wezterm-gui"
+    )
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+        if !h.as_os_str().is_empty() {
+            return Some(h);
+        }
+    }
+    invoking_user_identity().2
+}
+
+fn isolated_firefox_command() -> String {
+    if let Some(home) = user_home_dir() {
+        let profile_dir = if is_snap_command("firefox") {
+            home.join("snap/firefox/common/.mozilla/firefox/rusty-vpn")
+        } else {
+            home.join(".mozilla/firefox/rusty-vpn")
+        };
+        format!(
+            "firefox --no-remote --new-instance --profile \"{}\"",
+            profile_dir.display()
+        )
+    } else {
+        "firefox --no-remote --new-instance --profile /tmp/rusty-vpn-firefox".to_string()
+    }
+}
+
+fn isolated_chromium_profile_arg(bin: &str, snap_pkg: &str, native_subdir: &str) -> String {
+    if let Some(home) = user_home_dir() {
+        let dir = if is_snap_command(bin) {
+            home.join(format!("snap/{snap_pkg}/common/rusty-vpn"))
+        } else {
+            home.join(".config/rusty-vpnclient").join(native_subdir)
+        };
+        format!("\"--user-data-dir={}\"", dir.display())
+    } else {
+        format!("\"--user-data-dir=/tmp/{native_subdir}\"")
+    }
 }
 
 pub fn default_saved_apps() -> Vec<SavedApp> {
     let mut apps = Vec::new();
 
     if command_exists_in_path("firefox") {
-        let cmd = if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let profile_dir = if is_snap_command("firefox") {
-                home.join("snap/firefox/common/.mozilla/firefox/rusty-vpn")
-            } else {
-                home.join(".mozilla/firefox/rusty-vpn")
-            };
-            format!(
-                "firefox --no-remote --new-instance --profile \"{}\"",
-                profile_dir.display()
-            )
-        } else {
-            "firefox --no-remote -P vpn".to_string()
-        };
         apps.push(SavedApp {
             name: "Firefox (VPN profile)".to_string(),
-            command: cmd,
+            command: isolated_firefox_command(),
         });
     }
 
     if command_exists_in_path("google-chrome") {
         apps.push(SavedApp {
             name: "Chrome (VPN profile)".to_string(),
-            command: "google-chrome --user-data-dir=/tmp/chrome-vpn".to_string(),
+            command: format!(
+                "google-chrome {}",
+                isolated_chromium_profile_arg("google-chrome", "chrome", "chrome-vpn")
+            ),
         });
     } else if command_exists_in_path("chromium") {
         apps.push(SavedApp {
             name: "Chromium (VPN profile)".to_string(),
-            command: "chromium --user-data-dir=/tmp/chromium-vpn".to_string(),
+            command: format!(
+                "chromium {}",
+                isolated_chromium_profile_arg("chromium", "chromium", "chromium-vpn")
+            ),
         });
     } else if command_exists_in_path("chromium-browser") {
         apps.push(SavedApp {
             name: "Chromium (VPN profile)".to_string(),
-            command: "chromium-browser --user-data-dir=/tmp/chromium-vpn".to_string(),
+            command: format!(
+                "chromium-browser {}",
+                isolated_chromium_profile_arg("chromium-browser", "chromium", "chromium-vpn")
+            ),
         });
     }
 
     if command_exists_in_path("brave-browser") {
         apps.push(SavedApp {
             name: "Brave (VPN profile)".to_string(),
-            command: "brave-browser --user-data-dir=/tmp/brave-vpn".to_string(),
+            command: format!(
+                "brave-browser {}",
+                isolated_chromium_profile_arg("brave-browser", "brave", "brave-vpn")
+            ),
+        });
+    } else if command_exists_in_path("brave") {
+        apps.push(SavedApp {
+            name: "Brave (VPN profile)".to_string(),
+            command: format!(
+                "brave {}",
+                isolated_chromium_profile_arg("brave", "brave", "brave-vpn")
+            ),
         });
     }
 
     for term in [
         "x-terminal-emulator",
+        "ptyxis",
         "gnome-terminal",
+        "kgx",
         "konsole",
         "xfce4-terminal",
+        "ghostty",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "foot",
         "xterm",
     ] {
         if command_exists_in_path(term) {
@@ -260,6 +979,45 @@ pub fn default_saved_apps() -> Vec<SavedApp> {
     }
 
     apps
+}
+
+/// Upgrades exact legacy default favorite-app commands from pre-v0.1.4 releases without
+/// altering any user-customized commands. Returns true if any entries were updated.
+pub fn migrate_legacy_saved_apps(apps: &mut [SavedApp]) -> bool {
+    let mut changed = false;
+    for app in apps.iter_mut() {
+        let cmd = app.command.trim();
+        let replacement = match cmd {
+            "firefox --no-remote -P vpn" => Some(isolated_firefox_command()),
+            "sh -c 'curl -s https://ifconfig.me && echo'" => {
+                Some("sh -c 'curl -fsS --max-time 8 https://ifconfig.me && echo'".to_string())
+            }
+            "google-chrome --user-data-dir=/tmp/chrome-vpn" => Some(format!(
+                "google-chrome {}",
+                isolated_chromium_profile_arg("google-chrome", "chrome", "chrome-vpn")
+            )),
+            "chromium --user-data-dir=/tmp/chromium-vpn" => Some(format!(
+                "chromium {}",
+                isolated_chromium_profile_arg("chromium", "chromium", "chromium-vpn")
+            )),
+            "chromium-browser --user-data-dir=/tmp/chromium-vpn" => Some(format!(
+                "chromium-browser {}",
+                isolated_chromium_profile_arg("chromium-browser", "chromium", "chromium-vpn")
+            )),
+            "brave-browser --user-data-dir=/tmp/brave-vpn" => Some(format!(
+                "brave-browser {}",
+                isolated_chromium_profile_arg("brave-browser", "brave", "brave-vpn")
+            )),
+            _ => None,
+        };
+        if let Some(new_cmd) = replacement {
+            if app.command != new_cmd {
+                app.command = new_cmd;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Splits a shell-like command line into argv tokens, handling single quotes, double quotes, and backslash escapes.
@@ -476,6 +1234,35 @@ mod tests {
         assert!(!is_snap_command(normal_script.to_str().unwrap()));
         assert!(!command_exists_in_path("/nonexistent/binary/rusty-test"));
 
+        // >4KB wrapper script ending with `/snap/bin/...` must still be detected (previously truncated at 4096B)
+        let big_snap_wrapper = dir.join("big-firefox-wrapper");
+        let padding = "# padding line\n".repeat(400);
+        fs::write(
+            &big_snap_wrapper,
+            format!("#!/bin/sh\n{padding}exec /snap/bin/firefox \"$@\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&big_snap_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_snap_command(big_snap_wrapper.to_str().unwrap()));
+
+        // Flatpak wrapper detection
+        let flatpak_wrapper = dir.join("fake-flatpak-app");
+        fs::write(
+            &flatpak_wrapper,
+            "#!/bin/sh\nexec flatpak run org.mozilla.firefox \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&flatpak_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_flatpak_command(&[flatpak_wrapper
+            .to_string_lossy()
+            .into_owned()]));
+        assert!(is_flatpak_command(&[
+            "flatpak".into(),
+            "run".into(),
+            "org.mozilla.firefox".into()
+        ]));
+        assert!(!is_flatpak_command(&["flatpak".into(), "list".into()]));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -486,9 +1273,25 @@ mod tests {
 
         let plain = vec!["gnome-terminal".to_string()];
         let out_plain = rewrite_dbus_terminal_argv(&plain, exe, sock, "/bin/bash").unwrap();
+        assert!(out_plain[1..].ends_with(&[
+            "--".to_string(),
+            "/usr/local/bin/rusty-vpnclient".to_string(),
+            "run".to_string(),
+            "--socket".to_string(),
+            "/run/rusty-vpnclient/control.sock".to_string(),
+            "--".to_string(),
+            "/bin/bash".to_string(),
+            "-i".to_string()
+        ]));
+
+        // Ptyxis (Ubuntu 26.04 default terminal)
+        let ptyxis_plain = vec!["ptyxis".into(), "--title".into(), "--".into()];
+        let out_ptyxis = rewrite_dbus_terminal_argv(&ptyxis_plain, exe, sock, "").unwrap();
         assert_eq!(
-            out_plain[1..],
+            out_ptyxis[1..],
             [
+                "--title",
+                "--",
                 "--",
                 "/usr/local/bin/rusty-vpnclient",
                 "run",
@@ -499,6 +1302,95 @@ mod tests {
                 "-i"
             ]
         );
+        let ptyxis_x = vec![
+            "ptyxis".into(),
+            "-x".into(),
+            "curl https://ifconfig.me".into(),
+        ];
+        let out_px = rewrite_dbus_terminal_argv(&ptyxis_x, exe, sock, "pwsh").unwrap();
+        assert_eq!(
+            out_px[1..],
+            [
+                "--",
+                "/usr/local/bin/rusty-vpnclient",
+                "run",
+                "--socket",
+                "/run/rusty-vpnclient/control.sock",
+                "--",
+                "curl",
+                "https://ifconfig.me"
+            ]
+        );
+        assert!(rewrite_dbus_terminal_argv(
+            &["ptyxis".into(), "--help".into()],
+            exe,
+            sock,
+            "/bin/bash"
+        )
+        .is_none());
+
+        // Ghostty, kgx, konsole, xfce4-terminal, tilix, kitty, alacritty
+        let ghostty = rewrite_dbus_terminal_argv(&["ghostty".into()], exe, sock, "pwsh").unwrap();
+        assert!(ghostty.contains(&"--gtk-single-instance=false".into()));
+        assert!(ghostty.contains(&"--linux-cgroup=never".into()));
+        assert_eq!(ghostty.last().map(String::as_str), Some("pwsh"));
+        assert!(rewrite_dbus_terminal_argv(
+            &["ghostty".into(), "+list-themes".into()],
+            exe,
+            sock,
+            "bash"
+        )
+        .is_none());
+
+        let kgx = rewrite_dbus_terminal_argv(&["kgx".into()], exe, sock, "/bin/bash").unwrap();
+        assert_eq!(
+            kgx[1..],
+            [
+                "-e",
+                "/usr/local/bin/rusty-vpnclient",
+                "run",
+                "--socket",
+                "/run/rusty-vpnclient/control.sock",
+                "--",
+                "/bin/bash",
+                "-i"
+            ]
+        );
+
+        let konsole =
+            rewrite_dbus_terminal_argv(&["konsole".into()], exe, sock, "/bin/bash").unwrap();
+        assert!(konsole.contains(&"--separate".into()));
+        assert!(konsole.contains(&"-e".into()));
+
+        let xfce =
+            rewrite_dbus_terminal_argv(&["xfce4-terminal".into()], exe, sock, "/bin/bash").unwrap();
+        assert!(xfce.contains(&"--disable-server".into()));
+        assert!(xfce.contains(&"-x".into()));
+
+        let tilix = rewrite_dbus_terminal_argv(&["tilix".into()], exe, sock, "/bin/bash").unwrap();
+        assert!(tilix.contains(&"--new-process".into()));
+        assert_eq!(tilix[tilix.len() - 2], "-e");
+        assert!(tilix
+            .last()
+            .unwrap()
+            .contains("/usr/local/bin/rusty-vpnclient run --socket /run/rusty-vpnclient/control.sock -- /bin/bash -i"));
+
+        assert!(rewrite_dbus_terminal_argv(&["kitty".into()], exe, sock, "/bin/bash").is_none());
+        assert!(
+            rewrite_dbus_terminal_argv(&["kitty".into(), "-1".into()], exe, sock, "/bin/bash")
+                .is_some()
+        );
+
+        assert!(
+            rewrite_dbus_terminal_argv(&["alacritty".into()], exe, sock, "/bin/bash").is_none()
+        );
+        assert!(rewrite_dbus_terminal_argv(
+            &["alacritty".into(), "msg".into(), "create-window".into()],
+            exe,
+            sock,
+            "/bin/bash"
+        )
+        .is_some());
 
         let with_cmd = vec![
             "gnome-terminal".to_string(),
@@ -529,11 +1421,15 @@ mod tests {
             "gnome-terminal".to_string(),
             "-e".to_string(),
             "sh -c 'echo hi'".to_string(),
+            "--title".to_string(),
+            "T1".to_string(),
         ];
         let out_e = rewrite_dbus_terminal_argv(&with_e, exe, sock, "/bin/bash").unwrap();
         assert_eq!(
             out_e[1..],
             [
+                "--title",
+                "T1",
                 "--",
                 "/usr/local/bin/rusty-vpnclient",
                 "run",
@@ -549,5 +1445,57 @@ mod tests {
         assert!(
             rewrite_dbus_terminal_argv(&["curl".to_string()], exe, sock, "/bin/bash").is_none()
         );
+    }
+
+    #[test]
+    fn test_unwrap_migrate_and_gui_heuristics() {
+        let u = unwrap_command_prefixes(&[
+            "FOO=bar".into(),
+            "env".into(),
+            "BAZ=1".into(),
+            "ptyxis".into(),
+            "--".into(),
+            "bash".into(),
+        ]);
+        assert_eq!(
+            u.env_vars,
+            vec![("FOO".into(), "bar".into()), ("BAZ".into(), "1".into())]
+        );
+        assert_eq!(u.argv, vec!["ptyxis", "--", "bash"]);
+
+        let mut apps = vec![
+            SavedApp {
+                name: "FF".into(),
+                command: "firefox --no-remote -P vpn".into(),
+            },
+            SavedApp {
+                name: "Curl".into(),
+                command: "sh -c 'curl -s https://ifconfig.me && echo'".into(),
+            },
+            SavedApp {
+                name: "Custom".into(),
+                command: "ssh my-host".into(),
+            },
+        ];
+        assert!(migrate_legacy_saved_apps(&mut apps));
+        assert!(apps[0].command.contains("--new-instance --profile"));
+        assert!(apps[1].command.contains("--max-time 8"));
+        assert_eq!(apps[2].command, "ssh my-host");
+        assert!(!migrate_legacy_saved_apps(&mut apps));
+
+        assert!(is_likely_long_lived_gui_app(&["google-chrome".into()]));
+        assert!(!is_likely_long_lived_gui_app(&["curl".into()]));
+        assert!(is_portal_launcher("xdg-open"));
+        assert!(!is_portal_launcher("curl"));
+
+        assert!(is_self_scoping_app_command(&["google-chrome".into()]));
+        assert!(is_self_scoping_app_command(&[
+            "/usr/bin/google-chrome".into()
+        ]));
+        assert!(is_self_scoping_app_command(&["brave-browser".into()]));
+        assert!(is_self_scoping_app_command(&["code".into()]));
+        assert!(!is_self_scoping_app_command(&["curl".into()]));
+        assert!(!is_self_scoping_app_command(&["/bin/bash".into()]));
+        assert!(!is_self_scoping_app_command(&["ssh".into()]));
     }
 }

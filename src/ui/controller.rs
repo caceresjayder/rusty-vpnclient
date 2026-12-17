@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use eframe::egui;
@@ -13,15 +13,16 @@ use tokio::sync::{mpsc as tokio_mpsc, Mutex, RwLock};
 
 use crate::config::{
     canonicalize_mapped_cidrs, load_config, save_config, validate_profile_name, AppConfig,
-    ProfileConfig, SavedApp, VpnProvider, DEFAULT_SOCKET_PATH,
+    ProfileConfig, SavedApp, VpnProvider, CURRENT_CONFIG_VERSION, DEFAULT_SOCKET_PATH,
 };
 use crate::daemon::{UiBridgeEvent, UiBridgeInbound};
 use crate::ipc::{send_ipc_request, DaemonStateSnapshot, IpcRequest, IpcResponse, StatusInfo};
 use crate::keyring::{SecretKind, SystemKeyring};
 use crate::net::cgroup::{pid_cgroup_path, ProcInfo};
 use crate::ui::apps::{
-    command_exists_in_path, default_saved_apps, list_attachable_user_processes, split_command_line,
-    UserProcess,
+    command_exists_in_path, current_exe_sanitized, default_saved_apps,
+    is_likely_long_lived_gui_app, list_attachable_user_processes, migrate_legacy_saved_apps,
+    split_command_line, unwrap_command_prefixes, UserProcess,
 };
 use crate::ui::desktop::{
     install_desktop_entry, install_tray_autostart, is_tray_autostart_enabled,
@@ -315,6 +316,13 @@ async fn handle_command(
 
             if cfg.saved_apps.is_empty() {
                 cfg.saved_apps = default_saved_apps();
+                cfg.config_version = CURRENT_CONFIG_VERSION;
+            } else if cfg.config_version < CURRENT_CONFIG_VERSION {
+                let apps_changed = migrate_legacy_saved_apps(&mut cfg.saved_apps);
+                cfg.config_version = CURRENT_CONFIG_VERSION;
+                if apps_changed && config_path.exists() {
+                    let _ = save_config(&config_path, &cfg);
+                }
             }
 
             if let Some(ref def_name) = cfg.default_profile {
@@ -747,63 +755,84 @@ async fn handle_command(
         } => {
             let launch_res: Result<()> = (|| {
                 let argv = split_command_line(&command)?;
-                if !command_exists_in_path(&argv[0]) {
+                let unwrapped = unwrap_command_prefixes(&argv);
+                if unwrapped.argv.is_empty() {
+                    bail!("Command cannot be empty.");
+                }
+                if !command_exists_in_path(&unwrapped.argv[0]) {
                     bail!(
                         "Application '{}' is not installed (not found in PATH).",
-                        argv[0]
+                        unwrapped.argv[0]
                     );
                 }
-                let exe = std::env::current_exe()
-                    .context("failed locating current rusty-vpnclient executable")?;
-                let mut child = Command::new(exe)
-                    .arg("run")
+                let exe = current_exe_sanitized()?;
+                let long_lived_gui = is_likely_long_lived_gui_app(&unwrapped.argv);
+
+                let mut cmd = Command::new(exe);
+                cmd.arg("run")
                     .arg("--socket")
                     .arg(&socket_path)
                     .arg("--")
                     .args(&argv)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .with_context(|| format!("failed spawning `{}` in VPN cgroup", argv[0]))?;
+                    .stdin(Stdio::null());
+                if long_lived_gui {
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                } else {
+                    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                }
+
+                let mut child = cmd.spawn().with_context(|| {
+                    format!("failed spawning `{}` in VPN cgroup", unwrapped.argv[0])
+                })?;
 
                 let stdout = child.stdout.take();
                 let stderr = child.stderr.take();
                 let ev_tx_bg = ev_tx.clone();
                 let ctx_bg = ctx.clone();
                 let cmd_label = command.clone();
+                let started = Instant::now();
                 tokio::spawn(async move {
-                    let out_task = tokio::spawn(async move {
-                        match stdout {
-                            Some(r) => read_capped_stream(r, 4096).await,
-                            None => String::new(),
-                        }
-                    });
-                    let err_task = tokio::spawn(async move {
-                        match stderr {
-                            Some(r) => read_capped_stream(r, 4096).await,
-                            None => String::new(),
-                        }
-                    });
+                    let out_task = stdout
+                        .map(|r| tokio::spawn(async move { read_capped_stream(r, 4096).await }));
+                    let err_task = stderr
+                        .map(|r| tokio::spawn(async move { read_capped_stream(r, 4096).await }));
                     let status_res = child.wait().await;
-                    let out_str = out_task.await.unwrap_or_default();
-                    let err_str = err_task.await.unwrap_or_default();
+                    let elapsed = started.elapsed();
+
+                    let out_str = match out_task {
+                        Some(t) => tokio::time::timeout(Duration::from_millis(250), t)
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    let err_str = match err_task {
+                        Some(t) => tokio::time::timeout(Duration::from_millis(250), t)
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or_default(),
+                        None => String::new(),
+                    };
                     match status_res {
                         Ok(status) if !status.success() => {
-                            let detail = err_str.trim();
-                            let text = if detail.is_empty() {
-                                format!("`{cmd_label}` exited with {status}")
-                            } else {
-                                format!("`{cmd_label}` failed: {detail}")
-                            };
-                            emit(
-                                &ev_tx_bg,
-                                &ctx_bg,
-                                UiEvent::Notice {
-                                    is_error: true,
-                                    text,
-                                },
-                            );
+                            if !long_lived_gui || elapsed < Duration::from_secs(3) {
+                                let detail = err_str.trim();
+                                let text = if detail.is_empty() {
+                                    format!("`{cmd_label}` exited with {status}")
+                                } else {
+                                    format!("`{cmd_label}` failed: {detail}")
+                                };
+                                emit(
+                                    &ev_tx_bg,
+                                    &ctx_bg,
+                                    UiEvent::Notice {
+                                        is_error: true,
+                                        text,
+                                    },
+                                );
+                            }
                         }
                         Ok(_) => {
                             let clean_out = out_str
@@ -1031,18 +1060,21 @@ async fn handle_command(
         UiCommand::LaunchTray => {
             let cfg_path = state.config_path.read().await.clone();
             let res: Result<()> = (|| {
-                let exe = std::env::current_exe()
-                    .context("failed locating rusty-vpnclient executable")?;
-                let mut cmd = std::process::Command::new(exe);
+                let exe = current_exe_sanitized()?;
+                let mut cmd = Command::new(exe);
                 if !cfg_path.as_os_str().is_empty() {
                     cmd.arg("--config").arg(&cfg_path);
                 }
-                cmd.arg("tray")
+                let mut child = cmd
+                    .arg("tray")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()
                     .context("failed starting `rusty-vpnclient tray`")?;
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
                 Ok(())
             })();
             match res {
@@ -1371,7 +1403,7 @@ async fn connect_via_daemon(
 }
 
 async fn run_pkexec_install_daemon() -> Result<()> {
-    let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
+    let exe = current_exe_sanitized()?;
     let uid = unsafe { libc::getuid() };
     let out = Command::new(find_pkexec())
         .arg(&exe)
@@ -1426,7 +1458,7 @@ async fn connect_via_pkexec(
     let host = profile.host.as_deref().unwrap_or("").trim();
     *state.active_socket.write().await = PathBuf::from(&profile.socket_path);
 
-    let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
+    let exe = current_exe_sanitized()?;
     let mut cmd = Command::new(find_pkexec());
     cmd.arg(&exe)
         .arg("up")
@@ -1712,7 +1744,7 @@ async fn connect_via_pkexec(
 }
 
 async fn run_pkexec_cleanup(profile: &ProfileConfig) -> Result<()> {
-    let exe = std::env::current_exe().context("failed locating rusty-vpnclient executable")?;
+    let exe = current_exe_sanitized()?;
     let out = Command::new(find_pkexec())
         .arg(&exe)
         .arg("cleanup")

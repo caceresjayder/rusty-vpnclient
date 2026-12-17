@@ -101,6 +101,7 @@ struct OtpModalState {
     prompt: String,
     tokeninfo: String,
     code: String,
+    focused_once: bool,
 }
 
 struct CertModalState {
@@ -245,9 +246,8 @@ impl RustyVpnClientApp {
             config_path,
             requested_initial_profile,
             app_config: AppConfig {
-                default_profile: None,
-                profiles: HashMap::new(),
                 saved_apps: default_saved_apps(),
+                ..Default::default()
             },
             keyring_available: false,
             keyring_error: None,
@@ -526,6 +526,7 @@ impl RustyVpnClientApp {
                         prompt,
                         tokeninfo,
                         code: String::new(),
+                        focused_once: false,
                     });
                 }
                 UiEvent::CertUntrusted {
@@ -584,6 +585,7 @@ impl RustyVpnClientApp {
                                     prompt,
                                     tokeninfo,
                                     code: String::new(),
+                                    focused_once: false,
                                 });
                             }
                         }
@@ -1841,7 +1843,7 @@ impl RustyVpnClientApp {
                     .add(
                         egui::TextEdit::singleline(&mut self.custom_cmd)
                             .desired_width(440.0)
-                            .hint_text("e.g. firefox --no-remote -P vpn  or  ssh internal-host"),
+                            .hint_text("e.g. firefox --no-remote --new-instance --profile ~/snap/firefox/common/.mozilla/firefox/rusty-vpn  or  ssh internal-host"),
                     )
                     .lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1862,7 +1864,7 @@ impl RustyVpnClientApp {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(
-                    "Tip: Browsers reuse an existing non-VPN window unless launched with an isolated profile: `firefox --no-remote -P vpn` or `google-chrome --user-data-dir=/tmp/chrome-vpn`.",
+                    "Tip: Browsers/IDEs reuse an existing non-VPN window unless given an isolated profile (`--no-remote --new-instance --profile ...` or `--user-data-dir=...`). New tabs inside ptyxis/gnome-terminal spawn outside the cgroup.",
                 )
                 .small()
                 .weak(),
@@ -1872,7 +1874,15 @@ impl RustyVpnClientApp {
             ui.separator();
             ui.add_space(6.0);
 
-            ui.strong("Saved Favorite Apps");
+            ui.horizontal(|ui| {
+                ui.strong("Saved Favorite Apps");
+                if ui.small_button("Reset Defaults").clicked() {
+                    self.app_config.saved_apps = default_saved_apps();
+                    self.controller.send(UiCommand::SaveApps {
+                        apps: self.app_config.saved_apps.clone(),
+                    });
+                }
+            });
             let mut remove_idx = None;
             let mut launch_cmd = None;
             egui::Grid::new("fav_apps_grid")
@@ -1994,6 +2004,13 @@ impl RustyVpnClientApp {
                     self.controller.send(UiCommand::RefreshUserProcesses);
                 }
             });
+            ui.label(
+                egui::RichText::new(
+                    "Note: Attaching a running app only routes new connections (existing open sockets keep their previous routing).",
+                )
+                .small()
+                .weak(),
+            );
 
             let filter = self.user_proc_filter.trim().to_ascii_lowercase();
             let mut attach_pid = None;
@@ -2334,7 +2351,10 @@ impl RustyVpnClientApp {
                             .desired_width(240.0)
                             .hint_text("6-digit OTP code (or leave empty for Push)"),
                     );
-                    resp.request_focus();
+                    if !modal.focused_once {
+                        resp.request_focus();
+                        modal.focused_once = true;
+                    }
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {

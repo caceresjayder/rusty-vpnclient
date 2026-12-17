@@ -104,6 +104,7 @@ fn test_save_config_never_writes_passwords_and_persists_apps() {
             name: "Firefox VPN".into(),
             command: "firefox --no-remote -P vpn".into(),
         }],
+        ..Default::default()
     };
 
     save_config(&path, &cfg).unwrap();

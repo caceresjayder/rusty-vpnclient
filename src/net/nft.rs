@@ -341,17 +341,18 @@ pub fn apply_ruleset(cfg: &NftConfig) -> Result<()> {
         .spawn()
         .with_context(|| format!("failed spawning `{}`", nft_bin()))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .context("failed writing ruleset to nft stdin")?;
-    }
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(script.as_bytes())
+    } else {
+        Ok(())
+    };
 
     let out = child.wait_with_output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!("nftables failed ({}): {}", out.status, stderr.trim());
     }
+    write_res.context("failed writing ruleset to nft stdin")?;
     Ok(())
 }
 

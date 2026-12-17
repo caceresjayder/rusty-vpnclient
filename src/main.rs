@@ -18,7 +18,7 @@ use rusty_vpnclient::daemon::{run_daemon, DaemonRunOptions};
 use rusty_vpnclient::ipc::{
     send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo,
 };
-use rusty_vpnclient::net::cgroup::{collect_process_tree, pid_cgroup_path};
+use rusty_vpnclient::net::cgroup::{collect_process_tree, list_scope_pids, pid_cgroup_path};
 use rusty_vpnclient::net::cleanup_stale;
 use rusty_vpnclient::providers::wireguard::config_parser::{
     apply_parsed_conf_to_profile, parse_wireguard_conf,
@@ -27,7 +27,11 @@ use rusty_vpnclient::service::{run_persistent_daemon, ServiceOptions};
 use rusty_vpnclient::systemd::{
     install_all, install_daemon, uninstall_all, uninstall_daemon, DEFAULT_INSTALL_BIN,
 };
-use rusty_vpnclient::ui::apps::{is_snap_command, rewrite_dbus_terminal_argv};
+use rusty_vpnclient::ui::apps::{
+    current_exe_sanitized, ensure_browser_profile_dir, is_flatpak_command, is_portal_launcher,
+    is_self_scoping_app_command, is_snap_command, rewrite_dbus_terminal_argv,
+    unwrap_command_prefixes,
+};
 use rusty_vpnclient::ui::desktop::{
     install_desktop_entry, install_tray_autostart, uninstall_tray_autostart,
 };
@@ -628,6 +632,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                 report.icon_path.display()
             );
             println!("  Tray autostart : {}", report.tray_autostart.display());
+            if report.stopped_ui_count > 0 {
+                println!(
+                    "  Stopped old UI : closed {} running window(s) before installing",
+                    report.stopped_ui_count
+                );
+            }
             if report.tray_started {
                 println!("  Top-bar tray   : running in your GNOME session");
             } else {
@@ -814,42 +824,79 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
 
         Commands::Run(args) => {
+            let unwrapped = unwrap_command_prefixes(&args.cmd);
+            if unwrapped.argv.is_empty() {
+                bail!("no executable command found after environment assignments");
+            }
             let socket_path = resolve_socket_path(&cli);
-            let exe = std::env::current_exe()
-                .context("failed locating current rusty-vpnclient executable")?;
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+            let exe = current_exe_sanitized()?;
+            let shell = std::env::var("SHELL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/bin/bash".to_string());
+
+            if is_portal_launcher(&unwrapped.argv[0]) {
+                eprintln!(
+                    "warning: '{}' delegates via desktop D-Bus/portals and may escape per-app VPN isolation; launch the target app directly or enable Route Entire PC.",
+                    unwrapped.argv[0]
+                );
+            }
+
             if let Some(rewritten) =
-                rewrite_dbus_terminal_argv(&args.cmd, &exe, &socket_path, &shell)
+                rewrite_dbus_terminal_argv(&unwrapped.argv, &exe, &socket_path, &shell)
             {
-                let err = Command::new(&rewritten[0]).args(&rewritten[1..]).exec();
+                match send_ipc_request(&socket_path, &IpcRequest::DaemonState).await? {
+                    IpcResponse::DaemonState(snap) => {
+                        if !matches!(
+                            snap.phase,
+                            ConnectionPhase::Connected(_) | ConnectionPhase::Reconnecting { .. }
+                        ) {
+                            bail!("VPN is not connected; connect a VPN profile before launching a VPN terminal");
+                        }
+                    }
+                    IpcResponse::Error { message } => bail!("{message}"),
+                    _ => {}
+                }
+                let mut cmd = Command::new(&rewritten[0]);
+                cmd.args(&rewritten[1..]);
+                for (k, v) in &unwrapped.env_vars {
+                    cmd.env(k, v);
+                }
+                let err = cmd.exec();
                 return Err(anyhow::Error::new(err))
                     .with_context(|| format!("failed executing '{}'", rewritten[0]));
             }
 
+            let caller_initial_cgroup = pid_cgroup_path(std::process::id());
             match send_ipc_request(&socket_path, &IpcRequest::JoinCgroup).await? {
                 IpcResponse::Ok => {}
                 IpcResponse::Error { message } => bail!("{message}"),
                 other => bail!("unexpected IPC response: {other:?}"),
             }
 
-            let prog = &args.cmd[0];
-            if std::path::Path::new(prog)
-                .file_name()
-                .and_then(|s| s.to_str())
-                == Some("firefox")
+            let prog = &unwrapped.argv[0];
+            ensure_browser_profile_dir(&unwrapped.argv);
+
+            if is_snap_command(prog)
+                || is_flatpak_command(&unwrapped.argv)
+                || is_self_scoping_app_command(&unwrapped.argv)
             {
-                if let Some(pos) = args.cmd.iter().position(|a| a == "--profile") {
-                    if let Some(dir) = args.cmd.get(pos + 1) {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                }
+                return run_scoped_command_in_cgroup(
+                    prog,
+                    &unwrapped.argv[1..],
+                    &unwrapped.env_vars,
+                    &socket_path,
+                    caller_initial_cgroup.as_deref(),
+                )
+                .await;
             }
 
-            if is_snap_command(prog) {
-                return run_snap_command_in_cgroup(prog, &args.cmd[1..], &socket_path).await;
+            let mut cmd = Command::new(prog);
+            cmd.args(&unwrapped.argv[1..]);
+            for (k, v) in &unwrapped.env_vars {
+                cmd.env(k, v);
             }
-
-            let err = Command::new(prog).args(&args.cmd[1..]).exec();
+            let err = cmd.exec();
             Err(anyhow::Error::new(err)).with_context(|| format!("failed executing '{prog}'"))
         }
 
@@ -1249,61 +1296,231 @@ fn print_status_info(s: &StatusInfo, reconnect_count: u32, auto_reconnect: bool)
     );
 }
 
-/// Runs a Snap-packaged command (e.g. Ubuntu's `firefox` Snap) while keeping its descendant
-/// process tree attached to the VPN cgroup after `snap run` moves into `snap.<app>.<uuid>.scope`.
-async fn run_snap_command_in_cgroup(
+fn is_transient_app_scope(cg: &str) -> bool {
+    let clean = cg.trim().trim_start_matches('/').trim_end_matches('/');
+    let base = std::path::Path::new(clean)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    base.ends_with(".scope") && (base.starts_with("snap.") || base.starts_with("app-"))
+}
+
+fn is_bootstrap_comm(comm: &str) -> bool {
+    matches!(
+        comm,
+        "snap"
+            | "snap-confine"
+            | "snap-exec"
+            | "snap-update-ns"
+            | "snap-discard-ns"
+            | "snap-seccomp"
+            | "snap-device-hel"
+            | "flatpak"
+            | "bwrap"
+    )
+}
+
+fn ipc_is_disconnected_error(resp: &IpcResponse) -> bool {
+    match resp {
+        IpcResponse::Error { message } => message.to_ascii_lowercase().contains("not connected"),
+        _ => false,
+    }
+}
+
+/// Runs a Snap, Flatpak, or self-scoping app command while tracking any transient `.scope`
+/// unit(s) it creates and moving processes back into the VPN cgroup without fighting later
+/// manual `detach` or disconnect.
+async fn run_scoped_command_in_cgroup(
     prog: &str,
     args: &[String],
+    env_vars: &[(String, String)],
     socket_path: &std::path::Path,
+    caller_initial_cgroup: Option<&str>,
 ) -> Result<()> {
-    let expected_cgroup =
-        pid_cgroup_path(std::process::id()).unwrap_or_else(|| DEFAULT_CGROUP.to_string());
-    let mut child = Command::new(prog)
-        .args(args)
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed spawning '{prog}'"))?;
     let child_pid = child.id();
     let started = std::time::Instant::now();
+    let caller_cg_norm = caller_initial_cgroup
+        .map(|s| s.trim().trim_start_matches('/').trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
+
+    let mut observed_scopes: Vec<String> = Vec::new();
+    let mut attached_once = false;
+    let mut last_scope_attach: Option<std::time::Instant> = None;
+    let mut child_exit: Option<(std::process::ExitStatus, std::time::Instant)> = None;
+    let mut stop_watching = false;
 
     loop {
-        if let Some(status) = child.try_wait()? {
+        if child_exit.is_none() {
+            if let Some(status) = child.try_wait()? {
+                child_exit = Some((status, std::time::Instant::now()));
+            }
+        }
+
+        if stop_watching {
+            if let Some((status, _)) = child_exit {
+                if !status.success() {
+                    bail!("'{prog}' exited with {status}");
+                }
+                return Ok(());
+            }
+            let status = tokio::task::spawn_blocking(move || child.wait())
+                .await
+                .context("failed joining scoped app wait task")??;
             if !status.success() {
                 bail!("'{prog}' exited with {status}");
             }
             return Ok(());
         }
 
-        let still_snap_bootstrap = std::fs::read_to_string(format!("/proc/{child_pid}/comm"))
-            .map(|s| {
-                let c = s.trim();
-                c == "snap" || c == "snap-confine" || c == "snap-exec"
-            })
-            .unwrap_or(false);
+        let tree = if child_exit.is_none() {
+            collect_process_tree(child_pid)
+        } else {
+            Vec::new()
+        };
 
-        if !still_snap_bootstrap {
-            let tree = collect_process_tree(child_pid);
-            let escaped = tree
-                .iter()
-                .any(|&p| pid_cgroup_path(p).as_deref() != Some(expected_cgroup.as_str()));
-            if escaped {
-                let _ = send_ipc_request(
+        let any_bootstrap = tree.iter().any(|&p| {
+            std::fs::read_to_string(format!("/proc/{p}/comm"))
+                .map(|s| is_bootstrap_comm(s.trim()))
+                .unwrap_or(false)
+        });
+
+        let mut tree_in_scope = false;
+        for &p in &tree {
+            if let Some(cg) = pid_cgroup_path(p) {
+                let cg_norm = cg.trim().trim_start_matches('/').trim_end_matches('/');
+                if caller_cg_norm == Some(cg_norm) {
+                    continue;
+                }
+                if is_transient_app_scope(cg_norm) {
+                    tree_in_scope = true;
+                    if !observed_scopes.iter().any(|s| s == cg_norm) {
+                        observed_scopes.push(cg_norm.to_string());
+                    }
+                }
+            }
+        }
+
+        if !any_bootstrap {
+            for scope in &observed_scopes {
+                if !list_scope_pids(scope).unwrap_or_default().is_empty() {
+                    match send_ipc_request(
+                        socket_path,
+                        &IpcRequest::AttachScope {
+                            scope_cgroup: scope.clone(),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(ref resp) if ipc_is_disconnected_error(resp) => {
+                            stop_watching = true;
+                            break;
+                        }
+                        Ok(IpcResponse::Ok) => {
+                            attached_once = true;
+                            last_scope_attach = Some(std::time::Instant::now());
+                        }
+                        Err(_) => {
+                            stop_watching = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if !stop_watching && child_exit.is_none() && tree_in_scope {
+                match send_ipc_request(
                     socket_path,
                     &IpcRequest::Attach {
                         pid: child_pid,
                         tree: true,
                     },
                 )
-                .await;
+                .await
+                {
+                    Ok(ref resp) if ipc_is_disconnected_error(resp) => {
+                        stop_watching = true;
+                    }
+                    Ok(IpcResponse::Ok) => {
+                        attached_once = true;
+                        last_scope_attach = Some(std::time::Instant::now());
+                    }
+                    Err(_) => {
+                        stop_watching = true;
+                    }
+                    _ => {}
+                }
             }
         }
 
-        let delay = if started.elapsed() < std::time::Duration::from_secs(5) {
-            std::time::Duration::from_millis(20)
-        } else if started.elapsed() < std::time::Duration::from_secs(20) {
-            std::time::Duration::from_millis(250)
+        let scopes_empty = observed_scopes
+            .iter()
+            .all(|s| list_scope_pids(s).map(|v| v.is_empty()).unwrap_or(true));
+        let settled = attached_once
+            && scopes_empty
+            && !tree_in_scope
+            && last_scope_attach.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(3));
+
+        if let Some((status, exit_at)) = child_exit {
+            if observed_scopes.is_empty()
+                || settled
+                || exit_at.elapsed() >= std::time::Duration::from_secs(5)
+            {
+                if !status.success() {
+                    bail!("'{prog}' exited with {status}");
+                }
+                return Ok(());
+            }
+        } else if settled
+            || (started.elapsed() >= std::time::Duration::from_secs(20) && scopes_empty)
+        {
+            stop_watching = true;
+            continue;
+        }
+
+        let delay = if !attached_once && started.elapsed() < std::time::Duration::from_secs(3) {
+            std::time::Duration::from_millis(5)
+        } else if started.elapsed() < std::time::Duration::from_secs(6) {
+            std::time::Duration::from_millis(50)
         } else {
-            std::time::Duration::from_secs(1)
+            std::time::Duration::from_millis(250)
         };
         tokio::time::sleep(delay).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient_app_scope;
+
+    #[test]
+    fn test_is_transient_app_scope() {
+        assert!(is_transient_app_scope(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-123.scope"
+        ));
+        assert!(is_transient_app_scope(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-456.scope"
+        ));
+        assert!(is_transient_app_scope(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-com.google.Chrome-677702.scope"
+        ));
+
+        assert!(!is_transient_app_scope(
+            "user.slice/user-1000.slice/session-2.scope"
+        ));
+        assert!(!is_transient_app_scope(
+            "user.slice/user-1000.slice/user@1000.service/init.scope"
+        ));
+        assert!(!is_transient_app_scope(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/rusty-vpnclient-tray.service"
+        ));
     }
 }

@@ -1,8 +1,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
@@ -15,7 +15,11 @@ use tracing::{info, warn};
 use crate::config::{load_config, save_config, AppConfig, VpnProvider, DEFAULT_SOCKET_PATH};
 use crate::ipc::{send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo};
 use crate::keyring::{SecretKind, SystemKeyring};
-use crate::ui::apps::{command_exists_in_path, default_saved_apps, split_command_line};
+use crate::ui::apps::{
+    command_exists_in_path, current_exe_sanitized, default_saved_apps,
+    is_likely_long_lived_gui_app, migrate_legacy_saved_apps, split_command_line,
+    unwrap_command_prefixes,
+};
 use crate::ui::desktop::{
     install_tray_autostart, is_tray_autostart_enabled, uninstall_tray_autostart,
 };
@@ -362,6 +366,10 @@ impl Tray for VpnTray {
         }
     }
 
+    fn attention_icon_pixmap(&self) -> Vec<Icon> {
+        self.icons_attention.clone()
+    }
+
     fn icon_accessible_desc(&self) -> String {
         self.status_summary().0
     }
@@ -425,6 +433,7 @@ impl Tray for VpnTray {
             &self.phase,
             Some(ConnectionPhase::Connected(_))
                 | Some(ConnectionPhase::Connecting { .. })
+                | Some(ConnectionPhase::OtpRequired { .. })
                 | Some(ConnectionPhase::Reconnecting { .. })
         );
         let is_reconnecting = matches!(&self.phase, Some(ConnectionPhase::Reconnecting { .. }));
@@ -888,11 +897,12 @@ fn acquire_single_instance_lock() -> Result<Option<File>> {
 
 fn load_config_or_default(path: &Path) -> (AppConfig, Option<SystemTime>) {
     let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
-    let cfg = if path.exists() {
+    let mut cfg = if path.exists() {
         load_config(path).unwrap_or_default()
     } else {
         AppConfig::default()
     };
+    let _ = migrate_legacy_saved_apps(&mut cfg.saved_apps);
     (cfg, mtime)
 }
 
@@ -941,10 +951,10 @@ fn active_socket_for_phase(
 }
 
 fn spawn_ui_detached(config_path: &Path, profile: Option<&str>) {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = current_exe_sanitized() else {
         return;
     };
-    let mut cmd = Command::new(exe);
+    let mut cmd = TokioCommand::new(exe);
     cmd.arg("--config").arg(config_path);
     if let Some(p) = profile.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--profile").arg(p);
@@ -953,11 +963,15 @@ fn spawn_ui_detached(config_path: &Path, profile: Option<&str>) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _ = cmd.spawn();
+    if let Ok(mut child) = cmd.spawn() {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
 }
 
 fn send_desktop_notification(summary: &str, body: &str) {
-    let _ = Command::new("notify-send")
+    if let Ok(mut child) = TokioCommand::new("notify-send")
         .args([
             "-a",
             "Rusty VPNClient",
@@ -969,7 +983,12 @@ fn send_desktop_notification(summary: &str, body: &str) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
 }
 
 async fn poll_daemon_phase(socket_path: &Path) -> Option<ConnectionPhase> {
@@ -1481,55 +1500,79 @@ async fn read_capped_stream<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> 
 
 fn launch_tray_app_monitored(socket_path: &Path, name: &str, command: &str) -> Result<()> {
     let argv = split_command_line(command)?;
-    if !command_exists_in_path(&argv[0]) {
+    let unwrapped = unwrap_command_prefixes(&argv);
+    if unwrapped.argv.is_empty() {
+        bail!("application command cannot be empty");
+    }
+    if !command_exists_in_path(&unwrapped.argv[0]) {
         bail!(
             "application '{}' is not installed (not found in PATH)",
-            argv[0]
+            unwrapped.argv[0]
         );
     }
-    let exe =
-        std::env::current_exe().context("failed locating current rusty-vpnclient executable")?;
-    let mut child = TokioCommand::new(exe)
-        .arg("run")
+    let exe = current_exe_sanitized()?;
+    let long_lived_gui = is_likely_long_lived_gui_app(&unwrapped.argv);
+
+    let mut cmd = TokioCommand::new(exe);
+    cmd.arg("run")
         .arg("--socket")
         .arg(socket_path)
         .arg("--")
         .args(&argv)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    if long_lived_gui {
+        // Avoid Chrome/Brave `>(exec cat)` pipe hangs and `SIGPIPE` kills if the tray restarts.
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+
+    let mut child = cmd
         .spawn()
-        .with_context(|| format!("failed spawning `{}` in VPN cgroup", argv[0]))?;
+        .with_context(|| format!("failed spawning `{}` in VPN cgroup", unwrapped.argv[0]))?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let label = name.to_string();
+    let started = Instant::now();
     tokio::spawn(async move {
-        let out_task = tokio::spawn(async move {
-            match stdout {
-                Some(r) => read_capped_stream(r, 4096).await,
-                None => String::new(),
-            }
-        });
-        let err_task = tokio::spawn(async move {
-            match stderr {
-                Some(r) => read_capped_stream(r, 4096).await,
-                None => String::new(),
-            }
-        });
+        let out_task =
+            stdout.map(|r| tokio::spawn(async move { read_capped_stream(r, 4096).await }));
+        let err_task =
+            stderr.map(|r| tokio::spawn(async move { read_capped_stream(r, 4096).await }));
         let status_res = child.wait().await;
-        let out_str = out_task.await.unwrap_or_default();
-        let err_str = err_task.await.unwrap_or_default();
+        let elapsed = started.elapsed();
+
+        let out_str = match out_task {
+            Some(t) => tokio::time::timeout(Duration::from_millis(250), t)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let err_str = match err_task {
+            Some(t) => tokio::time::timeout(Duration::from_millis(250), t)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+
         match status_res {
             Ok(status) if !status.success() => {
-                let detail = err_str.trim();
-                let msg = if detail.is_empty() {
-                    format!("{label} exited with {status}")
-                } else {
-                    format!("{label} failed: {detail}")
-                };
-                warn!("{msg}");
-                send_desktop_notification("Rusty VPNClient", &msg);
+                // For interactive GUIs/terminals that ran >3s, a non-zero exit when closed later is normal.
+                if !long_lived_gui || elapsed < Duration::from_secs(3) {
+                    let detail = err_str.trim();
+                    let msg = if detail.is_empty() {
+                        format!("{label} exited with {status}")
+                    } else {
+                        format!("{label} failed: {detail}")
+                    };
+                    warn!("{msg}");
+                    send_desktop_notification("Rusty VPNClient", &msg);
+                }
             }
             Ok(_) => {
                 let clean_out = out_str
@@ -1638,10 +1681,12 @@ mod tests {
                 name: "Chrome_VPN".into(),
                 command: "google-chrome --user-data-dir=/tmp/chrome-vpn".into(),
             }],
+            ..Default::default()
         };
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut tray = VpnTray::new(cfg, true, tx);
+        assert!(!tray.attention_icon_pixmap().is_empty());
         tray.phase = Some(ConnectionPhase::Idle);
 
         // When disconnected: apps disabled, neither profile checked, no Disconnect item, Start on Login checked

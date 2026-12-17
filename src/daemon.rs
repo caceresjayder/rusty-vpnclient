@@ -14,7 +14,7 @@ use crate::config::{
     parse_host_port, ProfileConfig, VpnProvider,
 };
 use crate::ipc::{bind_control_socket, run_ipc_server, DaemonMetrics, IpcServerContext};
-use crate::net::cgroup::pid_cgroup_path;
+use crate::net::cgroup::{is_valid_detach_dir, pid_cgroup_path};
 use crate::net::tun::TunDevice;
 use crate::net::{format_dns_list, NetGuard, NetSetupParams};
 use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
@@ -368,6 +368,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         profile_name: opts.profile_name.clone(),
         provider: provider_label.to_string(),
         cgroup: opts.profile.cgroup.clone(),
+        cgroup_ino: Some(net_guard.cgroup_ino),
         allowed_uid,
         fallback_cgroup,
         gateway: format!("{host}:{port}"),
@@ -470,19 +471,15 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     Ok(())
 }
 
-fn detect_invoking_cgroup(allowed_uid: u32) -> Option<String> {
+fn detect_invoking_cgroup(_allowed_uid: u32) -> Option<String> {
     let ppid = unsafe { libc::getppid() } as u32;
     if let Some(p) = pid_cgroup_path(ppid) {
         if !p.is_empty() && !p.starts_with("system.slice") {
-            return Some(p);
+            let dir = std::path::Path::new("/sys/fs/cgroup").join(&p);
+            if is_valid_detach_dir(&dir, None) {
+                return Some(p);
+            }
         }
-    }
-    let user_slice = format!("user.slice/user-{allowed_uid}.slice");
-    if std::path::Path::new("/sys/fs/cgroup")
-        .join(&user_slice)
-        .exists()
-    {
-        return Some(user_slice);
     }
     None
 }
@@ -530,7 +527,7 @@ fn print_banner(
     println!();
     println!("Run apps through the VPN (no sudo needed):");
     println!("  rusty-vpnclient run curl -s https://ifconfig.me");
-    println!("  rusty-vpnclient run firefox --no-remote -P vpn");
+    println!("  rusty-vpnclient run firefox --no-remote --new-instance --profile ~/.mozilla/firefox/rusty-vpn");
     println!("  rusty-vpnclient attach <pid>");
     println!("  rusty-vpnclient status | ps | down");
     println!();
