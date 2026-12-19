@@ -8,17 +8,20 @@ pub mod tun;
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use tracing::{info, warn};
 
-use crate::config::{bypass_fwmark, DnsCaptureMode};
+use crate::config::{
+    bypass_fwmark, validate_cgroup_name, validate_fwmark, validate_iface_name,
+    validate_routing_table, DnsCaptureMode,
+};
 use crate::net::dns::{
     effective_dns_upstreams, start_dns_forwarder, DnsForwarderConfig, DnsForwarderHandle,
 };
 use crate::net::nft::{apply_ruleset, collect_captured_dns_ips, delete_table_for_iface, NftConfig};
 use crate::net::routing::{
-    clamp_tunnel_mtu, probe_gateway_route, set_iface_mtu, setup_routing, tailscale_is_present,
-    teardown_routing, RoutingParams,
+    clamp_tunnel_mtu, inspect_table_routes, is_tun_interface, probe_gateway_route, set_iface_mtu,
+    setup_routing, tailscale_is_present, teardown_routing, RoutingParams, TableRouteOwnership,
 };
 use crate::net::tun::TunDevice;
 use crate::providers::TunnelConfig;
@@ -489,8 +492,17 @@ pub fn cleanup_stale_network(
     fwmark: u32,
     fallback_uid: u32,
 ) -> Result<()> {
+    validate_iface_name(iface)?;
+    validate_cgroup_name(cgroup)?;
+    validate_routing_table(table_id)?;
+    validate_fwmark(fwmark)?;
+
+    if let TableRouteOwnership::ForeignDevice(other) = inspect_table_routes(table_id, iface) {
+        bail!("refusing to flush routing table {table_id}: contains routes for '{other}'");
+    }
+
     delete_table_for_iface(iface);
-    if std::path::Path::new(&format!("/sys/class/net/{iface}")).exists() {
+    if is_tun_interface(iface) {
         resolved::revert_link_dns(iface);
     }
     teardown_routing(table_id, fwmark, iface);

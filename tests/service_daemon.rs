@@ -231,3 +231,104 @@ fn test_retry_policy_and_systemd_unit() {
     assert!(unit.contains("RuntimeDirectoryPreserve=yes"));
     assert!(unit.contains("Restart=on-failure"));
 }
+
+#[tokio::test]
+async fn test_cleanup_ipc_rejects_invalid_and_unmanaged_inputs() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusty-vpnclient-cleanup-sec-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("control.sock");
+
+    let my_uid = unsafe { libc::getuid() };
+    let my_gid = unsafe { libc::getgid() };
+    let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mgr = Arc::new(ServiceManager::new(
+        my_uid,
+        my_gid,
+        shutdown_tx.clone(),
+        false,
+    ));
+    let srv = tokio::spawn(run_service_ipc_loop(
+        listener,
+        Arc::clone(&mgr),
+        shutdown_rx,
+    ));
+
+    let bad_cases = [
+        ("rvpn0", "rusty-vpnclient", 254, 0x5650),
+        ("rvpn0", "rusty-vpnclient", 255, 0x5650),
+        ("rvpn0", "rusty-vpnclient", 0, 0x5650),
+        ("rvpn0", "rusty-vpnclient", 220, 0),
+        ("rvpn0", "rusty-vpnclient", 220, 0x0008_0000),
+        ("rvpn0", "rusty-vpnclient", 220, 0x0004_93e0),
+        ("-bad", "rusty-vpnclient", 220, 0x5650),
+        ("lo", "rusty-vpnclient", 220, 0x5650),
+        ("../bad", "rusty-vpnclient", 220, 0x5650),
+        ("rvpn0", "system.slice", 220, 0x5650),
+        ("rvpn0", "../bad", 220, 0x5650),
+    ];
+
+    for (iface, cgroup, table, fwmark) in bad_cases {
+        let resp = send_ipc_request(
+            &sock_path,
+            &IpcRequest::Cleanup {
+                iface: iface.into(),
+                cgroup: cgroup.into(),
+                table,
+                fwmark,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(resp, IpcResponse::Error { .. }),
+            "expected error for Cleanup({iface}, {cgroup}, {table}, 0x{fwmark:x}), got {resp:?}"
+        );
+    }
+
+    if my_uid != 0 {
+        if let Ok(entries) = fs::read_dir("/sys/class/net") {
+            let non_tun = entries.flatten().find_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name == "lo" || e.path().join("tun_flags").exists() {
+                    None
+                } else if rusty_vpnclient::config::validate_iface_name(&name).is_ok() {
+                    Some(name)
+                } else {
+                    None
+                }
+            });
+            if let Some(foreign_iface) = non_tun {
+                let resp = send_ipc_request(
+                    &sock_path,
+                    &IpcRequest::Cleanup {
+                        iface: foreign_iface.clone(),
+                        cgroup: "rusty-vpnclient".into(),
+                        table: 220,
+                        fwmark: 0x5650,
+                    },
+                )
+                .await
+                .unwrap();
+                match resp {
+                    IpcResponse::Error { message } => {
+                        assert!(
+                            message.contains("not managed by rusty-vpnclient"),
+                            "unexpected error for {foreign_iface}: {message}"
+                        );
+                    }
+                    other => panic!("expected Error for {foreign_iface}, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    let _ = send_ipc_request(&sock_path, &IpcRequest::Shutdown).await;
+    let _ = srv.await;
+    let _ = fs::remove_dir_all(&dir);
+}
