@@ -15,13 +15,18 @@ use tracing::{info, warn};
 use crate::config::{load_config, save_config, AppConfig, VpnProvider, DEFAULT_SOCKET_PATH};
 use crate::ipc::{send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo};
 use crate::keyring::{SecretKind, SystemKeyring};
+use crate::systemd::{
+    is_daemon_service_active, is_daemon_unit_installed, start_installed_daemon_service,
+    stop_installed_daemon_service,
+};
 use crate::ui::apps::{
     command_exists_in_path, current_exe_sanitized, default_saved_apps,
     is_likely_long_lived_gui_app, migrate_legacy_saved_apps, split_command_line,
     unwrap_command_prefixes,
 };
 use crate::ui::desktop::{
-    install_tray_autostart, is_tray_autostart_enabled, uninstall_tray_autostart,
+    find_rusty_pids, install_tray_autostart, is_daemon_cmdline, is_tray_autostart_enabled,
+    stop_user_app_processes_for_quit, uninstall_tray_autostart,
 };
 use crate::updater::{
     apply_staged_with_privilege, check_for_updates, default_target_user_ids, detect_install_method,
@@ -39,6 +44,7 @@ pub enum TrayIconState {
 
 #[derive(Debug, Clone)]
 pub enum TrayAction {
+    StartDaemon,
     ConnectProfile(String),
     Disconnect,
     ReconnectNow,
@@ -158,6 +164,7 @@ impl TrayPhaseKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrayVisualSnapshot {
     phase: TrayPhaseKey,
+    daemon_installed: bool,
     profile_modes: Vec<(String, VpnProvider, Option<String>, bool)>,
     saved_apps: Vec<(String, String)>,
     autostart_enabled: bool,
@@ -179,6 +186,7 @@ fn effective_saved_apps_for(cfg: &AppConfig) -> Vec<(String, String)> {
 fn build_visual_snapshot(
     cfg: &AppConfig,
     phase: Option<&ConnectionPhase>,
+    daemon_installed: bool,
     autostart_enabled: bool,
     last_notice: Option<&str>,
     update_available: Option<&str>,
@@ -192,6 +200,7 @@ fn build_visual_snapshot(
     profile_modes.sort_by(|a, b| a.0.cmp(&b.0));
     TrayVisualSnapshot {
         phase: TrayPhaseKey::from_phase(phase),
+        daemon_installed,
         profile_modes,
         saved_apps: effective_saved_apps_for(cfg),
         autostart_enabled,
@@ -212,6 +221,7 @@ pub fn escape_dbusmenu_label(s: &str) -> String {
 pub struct VpnTray {
     pub config: AppConfig,
     pub phase: Option<ConnectionPhase>,
+    pub daemon_installed: bool,
     pub autostart_enabled: bool,
     pub last_notice: Option<String>,
     pub update_available: Option<String>,
@@ -232,6 +242,7 @@ impl VpnTray {
         Self {
             config,
             phase: None,
+            daemon_installed: is_daemon_unit_installed(),
             autostart_enabled,
             last_notice: None,
             update_available: None,
@@ -261,10 +272,11 @@ impl VpnTray {
             Some(ConnectionPhase::Connected(_)) => TrayIconState::Connected,
             Some(ConnectionPhase::Connecting { .. })
             | Some(ConnectionPhase::Reconnecting { .. }) => TrayIconState::Connecting,
-            Some(ConnectionPhase::OtpRequired { .. })
+            None
+            | Some(ConnectionPhase::OtpRequired { .. })
             | Some(ConnectionPhase::CertUntrusted { .. })
             | Some(ConnectionPhase::Error { .. }) => TrayIconState::Attention,
-            Some(ConnectionPhase::Idle) | None => TrayIconState::Disconnected,
+            Some(ConnectionPhase::Idle) => TrayIconState::Disconnected,
         }
     }
 
@@ -293,15 +305,27 @@ impl VpnTray {
 
     fn status_summary(&self) -> (String, bool) {
         match &self.phase {
-            None => (
-                "Daemon offline — Click to open UI / install daemon".to_string(),
-                true,
+            None => {
+                if self.daemon_installed {
+                    ("Daemon offline — Click to start daemon".to_string(), true)
+                } else {
+                    (
+                        "Daemon offline — Click to open UI / install daemon".to_string(),
+                        true,
+                    )
+                }
+            }
+            Some(ConnectionPhase::Idle) => (
+                "Daemon running (OK) — VPN: Disconnected".to_string(),
+                false,
             ),
-            Some(ConnectionPhase::Idle) => ("VPN: Disconnected".to_string(), false),
             Some(ConnectionPhase::Connecting {
                 profile_name,
                 gateway,
-            }) => (format!("Connecting: {profile_name} ({gateway})..."), false),
+            }) => (
+                format!("Daemon running — Connecting: {profile_name} ({gateway})..."),
+                false,
+            ),
             Some(ConnectionPhase::OtpRequired { profile_name, .. }) => (
                 format!("2FA Required ({profile_name}) — Click to enter code"),
                 true,
@@ -316,7 +340,7 @@ impl VpnTray {
                 next_retry_secs,
                 ..
             }) => (
-                format!("Reconnecting: {profile_name} (#{attempt}, {next_retry_secs}s)"),
+                format!("Daemon running — Reconnecting: {profile_name} (#{attempt}, {next_retry_secs}s)"),
                 false,
             ),
             Some(ConnectionPhase::Connected(s)) => {
@@ -327,7 +351,7 @@ impl VpnTray {
                 };
                 let full_tag = if s.route_all_host { " [Full PC]" } else { "" };
                 (
-                    format!("Connected: {name} ({}){full_tag}", s.local_ip),
+                    format!("Connected (OK): {name} ({}){full_tag}", s.local_ip),
                     false,
                 )
             }
@@ -359,7 +383,8 @@ impl Tray for VpnTray {
 
     fn status(&self) -> Status {
         match &self.phase {
-            Some(ConnectionPhase::OtpRequired { .. })
+            None
+            | Some(ConnectionPhase::OtpRequired { .. })
             | Some(ConnectionPhase::CertUntrusted { .. })
             | Some(ConnectionPhase::Error { .. }) => Status::NeedsAttention,
             _ => Status::Active,
@@ -399,9 +424,11 @@ impl Tray for VpnTray {
             }
             Some(ConnectionPhase::Connecting { .. })
             | Some(ConnectionPhase::Reconnecting { .. }) => "VPN…".to_string(),
-            Some(ConnectionPhase::OtpRequired { .. })
-            | Some(ConnectionPhase::CertUntrusted { .. }) => "VPN !".to_string(),
-            _ => String::new(),
+            None
+            | Some(ConnectionPhase::OtpRequired { .. })
+            | Some(ConnectionPhase::CertUntrusted { .. })
+            | Some(ConnectionPhase::Error { .. }) => "VPN !".to_string(),
+            Some(ConnectionPhase::Idle) => String::new(),
         }
     }
 
@@ -411,17 +438,38 @@ impl Tray for VpnTray {
 
     fn tool_tip(&self) -> ToolTip {
         let (summary, _) = self.status_summary();
-        let description = match &self.phase {
-            Some(ConnectionPhase::Connected(s)) => {
+        let (title, description) = match &self.phase {
+            None => (
+                "Rusty VPNClient — Daemon Offline".to_string(),
+                "Background daemon is not running or not responding.\nClick to start the daemon or open the UI.".to_string(),
+            ),
+            Some(ConnectionPhase::Idle) => (
+                "Rusty VPNClient — Ready".to_string(),
+                "Daemon: running (OK)\nVPN: disconnected\nClick to connect a stored VPN profile.".to_string(),
+            ),
+            Some(ConnectionPhase::Connected(s)) => (
+                summary,
                 format!(
-                    "Gateway: {}\nInterface: {} ({})\nCgroup procs: {}",
+                    "Daemon: running (OK)\nGateway: {}\nInterface: {} ({})\nCgroup procs: {}",
                     s.gateway, s.iface, s.local_ip, s.proc_count
-                )
-            }
-            _ => "Click to connect/disconnect stored VPN profiles or launch apps".to_string(),
+                ),
+            ),
+            Some(ConnectionPhase::Connecting { .. })
+            | Some(ConnectionPhase::Reconnecting { .. }) => (
+                summary,
+                "Daemon: running (OK)\nEstablishing VPN tunnel...".to_string(),
+            ),
+            Some(ConnectionPhase::Error { message, .. }) => (
+                summary,
+                format!("Daemon: running\nLast error: {message}"),
+            ),
+            _ => (
+                summary,
+                "Daemon: running\nAction required — click to open UI.".to_string(),
+            ),
         };
         ToolTip {
-            title: summary,
+            title,
             description,
             ..Default::default()
         }
@@ -452,14 +500,19 @@ impl Tray for VpnTray {
         let (status_label, clickable_status) = self.status_summary();
         let tx_status = self.action_tx.clone();
         let target_profile = active_profile.clone();
+        let header_starts_daemon = self.phase.is_none() && self.daemon_installed;
         items.push(
             StandardItem {
                 label: escape_dbusmenu_label(&status_label),
                 enabled: clickable_status,
                 activate: Box::new(move |_| {
-                    let _ = tx_status.send(TrayAction::OpenUi {
-                        profile: target_profile.clone(),
-                    });
+                    if header_starts_daemon {
+                        let _ = tx_status.send(TrayAction::StartDaemon);
+                    } else {
+                        let _ = tx_status.send(TrayAction::OpenUi {
+                            profile: target_profile.clone(),
+                        });
+                    }
                 }),
                 ..Default::default()
             }
@@ -472,6 +525,22 @@ impl Tray for VpnTray {
                 StandardItem {
                     label: escape_dbusmenu_label(notice),
                     enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        // 2b. Dedicated Start Daemon action when installed but stopped
+        if self.phase.is_none() && self.daemon_installed {
+            let tx = self.action_tx.clone();
+            items.push(
+                StandardItem {
+                    label: "Start Daemon".into(),
+                    icon_name: "media-playback-start".into(),
+                    activate: Box::new(move |_| {
+                        let _ = tx.send(TrayAction::StartDaemon);
+                    }),
                     ..Default::default()
                 }
                 .into(),
@@ -717,7 +786,7 @@ impl Tray for VpnTray {
             let tx = self.action_tx.clone();
             items.push(
                 StandardItem {
-                    label: "Quit Tray".into(),
+                    label: "Quit Rusty VPNClient".into(),
                     icon_name: "application-exit".into(),
                     activate: Box::new(move |_| {
                         let _ = tx.send(TrayAction::Quit);
@@ -791,10 +860,23 @@ pub fn render_tray_icon(size: i32, state: TrayIconState) -> Icon {
                     let in_outer = point_in_poly(px, py, &POLY_OUTER);
                     let in_inner = point_in_poly(px, py, &POLY_INNER);
 
-                    let pixel_rgba = if filled {
+                    let pixel_rgba = if state == TrayIconState::Disconnected {
+                        let dot_dist = ((px - 0.79).powi(2) + (py - 0.79).powi(2)).sqrt();
+                        if dot_dist <= 0.13 {
+                            Some([52u8, 211, 153, 255])
+                        } else if dot_dist <= 0.175 {
+                            Some([15u8, 23, 42, 255])
+                        } else if in_outer && !in_inner {
+                            Some([stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], 255])
+                        } else {
+                            None
+                        }
+                    } else if filled {
                         if !in_outer {
                             None
-                        } else if draw_check && on_checkmark(px, py) {
+                        } else if (draw_check && on_checkmark(px, py))
+                            || (state == TrayIconState::Attention && on_exclamation(px, py))
+                        {
                             Some([15u8, 23, 42, 255])
                         } else if in_inner {
                             Some([fill_rgb[0], fill_rgb[1], fill_rgb[2], 255])
@@ -873,6 +955,12 @@ fn on_checkmark(px: f32, py: f32) -> bool {
     let d1 = dist_to_segment(px, py, 0.34, 0.50, 0.46, 0.62);
     let d2 = dist_to_segment(px, py, 0.46, 0.62, 0.67, 0.37);
     d1.min(d2) <= 0.055
+}
+
+fn on_exclamation(px: f32, py: f32) -> bool {
+    let bar = dist_to_segment(px, py, 0.50, 0.30, 0.50, 0.56);
+    let dot = ((px - 0.50).powi(2) + (py - 0.69).powi(2)).sqrt();
+    bar.min(dot) <= 0.055
 }
 
 fn tray_lock_path() -> PathBuf {
@@ -1011,6 +1099,57 @@ async fn poll_daemon_phase(socket_path: &Path) -> Option<ConnectionPhase> {
     }
 }
 
+pub(crate) fn collect_shutdown_sockets(
+    cfg: &AppConfig,
+    phase: Option<&ConnectionPhase>,
+    override_sock: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut sockets = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !sockets.contains(&p) {
+            sockets.push(p);
+        }
+    };
+    push_unique(active_socket_for_phase(cfg, phase, override_sock));
+    push_unique(resolve_socket_for_tray(cfg, override_sock));
+    push_unique(PathBuf::from(DEFAULT_SOCKET_PATH));
+    for prof in cfg.profiles.values() {
+        let s = prof.socket_path.trim();
+        if !s.is_empty() {
+            push_unique(PathBuf::from(s));
+        }
+    }
+    sockets
+}
+
+async fn start_daemon_and_wait(socket_path: &Path) -> Result<()> {
+    let start_res = tokio::time::timeout(
+        Duration::from_secs(35),
+        tokio::task::spawn_blocking(|| start_installed_daemon_service(true)),
+    )
+    .await
+    .context("timed out waiting for `systemctl start rusty-vpnclient.service`")?
+    .context("daemon start task panicked")?;
+    start_res?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(Ok(IpcResponse::Pong { persistent: true })) = tokio::time::timeout(
+            Duration::from_millis(500),
+            send_ipc_request(socket_path, &IpcRequest::Ping),
+        )
+        .await
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!(
+        "Daemon started, but control socket {} did not become ready within 3s",
+        socket_path.display()
+    )
+}
+
 async fn connect_profile_from_tray(
     profile_name: &str,
     cfg: &AppConfig,
@@ -1033,7 +1172,11 @@ async fn connect_profile_from_tray(
     )
     .await;
     if !matches!(ping, Ok(Ok(IpcResponse::Pong { persistent: true }))) {
-        bail!("Background daemon offline — run `sudo rusty-vpnclient install-daemon`");
+        if is_daemon_unit_installed() {
+            start_daemon_and_wait(&sock).await?;
+        } else {
+            bail!("Background daemon offline — run `sudo rusty-vpnclient install-daemon`");
+        }
     }
 
     let kr = SystemKeyring::connect()
@@ -1096,6 +1239,7 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
 
     let (mut cfg, mut last_mtime) = load_config_or_default(&config_path);
     let mut autostart_enabled = is_tray_autostart_enabled();
+    let mut daemon_installed = is_daemon_unit_installed();
     let initial_sock = resolve_socket_for_tray(&cfg, socket_override.as_deref());
     let mut last_phase = poll_daemon_phase(&initial_sock).await;
     let mut last_notice: Option<String> = None;
@@ -1106,9 +1250,11 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
     let action_tx_loop = action_tx.clone();
     let mut initial_tray = VpnTray::new(cfg.clone(), autostart_enabled, action_tx);
     initial_tray.phase = last_phase.clone();
+    initial_tray.daemon_installed = daemon_installed;
     let mut last_visual = build_visual_snapshot(
         &cfg,
         last_phase.as_ref(),
+        daemon_installed,
         autostart_enabled,
         last_notice.as_deref(),
         update_available.as_deref(),
@@ -1131,6 +1277,8 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
     let mut poll_interval = tokio::time::interval(Duration::from_millis(1500));
     let mut last_prompt_key: Option<String> = None;
 
+    let mut full_shutdown = false;
+
     loop {
         let mut should_quit = false;
 
@@ -1151,6 +1299,7 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                     last_mtime = new_mtime;
                 }
                 autostart_enabled = is_tray_autostart_enabled();
+                daemon_installed = is_daemon_unit_installed();
                 let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
                 last_phase = poll_daemon_phase(&sock).await;
                 if matches!(last_phase, Some(ConnectionPhase::Connected(_))) {
@@ -1167,8 +1316,33 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                         cfg = new_cfg;
                         last_mtime = new_mtime;
                         autostart_enabled = is_tray_autostart_enabled();
+                        daemon_installed = is_daemon_unit_installed();
                         let sock = active_socket_for_phase(&cfg, last_phase.as_ref(), socket_override.as_deref());
                         last_phase = poll_daemon_phase(&sock).await;
+                    }
+                    TrayAction::StartDaemon => {
+                        last_notice = Some("Starting background daemon...".to_string());
+                        let sock = active_socket_for_phase(
+                            &cfg,
+                            last_phase.as_ref(),
+                            socket_override.as_deref(),
+                        );
+                        let tx = action_tx_loop.clone();
+                        tokio::spawn(async move {
+                            let notice = match start_daemon_and_wait(&sock).await {
+                                Ok(()) => None,
+                                Err(e) => {
+                                    let msg = format!("{e:#}");
+                                    warn!("tray start-daemon failed: {msg}");
+                                    send_desktop_notification("Rusty VPNClient", &msg);
+                                    Some(msg)
+                                }
+                            };
+                            let _ = tx.send(TrayAction::ActionFinished {
+                                notice,
+                                refresh_phase: true,
+                            });
+                        });
                     }
                     TrayAction::ConnectProfile(name) => {
                         let (new_cfg, new_mtime) = load_config_or_default(&config_path);
@@ -1470,6 +1644,7 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                         }
                     }
                     TrayAction::Quit => {
+                        full_shutdown = true;
                         should_quit = true;
                     }
                 }
@@ -1515,6 +1690,7 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
         let next_visual = build_visual_snapshot(
             &cfg,
             last_phase.as_ref(),
+            daemon_installed,
             autostart_enabled,
             last_notice.as_deref(),
             update_available.as_deref(),
@@ -1529,6 +1705,7 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                 .update(|tray: &mut VpnTray| {
                     tray.config = cfg_snap;
                     tray.phase = phase_snap;
+                    tray.daemon_installed = daemon_installed;
                     tray.autostart_enabled = autostart_enabled;
                     tray.last_notice = notice_snap;
                     tray.update_available = update_avail_snap;
@@ -1539,6 +1716,83 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                 break;
             }
             last_visual = next_visual;
+        }
+    }
+
+    if full_shutdown {
+        info!("Quitting Rusty VPNClient from tray; stopping app processes and daemon...");
+        let _ = handle
+            .update(|tray: &mut VpnTray| {
+                tray.last_notice = Some("Stopping Rusty VPNClient...".to_string());
+            })
+            .await;
+
+        let uid = unsafe { libc::getuid() };
+        let _ = tokio::task::spawn_blocking(move || stop_user_app_processes_for_quit(uid)).await;
+
+        let sockets =
+            collect_shutdown_sockets(&cfg, last_phase.as_ref(), socket_override.as_deref());
+        for sock in &sockets {
+            if sock.exists() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    send_ipc_request(sock, &IpcRequest::Shutdown),
+                )
+                .await;
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let mut any_pong = false;
+            for sock in &sockets {
+                if sock.exists()
+                    && matches!(
+                        tokio::time::timeout(
+                            Duration::from_millis(250),
+                            send_ipc_request(sock, &IpcRequest::Ping),
+                        )
+                        .await,
+                        Ok(Ok(IpcResponse::Pong { .. }))
+                    )
+                {
+                    any_pong = true;
+                    break;
+                }
+            }
+            let (svc_active, daemon_pids) = tokio::task::spawn_blocking(|| {
+                (
+                    is_daemon_service_active(),
+                    find_rusty_pids(None, is_daemon_cmdline),
+                )
+            })
+            .await
+            .unwrap_or((false, Vec::new()));
+            if !any_pong && !svc_active && daemon_pids.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let still_active = tokio::task::spawn_blocking(is_daemon_service_active)
+            .await
+            .unwrap_or(false);
+        if still_active {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(6),
+                tokio::task::spawn_blocking(|| stop_installed_daemon_service(false)),
+            )
+            .await;
+            let stop_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < stop_deadline {
+                if !tokio::task::spawn_blocking(is_daemon_service_active)
+                    .await
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 
@@ -1715,6 +1969,33 @@ mod tests {
             .iter()
             .any(|px| px[0] > 200 && px[2] > px[1] && px[2] > px[3]);
         assert!(has_emerald);
+
+        // Disconnected (daemon healthy) shield displays an emerald green healthy dot at bottom-right
+        let ready = render_tray_icon(24, TrayIconState::Disconnected);
+        let has_ready_dot = ready
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 200 && px[2] > px[1] && px[2] > px[3]);
+        assert!(has_ready_dot);
+
+        // Attention (daemon offline / error) shield has red pixels and dark `!` glyph pixels inside
+        let attention = render_tray_icon(24, TrayIconState::Attention);
+        let has_red = attention
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 200 && px[1] > px[2] && px[1] > px[3]);
+        let has_dark_mark = attention
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] == 255 && px[1] < 30 && px[2] < 40 && px[3] < 60);
+        assert!(has_red);
+        assert!(has_dark_mark);
     }
 
     #[test]
@@ -1752,10 +2033,46 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut tray = VpnTray::new(cfg, true, tx);
         assert!(!tray.attention_icon_pixmap().is_empty());
-        tray.phase = Some(ConnectionPhase::Idle);
 
-        // When disconnected: apps disabled, neither profile checked, no Disconnect item, Start on Login checked
+        // When offline & unit installed: Attention state, NeedsAttention, Start Daemon item
+        tray.phase = None;
+        tray.daemon_installed = true;
+        assert_eq!(tray.icon_state(), TrayIconState::Attention);
+        assert_eq!(tray.status(), Status::NeedsAttention);
+        assert_eq!(tray.x_ayatana_label(), "VPN !");
+        let offline_inst_labels = menu_labels(&tray.menu());
+        assert!(offline_inst_labels
+            .iter()
+            .any(|(l, en, _)| l == "Daemon offline — Click to start daemon" && *en));
+        assert!(offline_inst_labels
+            .iter()
+            .any(|(l, en, _)| l == "Start Daemon" && *en));
+        assert!(offline_inst_labels
+            .iter()
+            .any(|(l, en, _)| l == "Quit Rusty VPNClient" && *en));
+
+        // When offline & unit NOT installed: clickable open UI header, no Start Daemon item
+        tray.daemon_installed = false;
+        let offline_uninst_labels = menu_labels(&tray.menu());
+        assert!(offline_uninst_labels
+            .iter()
+            .any(|(l, en, _)| l == "Daemon offline — Click to open UI / install daemon" && *en));
+        assert!(!offline_uninst_labels
+            .iter()
+            .any(|(l, _, _)| l == "Start Daemon"));
+
+        tray.phase = Some(ConnectionPhase::Idle);
+        assert_eq!(tray.icon_state(), TrayIconState::Disconnected);
+        assert_eq!(tray.status(), Status::Active);
+        assert_eq!(tray.x_ayatana_label(), "");
+        let idle_tip = tray.tool_tip();
+        assert!(idle_tip.description.contains("Daemon: running (OK)"));
+
+        // When disconnected (daemon running OK): apps disabled, neither profile checked, no Disconnect item
         let disc_labels = menu_labels(&tray.menu());
+        assert!(disc_labels
+            .iter()
+            .any(|(l, en, _)| l == "Daemon running (OK) — VPN: Disconnected" && !en));
         assert!(!disc_labels.iter().any(|(l, _, _)| l == "Disconnect"));
         assert!(disc_labels
             .iter()
@@ -1772,6 +2089,9 @@ mod tests {
         assert!(disc_labels
             .iter()
             .any(|(l, _, chk)| l == "Start on Login" && *chk == Some(true)));
+        assert!(disc_labels
+            .iter()
+            .any(|(l, en, _)| l == "Quit Rusty VPNClient" && *en));
 
         // When connected on work_prod: work_prod checked, Disconnect shown, app enabled
         tray.phase = Some(ConnectionPhase::Connected(StatusInfo {
@@ -1837,5 +2157,33 @@ mod tests {
         assert!(busy_labels
             .iter()
             .any(|(l, en, _)| l == "Checking / Updating..." && !en));
+    }
+
+    #[test]
+    fn test_collect_shutdown_sockets_deduplicates() {
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "a".to_string(),
+            ProfileConfig {
+                socket_path: DEFAULT_SOCKET_PATH.into(),
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "b".to_string(),
+            ProfileConfig {
+                socket_path: "/run/rusty-vpnclient/custom.sock".into(),
+                ..Default::default()
+            },
+        );
+        let cfg = AppConfig {
+            default_profile: Some("a".into()),
+            profiles,
+            ..Default::default()
+        };
+        let socks = collect_shutdown_sockets(&cfg, None, None);
+        assert_eq!(socks.len(), 2);
+        assert!(socks.contains(&PathBuf::from(DEFAULT_SOCKET_PATH)));
+        assert!(socks.contains(&PathBuf::from("/run/rusty-vpnclient/custom.sock")));
     }
 }

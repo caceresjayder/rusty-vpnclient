@@ -1,9 +1,11 @@
 use std::collections::HashSet;
-use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -16,7 +18,7 @@ const SVG_ICON: &str = include_str!("../../assets/logo.svg");
 
 fn chown_if_root(path: &Path, uid: u32, gid: u32) {
     if unsafe { libc::geteuid() } == 0 && uid != 0 {
-        if let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) {
+        if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
             unsafe {
                 libc::chown(c_path.as_ptr(), uid, gid);
             }
@@ -51,8 +53,21 @@ fn create_dir_all_owned(dir: &Path, stop_at: &Path, uid: u32, gid: u32) -> Resul
 }
 
 fn write_file_owned(path: &Path, content: &str, uid: u32, gid: u32) -> Result<()> {
-    fs::write(path, content).with_context(|| format!("failed writing {}", path.display()))?;
-    chown_if_root(path, uid, gid);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("failed opening {}", path.display()))?;
+    file.write_all(content.as_bytes())
+        .and_then(|()| file.flush())
+        .with_context(|| format!("failed writing {}", path.display()))?;
+    if unsafe { libc::geteuid() } == 0 && uid != 0 {
+        unsafe {
+            libc::fchown(file.as_raw_fd(), uid, gid);
+        }
+    }
     Ok(())
 }
 
@@ -301,6 +316,16 @@ pub fn is_ui_cmdline(args: &[String]) -> bool {
     rusty_subcommand(args) == Some("ui")
 }
 
+/// Returns true when `args` represents `rusty-vpnclient run`.
+pub fn is_run_cmdline(args: &[String]) -> bool {
+    rusty_subcommand(args) == Some("run")
+}
+
+/// Returns true when `args` represents a user-session app process (`ui`, `tray`, or `run`).
+pub fn is_user_app_quit_cmdline(args: &[String]) -> bool {
+    matches!(rusty_subcommand(args), Some("ui" | "tray" | "run"))
+}
+
 /// Returns true when `args` represents `rusty-vpnclient daemon` or `rusty-vpnclient up`.
 pub fn is_daemon_cmdline(args: &[String]) -> bool {
     matches!(rusty_subcommand(args), Some("daemon" | "up"))
@@ -448,6 +473,84 @@ pub fn stop_user_tray_session(uid: u32, gid: u32, home: &Path) {
 pub fn stop_user_ui_sessions(uid: u32) -> usize {
     let pids = find_rusty_pids(Some(uid), is_ui_cmdline);
     terminate_pids_gracefully(&pids, Duration::from_millis(1500))
+}
+
+/// Returns `true` when at least one `rusty-vpnclient tray` process owned by `uid` is running.
+pub fn is_user_tray_running(uid: u32) -> bool {
+    !find_rusty_pids(Some(uid), is_tray_cmdline).is_empty()
+}
+
+/// Terminates user-owned `rusty-vpnclient` processes (`ui`, `run`, and any other `tray` instances),
+/// excluding the caller and its ancestors.
+pub fn stop_user_app_processes_for_quit(uid: u32) -> usize {
+    let pids = find_rusty_pids(Some(uid), is_user_app_quit_cmdline);
+    terminate_pids_gracefully(&pids, Duration::from_millis(1500))
+}
+
+/// Starts `rusty-vpnclient tray` inside the current user's graphical session if it is not already
+/// running, using `systemd-run --user` when a user D-Bus session exists and falling back to a
+/// detached child process. Returns `Ok(true)` if a new tray instance was launched.
+pub fn ensure_user_tray_started(exe_path: &Path, config_path: Option<&Path>) -> Result<bool> {
+    let uid = unsafe { libc::getuid() };
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(false);
+    }
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Ok(false);
+    }
+    if is_user_tray_running(uid) {
+        return Ok(false);
+    }
+
+    let mut tray_args: Vec<String> = Vec::new();
+    if let Some(cfg) = config_path.filter(|p| !p.as_os_str().is_empty()) {
+        tray_args.push("--config".to_string());
+        tray_args.push(cfg.to_string_lossy().into_owned());
+    }
+    tray_args.push("tray".to_string());
+
+    let bus_path = format!("/run/user/{uid}/bus");
+    if Path::new(&bus_path).exists() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", "rusty-vpnclient-tray.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+
+        let exe_str = exe_path.to_string_lossy().into_owned();
+        let mut sd_args = vec![
+            "--user".to_string(),
+            "--unit=rusty-vpnclient-tray".to_string(),
+            "--collect".to_string(),
+            "--property=KillMode=process".to_string(),
+            "--description=Rusty VPNClient GNOME top-bar widget".to_string(),
+            "--".to_string(),
+            exe_str,
+        ];
+        sd_args.extend(tray_args.iter().cloned());
+
+        if let Ok(out) = Command::new("systemd-run")
+            .args(&sd_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                return Ok(true);
+            }
+        }
+    }
+
+    let _child = Command::new(exe_path)
+        .args(&tray_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed spawning `{} tray`", exe_path.display()))?;
+    Ok(true)
 }
 
 /// Best-effort starts or restarts `rusty-vpnclient tray` inside the user's active graphical session
@@ -617,6 +720,36 @@ mod tests {
             "/usr/local/bin/rusty-vpnclient".into(),
             "status".into()
         ]));
+        assert!(is_run_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "run".into(),
+            "--socket".into(),
+            "/run/rusty-vpnclient/control.sock".into(),
+            "--".into(),
+            "firefox".into()
+        ]));
+        assert!(is_user_app_quit_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "run".into(),
+            "--".into(),
+            "firefox".into()
+        ]));
+        assert!(is_user_app_quit_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "ui".into()
+        ]));
+        assert!(is_user_app_quit_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "tray".into()
+        ]));
+        assert!(!is_user_app_quit_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "daemon".into()
+        ]));
+        assert!(!is_user_app_quit_cmdline(&[
+            "/usr/local/bin/rusty-vpnclient".into(),
+            "status".into()
+        ]));
     }
 
     #[test]
@@ -628,5 +761,26 @@ mod tests {
         if ppid > 0 {
             assert!(ancestors.contains(&(ppid as u32)));
         }
+    }
+
+    #[test]
+    fn test_write_file_owned_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-vpnclient-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        let link = dir.join("link.txt");
+        fs::write(&target, "original").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        assert!(write_file_owned(&link, "overwritten", uid, gid).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

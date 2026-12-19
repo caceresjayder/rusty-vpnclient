@@ -5,6 +5,8 @@ use std::process::Command;
 
 use tracing::{debug, info};
 
+use crate::config::validate_iface_name;
+
 fn resolvectl_bin() -> &'static str {
     if Path::new("/usr/bin/resolvectl").exists() {
         "/usr/bin/resolvectl"
@@ -109,13 +111,13 @@ pub fn configure_link_dns(
     domains: &[String],
     default_route: bool,
 ) -> bool {
-    if dns_servers.is_empty() {
+    if dns_servers.is_empty() || validate_iface_name(iface).is_err() {
         return false;
     }
 
     let bin = resolvectl_bin();
     let dns_strings: Vec<String> = dns_servers.iter().map(ToString::to_string).collect();
-    let mut dns_args: Vec<&str> = vec!["dns", iface];
+    let mut dns_args: Vec<&str> = vec!["dns", "--", iface];
     dns_args.extend(dns_strings.iter().map(String::as_str));
 
     match Command::new(bin).args(&dns_args).output() {
@@ -135,7 +137,7 @@ pub fn configure_link_dns(
     }
 
     if !domains.is_empty() {
-        let mut dom_args: Vec<&str> = vec!["domain", iface];
+        let mut dom_args: Vec<&str> = vec!["domain", "--", iface];
         dom_args.extend(domains.iter().map(String::as_str));
         if let Ok(out) = Command::new(bin).args(&dom_args).output() {
             if !out.status.success() {
@@ -150,7 +152,7 @@ pub fn configure_link_dns(
 
     let dr_flag = if default_route { "yes" } else { "no" };
     if let Ok(out) = Command::new(bin)
-        .args(["default-route", iface, dr_flag])
+        .args(["default-route", "--", iface, dr_flag])
         .output()
     {
         if !out.status.success() {
@@ -172,8 +174,11 @@ pub fn configure_link_dns(
 
 /// Best-effort cleanup of per-link `systemd-resolved` state.
 pub fn revert_link_dns(iface: &str) {
+    if validate_iface_name(iface).is_err() {
+        return;
+    }
     let bin = resolvectl_bin();
-    let _ = Command::new(bin).args(["revert", iface]).output();
+    let _ = Command::new(bin).args(["revert", "--", iface]).output();
 }
 
 #[cfg(test)]

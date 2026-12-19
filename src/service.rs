@@ -1,33 +1,38 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{oneshot, watch, Mutex, Notify};
+use tokio::sync::{oneshot, watch, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::{
     bypass_fwmark, canonicalize_mapped_cidrs, normalize_cert_fingerprint, parse_host_port,
+    validate_cgroup_name, validate_fwmark, validate_iface_name, validate_routing_table,
     ProfileConfig, VpnProvider, DEFAULT_CGROUP, DEFAULT_FWMARK, DEFAULT_IFACE, DEFAULT_TABLE,
 };
 use crate::ipc::{
     attach_pid_checked, attach_scope_checked, bind_control_socket, detach_pid_checked,
-    get_peer_cred, ConnectionPhase, DaemonMetrics, DaemonStateSnapshot, IpcRequest, IpcResponse,
-    PeerCred, StatusInfo,
+    get_peer_cred, read_ipc_request_line, write_ipc_response, ConnectionPhase, DaemonMetrics,
+    DaemonStateSnapshot, IpcRequest, IpcResponse, PeerCred, StatusInfo, MAX_CONCURRENT_IPC_CLIENTS,
 };
 use crate::net::cgroup::{
-    add_pid, cgroup_inode, collect_process_tree, list_pids, list_procs, load_tracked_procs,
-    pid_tgid, reattach_tracked_procs, save_tracked_procs, snapshot_cgroup_tracked_procs,
-    tracked_procs_path_for_socket, TrackedProcStore,
+    add_pid, cgroup_dir, cgroup_inode, collect_process_tree, list_pids, list_procs,
+    load_tracked_procs, pid_is_strictly_owned_by, pid_tgid, reattach_tracked_procs,
+    save_tracked_procs, snapshot_cgroup_tracked_procs, tracked_procs_path_for_socket,
+    TrackedProcStore,
 };
 use crate::net::netlink::NetlinkRouteWatcher;
-use crate::net::routing::{probe_gateway_route, GatewayRouteInfo};
+use crate::net::nft::nft_table_exists_for_iface;
+use crate::net::routing::{
+    has_policy_rule_for_table, inspect_table_routes, is_tun_interface, probe_gateway_route,
+    GatewayRouteInfo, TableRouteOwnership,
+};
 use crate::net::tun::TunDevice;
 use crate::net::{cleanup_stale_network, format_dns_list, NetGuard, NetSetupParams};
 use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
@@ -177,6 +182,21 @@ pub fn reconnect_backoff_secs(attempt: u32) -> u64 {
     }
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` points to an initialized element inside the mutable slice.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: `0x00` is valid UTF-8, and we clear the vector immediately afterwards.
+    let bytes = unsafe { s.as_mut_vec() };
+    zeroize_bytes(bytes);
+    bytes.clear();
+}
+
 struct SessionSecrets {
     password: String,
     last_cookie: Option<String>,
@@ -186,15 +206,15 @@ struct SessionSecrets {
 
 impl Drop for SessionSecrets {
     fn drop(&mut self) {
-        self.password.clear();
+        zeroize_string(&mut self.password);
         if let Some(ref mut c) = self.last_cookie {
-            c.clear();
+            zeroize_string(c);
         }
         if let Some(ref mut k) = self.wg_private_key {
-            k.clear();
+            zeroize_string(k);
         }
         if let Some(ref mut k) = self.wg_preshared_key {
-            k.clear();
+            zeroize_string(k);
         }
     }
 }
@@ -205,6 +225,8 @@ struct ManagerState {
     reconnect_at: Option<Instant>,
     active_cgroup: String,
     active_cgroup_ino: Option<u64>,
+    managed_ifaces: HashSet<String>,
+    managed_tables: HashSet<u32>,
     auto_reconnect: bool,
     reconnect_count: u32,
     metrics: Option<Arc<DaemonMetrics>>,
@@ -217,12 +239,18 @@ struct ManagerState {
 
 impl Default for ManagerState {
     fn default() -> Self {
+        let mut managed_ifaces = HashSet::new();
+        managed_ifaces.insert(DEFAULT_IFACE.to_string());
+        let mut managed_tables = HashSet::new();
+        managed_tables.insert(DEFAULT_TABLE);
         Self {
             current_session_id: 0,
             phase: ConnectionPhase::Idle,
             reconnect_at: None,
             active_cgroup: DEFAULT_CGROUP.to_string(),
             active_cgroup_ino: None,
+            managed_ifaces,
+            managed_tables,
             auto_reconnect: true,
             reconnect_count: 0,
             metrics: None,
@@ -295,7 +323,7 @@ impl ServiceManager {
     }
 
     async fn snapshot_and_remember_cgroup(&self, cgroup: &str) {
-        if !self.allow_cgroup_ops {
+        if !self.allow_cgroup_ops || !cgroup_dir(cgroup).map(|d| d.exists()).unwrap_or(false) {
             return;
         }
         let live = snapshot_cgroup_tracked_procs(cgroup, self.allowed_uid);
@@ -424,8 +452,17 @@ impl ServiceManager {
     }
 
     async fn stop_active_session(&self) {
-        let active_cgroup = { self.state.lock().await.active_cgroup.clone() };
-        self.snapshot_and_remember_cgroup(&active_cgroup).await;
+        let active_cgroup = {
+            let guard = self.state.lock().await;
+            if guard.session_task.is_some() || is_cgroup_isolation_active(&guard.phase) {
+                Some(guard.active_cgroup.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(ref cg) = active_cgroup {
+            self.snapshot_and_remember_cgroup(cg).await;
+        }
 
         let (disc_tx, task, otp_tx) = {
             let mut guard = self.state.lock().await;
@@ -618,6 +655,7 @@ pub async fn run_service_ipc_loop(
     mgr: Arc<ServiceManager>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -628,8 +666,14 @@ pub async fn run_service_ipc_loop(
             res = listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            debug!("service IPC client limit reached ({MAX_CONCURRENT_IPC_CLIENTS}); dropping connection");
+                            drop(stream);
+                            continue;
+                        };
                         let mgr_c = Arc::clone(&mgr);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(e) = handle_service_client(stream, mgr_c).await {
                                 debug!("service IPC client closed: {e:#}");
                             }
@@ -647,34 +691,38 @@ pub async fn run_service_ipc_loop(
 async fn handle_service_client(stream: UnixStream, mgr: Arc<ServiceManager>) -> Result<()> {
     let cred = get_peer_cred(&stream)?;
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
-        return Ok(());
-    }
 
-    let resp = if cred.uid != mgr.allowed_uid && cred.uid != 0 {
-        IpcResponse::Error {
+    if cred.uid != mgr.allowed_uid && cred.uid != 0 {
+        let resp = IpcResponse::Error {
             message: format!(
                 "permission denied: UID {} is not authorized (allowed UID: {} or 0)",
                 cred.uid, mgr.allowed_uid
             ),
-        }
-    } else {
-        match serde_json::from_str::<IpcRequest>(&line) {
-            Ok(req) => dispatch_service_request(req, cred, &mgr).await,
-            Err(e) => IpcResponse::Error {
-                message: format!("invalid IPC request: {e}"),
-            },
+        };
+        write_ipc_response(&mut write_half, &resp).await?;
+        return Ok(());
+    }
+
+    let line = match read_ipc_request_line(read_half).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            let resp = IpcResponse::Error {
+                message: format!("{e:#}"),
+            };
+            let _ = write_ipc_response(&mut write_half, &resp).await;
+            return Ok(());
         }
     };
 
-    let mut json = serde_json::to_string(&resp)?;
-    json.push('\n');
-    write_half.write_all(json.as_bytes()).await?;
-    write_half.flush().await?;
-    Ok(())
+    let resp = match serde_json::from_str::<IpcRequest>(&line) {
+        Ok(req) => dispatch_service_request(req, cred, &mgr).await,
+        Err(e) => IpcResponse::Error {
+            message: format!("invalid IPC request: {e}"),
+        },
+    };
+
+    write_ipc_response(&mut write_half, &resp).await
 }
 
 async fn dispatch_service_request(
@@ -797,6 +845,8 @@ async fn dispatch_service_request(
             guard.reconnect_at = None;
             guard.active_cgroup = profile.cgroup.clone();
             guard.active_cgroup_ino = None;
+            guard.managed_ifaces.insert(profile.iface.clone());
+            guard.managed_tables.insert(profile.table);
             guard.auto_reconnect = auto_reconnect;
             guard.reconnect_count = 0;
             guard.metrics = Some(Arc::clone(&metrics));
@@ -870,8 +920,25 @@ async fn dispatch_service_request(
             table,
             fwmark,
         } => {
+            if let Err(e) = validate_iface_name(&iface)
+                .and_then(|()| validate_cgroup_name(&cgroup))
+                .and_then(|()| validate_routing_table(table))
+                .and_then(|()| validate_fwmark(fwmark))
+            {
+                return IpcResponse::Error {
+                    message: format!("{e:#}"),
+                };
+            }
+
             let _lc = mgr.lifecycle_lock.lock().await;
-            let phase = mgr.state.lock().await.phase.clone();
+            let (phase, iface_managed, table_managed) = {
+                let guard = mgr.state.lock().await;
+                (
+                    guard.phase.clone(),
+                    guard.managed_ifaces.contains(&iface),
+                    guard.managed_tables.contains(&table),
+                )
+            };
             if !matches!(
                 phase,
                 ConnectionPhase::Idle
@@ -882,6 +949,45 @@ async fn dispatch_service_request(
                     message: "disconnect the active VPN session before running cleanup".to_string(),
                 };
             }
+
+            if cred.uid != 0 {
+                if Path::new(&format!("/sys/class/net/{iface}")).exists()
+                    && !(is_tun_interface(&iface)
+                        && (iface.starts_with("rvpn")
+                            || iface_managed
+                            || nft_table_exists_for_iface(&iface)))
+                {
+                    return IpcResponse::Error {
+                        message: format!(
+                            "permission denied: interface '{iface}' is not managed by rusty-vpnclient"
+                        ),
+                    };
+                }
+                match inspect_table_routes(table, &iface) {
+                    TableRouteOwnership::ForeignDevice(other) => {
+                        return IpcResponse::Error {
+                            message: format!(
+                                "permission denied: routing table {table} contains routes for '{other}'"
+                            ),
+                        };
+                    }
+                    TableRouteOwnership::BlackholeOnly => {
+                        let table_owned = table == DEFAULT_TABLE
+                            || table_managed
+                            || has_policy_rule_for_table(fwmark, &iface, table)
+                            || nft_table_exists_for_iface(&iface);
+                        if !table_owned {
+                            return IpcResponse::Error {
+                                message: format!(
+                                    "permission denied: routing table {table} is not associated with rusty-vpnclient"
+                                ),
+                            };
+                        }
+                    }
+                    TableRouteOwnership::OwnedByIface | TableRouteOwnership::Empty => {}
+                }
+            }
+
             match cleanup_stale_network(&iface, &cgroup, table, fwmark, mgr.allowed_uid) {
                 Ok(()) => {
                     mgr.clear_tracked_cgroup(&cgroup).await;
@@ -910,6 +1016,24 @@ async fn dispatch_service_request(
             }
             if !mgr.allow_cgroup_ops {
                 return IpcResponse::Ok;
+            }
+            if cred.uid != 0 {
+                match pid_is_strictly_owned_by(cred.pid, cred.uid) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return IpcResponse::Error {
+                            message: format!(
+                                "permission denied: PID {} is not solely owned by UID {}",
+                                cred.pid, cred.uid
+                            ),
+                        };
+                    }
+                    Err(e) => {
+                        return IpcResponse::Error {
+                            message: format!("{e:#}"),
+                        };
+                    }
+                }
             }
             if let Some(want_ino) = expected_ino {
                 match cgroup_inode(&cgroup) {
@@ -1752,5 +1876,63 @@ mod tests {
         assert_eq!(reconnect_backoff_secs(4), 15);
         assert_eq!(reconnect_backoff_secs(5), 30);
         assert_eq!(reconnect_backoff_secs(99), 30);
+    }
+
+    #[test]
+    fn test_zeroize_bytes_and_string_scrub_memory() {
+        let mut raw = b"super-secret-token".to_vec();
+        zeroize_bytes(&mut raw);
+        assert!(raw.iter().all(|&b| b == 0));
+
+        let mut s = String::from("another-secret");
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_stop_active_session_while_idle_preserves_tracked_procs() {
+        use crate::net::cgroup::TrackedProc;
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-vpnclient-stop-idle-tracked-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracked_path = dir.join("tracked-procs.json");
+
+        let cgroup_name = format!("rusty-vpnclient-test-nonexistent-{}", std::process::id());
+        let mut store = TrackedProcStore::default();
+        store.by_cgroup.insert(
+            cgroup_name.clone(),
+            vec![TrackedProc {
+                pid: std::process::id(),
+                start_ticks: 42,
+            }],
+        );
+        save_tracked_procs(&tracked_path, &store).unwrap();
+
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let my_uid = unsafe { libc::getuid() };
+        let my_gid = unsafe { libc::getgid() };
+        let mgr = ServiceManager::new(my_uid, my_gid, shutdown_tx, true)
+            .with_tracked_procs_path(tracked_path.clone());
+        mgr.state.lock().await.active_cgroup = cgroup_name.clone();
+
+        mgr.stop_active_session().await;
+
+        assert_eq!(
+            mgr.state
+                .lock()
+                .await
+                .tracked_procs
+                .by_cgroup
+                .get(&cgroup_name)
+                .map(Vec::len),
+            Some(1)
+        );
+        let reloaded = load_tracked_procs(&tracked_path);
+        assert_eq!(reloaded.by_cgroup.get(&cgroup_name).map(Vec::len), Some(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

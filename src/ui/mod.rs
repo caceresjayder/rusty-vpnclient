@@ -25,6 +25,7 @@ use crate::providers::tls::format_fingerprint_colons;
 use crate::providers::wireguard::config_parser::{
     apply_parsed_conf_to_profile, parse_wireguard_conf,
 };
+use crate::systemd::is_daemon_unit_installed;
 use crate::ui::apps::{default_saved_apps, UserProcess};
 use crate::ui::controller::{
     spawn_controller, SecretAction, UiCommand, UiControllerHandle, UiEvent,
@@ -200,6 +201,7 @@ struct RustyVpnClientApp {
 
     active_tab: UiTab,
     daemon_persistent: bool,
+    daemon_unit_installed: bool,
     tray_autostart_enabled: bool,
     reconnect_count: u32,
     conn_state: ConnectionUiState,
@@ -281,6 +283,7 @@ impl RustyVpnClientApp {
             set_as_default: true,
             active_tab: initial_tab.unwrap_or(UiTab::Connection),
             daemon_persistent: false,
+            daemon_unit_installed: is_daemon_unit_installed(),
             tray_autostart_enabled: false,
             reconnect_count: 0,
             conn_state: ConnectionUiState::Disconnected,
@@ -706,6 +709,9 @@ impl RustyVpnClientApp {
                         self.prev_sample_at = None;
                     }
                 }
+                UiEvent::DaemonInstallStatus(installed) => {
+                    self.daemon_unit_installed = installed;
+                }
                 UiEvent::StatusUpdated { status, procs } => {
                     self.active_procs = procs;
                     match status {
@@ -1032,6 +1038,14 @@ impl eframe::App for RustyVpnClientApp {
                             "Background systemd daemon active: passwordless connect & auto-reconnect enabled",
                         );
                     });
+                } else if self.daemon_unit_installed {
+                    if ui
+                        .small_button("Start Daemon")
+                        .on_hover_text("Start rusty-vpnclient.service")
+                        .clicked()
+                    {
+                        self.controller.send(UiCommand::StartDaemon);
+                    }
                 } else if ui
                     .small_button("Install App (Daemon + UI + Tray)")
                     .clicked()
