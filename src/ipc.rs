@@ -5,14 +5,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tracing::{debug, warn};
+
+pub const MAX_IPC_REQUEST_BYTES: usize = 256 * 1024;
+pub const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_CONCURRENT_IPC_CLIENTS: usize = 64;
 
 use crate::config::ProfileConfig;
 use crate::net::cgroup::{
@@ -252,8 +256,8 @@ pub fn bind_control_socket(
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("failed binding control socket {}", socket_path.display()))?;
 
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660))
-        .with_context(|| format!("failed chmod 0660 on {}", socket_path.display()))?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed chmod 0600 on {}", socket_path.display()))?;
 
     if unsafe { libc::geteuid() } == 0 && allowed_uid != 0 {
         if let Ok(c_path) = CString::new(socket_path.to_string_lossy().as_bytes()) {
@@ -273,11 +277,47 @@ pub fn bind_control_socket(
     Ok(listener)
 }
 
+/// Reads a single newline-delimited IPC request capped at `MAX_IPC_REQUEST_BYTES`
+/// within `IPC_IO_TIMEOUT`. Returns `Ok(None)` on clean EOF.
+pub async fn read_ipc_request_line<R: AsyncRead + Unpin>(reader: R) -> Result<Option<String>> {
+    let limited = reader.take((MAX_IPC_REQUEST_BYTES + 1) as u64);
+    let mut buf_reader = BufReader::new(limited);
+    let mut line = String::new();
+    let n = tokio::time::timeout(IPC_IO_TIMEOUT, buf_reader.read_line(&mut line))
+        .await
+        .context("timed out reading IPC request")?
+        .context("failed reading IPC request")?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > MAX_IPC_REQUEST_BYTES {
+        bail!("IPC request exceeds maximum size of {MAX_IPC_REQUEST_BYTES} bytes");
+    }
+    Ok(Some(line))
+}
+
+/// Writes an `IpcResponse` JSON line within `IPC_IO_TIMEOUT`.
+pub async fn write_ipc_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &IpcResponse,
+) -> Result<()> {
+    let mut json = serde_json::to_string(resp)?;
+    json.push('\n');
+    tokio::time::timeout(IPC_IO_TIMEOUT, async {
+        writer.write_all(json.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    .context("timed out writing IPC response")??;
+    Ok(())
+}
+
 pub async fn run_ipc_server(
     listener: UnixListener,
     ctx: IpcServerContext,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -288,8 +328,14 @@ pub async fn run_ipc_server(
             res = listener.accept() => {
                 match res {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            debug!("IPC client limit reached ({MAX_CONCURRENT_IPC_CLIENTS}); dropping connection");
+                            drop(stream);
+                            continue;
+                        };
                         let ctx_c = ctx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(e) = handle_client(stream, ctx_c).await {
                                 debug!("IPC client closed with error: {e:#}");
                             }
@@ -307,34 +353,38 @@ pub async fn run_ipc_server(
 async fn handle_client(stream: UnixStream, ctx: IpcServerContext) -> Result<()> {
     let cred = get_peer_cred(&stream)?;
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
-        return Ok(());
-    }
 
-    let resp = if cred.uid != ctx.allowed_uid && cred.uid != 0 {
-        IpcResponse::Error {
+    if cred.uid != ctx.allowed_uid && cred.uid != 0 {
+        let resp = IpcResponse::Error {
             message: format!(
                 "permission denied: UID {} is not authorized (allowed UID: {} or 0)",
                 cred.uid, ctx.allowed_uid
             ),
-        }
-    } else {
-        match serde_json::from_str::<IpcRequest>(&line) {
-            Ok(req) => dispatch_request(req, cred, &ctx),
-            Err(e) => IpcResponse::Error {
-                message: format!("invalid IPC request: {e}"),
-            },
+        };
+        write_ipc_response(&mut write_half, &resp).await?;
+        return Ok(());
+    }
+
+    let line = match read_ipc_request_line(read_half).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            let resp = IpcResponse::Error {
+                message: format!("{e:#}"),
+            };
+            let _ = write_ipc_response(&mut write_half, &resp).await;
+            return Ok(());
         }
     };
 
-    let mut json = serde_json::to_string(&resp)?;
-    json.push('\n');
-    write_half.write_all(json.as_bytes()).await?;
-    write_half.flush().await?;
-    Ok(())
+    let resp = match serde_json::from_str::<IpcRequest>(&line) {
+        Ok(req) => dispatch_request(req, cred, &ctx),
+        Err(e) => IpcResponse::Error {
+            message: format!("invalid IPC request: {e}"),
+        },
+    };
+
+    write_ipc_response(&mut write_half, &resp).await
 }
 
 pub fn attach_pid_checked(
@@ -627,6 +677,24 @@ fn dispatch_request(req: IpcRequest, cred: PeerCred, ctx: &IpcServerContext) -> 
             if !ctx.allow_cgroup_ops {
                 return IpcResponse::Ok;
             }
+            if cred.uid != 0 {
+                match pid_is_strictly_owned_by(cred.pid, cred.uid) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return IpcResponse::Error {
+                            message: format!(
+                                "permission denied: PID {} is not solely owned by UID {}",
+                                cred.pid, cred.uid
+                            ),
+                        };
+                    }
+                    Err(e) => {
+                        return IpcResponse::Error {
+                            message: format!("{e:#}"),
+                        };
+                    }
+                }
+            }
             match add_pid(&ctx.cgroup, cred.pid) {
                 Ok(()) => IpcResponse::Ok,
                 Err(e) => IpcResponse::Error {
@@ -779,6 +847,10 @@ mod tests {
         let my_uid = unsafe { libc::getuid() };
         let my_gid = unsafe { libc::getgid() };
         let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
+        assert_eq!(
+            fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let ctx = IpcServerContext {
@@ -852,6 +924,10 @@ mod tests {
         let my_uid = unsafe { libc::getuid() };
         let my_gid = unsafe { libc::getgid() };
         let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
+        assert_eq!(
+            fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let ctx = IpcServerContext {
@@ -1000,5 +1076,76 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_ipc_rejects_oversized_request_and_stays_healthy() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-vpnclient-ipc-oversize-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("control.sock");
+
+        let my_uid = unsafe { libc::getuid() };
+        let my_gid = unsafe { libc::getgid() };
+        let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctx = IpcServerContext {
+            profile_name: "work".into(),
+            provider: "FortiGate".into(),
+            cgroup: "rusty-vpnclient".into(),
+            cgroup_ino: None,
+            allowed_uid: my_uid,
+            fallback_cgroup: None,
+            gateway: "vpn.test:443".into(),
+            iface: "rvpn0".into(),
+            local_ip: "10.0.0.2".into(),
+            peer_ip: "10.0.0.1".into(),
+            mtu: 1354,
+            dns_servers: vec![],
+            dns_port: 53000,
+            mode: "full-tunnel".into(),
+            route_all_host: false,
+            mapped_cidrs: vec![],
+            dns_capture: "resolv".into(),
+            split_tunnel: false,
+            allow_ipv6: false,
+            metrics: Arc::new(DaemonMetrics::default()),
+            shutdown_tx,
+            allow_cgroup_ops: false,
+        };
+
+        let srv = tokio::spawn(run_ipc_server(listener, ctx, shutdown_rx));
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut payload = vec![b'A'; MAX_IPC_REQUEST_BYTES + 128];
+        payload.push(b'\n');
+        let _ = write_half.write_all(&payload).await;
+        let _ = write_half.flush().await;
+        let _ = write_half.shutdown().await;
+
+        let mut reader = BufReader::new(read_half);
+        let mut resp_line = String::new();
+        let n = reader.read_line(&mut resp_line).await.unwrap();
+        assert!(n > 0);
+        let resp: IpcResponse = serde_json::from_str(&resp_line).unwrap();
+        match resp {
+            IpcResponse::Error { message } => assert!(message.contains("exceeds maximum size")),
+            other => panic!("expected Error for oversized request, got {other:?}"),
+        }
+
+        // Server must still serve normal requests cleanly afterwards.
+        let pong = send_ipc_request(&sock_path, &IpcRequest::Ping)
+            .await
+            .unwrap();
+        assert!(matches!(pong, IpcResponse::Pong { persistent: false }));
+
+        let _ = send_ipc_request(&sock_path, &IpcRequest::Shutdown).await;
+        let _ = srv.await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,14 +20,15 @@ use crate::daemon::{UiBridgeEvent, UiBridgeInbound};
 use crate::ipc::{send_ipc_request, DaemonStateSnapshot, IpcRequest, IpcResponse, StatusInfo};
 use crate::keyring::{SecretKind, SystemKeyring};
 use crate::net::cgroup::{pid_cgroup_path, ProcInfo};
+use crate::systemd::{is_daemon_unit_installed, start_installed_daemon_service};
 use crate::ui::apps::{
     command_exists_in_path, current_exe_sanitized, default_saved_apps,
     is_likely_long_lived_gui_app, list_attachable_user_processes, migrate_legacy_saved_apps,
     split_command_line, unwrap_command_prefixes, UserProcess,
 };
 use crate::ui::desktop::{
-    install_desktop_entry, install_tray_autostart, is_tray_autostart_enabled,
-    uninstall_tray_autostart,
+    ensure_user_tray_started, install_desktop_entry, install_tray_autostart,
+    is_tray_autostart_enabled, uninstall_tray_autostart,
 };
 use crate::updater::{
     apply_staged_with_privilege, check_for_updates, default_target_user_ids, detect_install_method,
@@ -98,6 +99,7 @@ pub enum UiCommand {
     CleanupStale {
         profile: ProfileConfig,
     },
+    StartDaemon,
     InstallDaemon,
     InstallDesktop,
     LaunchTray,
@@ -149,6 +151,7 @@ pub enum UiEvent {
     Connected(StatusInfo),
     DaemonSnapshot(DaemonStateSnapshot),
     DaemonOffline,
+    DaemonInstallStatus(bool),
     StatusUpdated {
         status: Option<StatusInfo>,
         procs: Vec<ProcInfo>,
@@ -227,6 +230,11 @@ pub fn spawn_controller(
                         emit(&ev, &ctx, UiEvent::DaemonSnapshot(snap));
                     }
                     _ => {
+                        emit(
+                            &ev,
+                            &ctx,
+                            UiEvent::DaemonInstallStatus(is_daemon_unit_installed()),
+                        );
                         emit(&ev, &ctx, UiEvent::DaemonOffline);
                     }
                 }
@@ -389,6 +397,50 @@ async fn handle_command(
                 &ctx,
                 UiEvent::TrayAutostartStatus(is_tray_autostart_enabled()),
             );
+            emit(
+                &ev_tx,
+                &ctx,
+                UiEvent::DaemonInstallStatus(is_daemon_unit_installed()),
+            );
+
+            let startup_sock = state.active_socket.read().await.clone();
+            let startup_cfg_path = config_path.clone();
+            let ev_bg = ev_tx.clone();
+            let ctx_bg = ctx.clone();
+            tokio::spawn(async move {
+                if !is_persistent_daemon_running(&startup_sock).await && is_daemon_unit_installed()
+                {
+                    emit(
+                        &ev_bg,
+                        &ctx_bg,
+                        UiEvent::LogLine(
+                            "Background daemon is stopped; starting rusty-vpnclient.service..."
+                                .to_string(),
+                        ),
+                    );
+                    match start_daemon_and_emit_state(&startup_sock, &ev_bg, &ctx_bg).await {
+                        Ok(()) => emit(
+                            &ev_bg,
+                            &ctx_bg,
+                            UiEvent::LogLine("Background daemon started.".to_string()),
+                        ),
+                        Err(e) => emit(
+                            &ev_bg,
+                            &ctx_bg,
+                            UiEvent::Notice {
+                                is_error: true,
+                                text: format!("Could not auto-start daemon: {e:#}"),
+                            },
+                        ),
+                    }
+                }
+                if let Ok(exe) = current_exe_sanitized() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        ensure_user_tray_started(&exe, Some(&startup_cfg_path))
+                    })
+                    .await;
+                }
+            });
         }
 
         UiCommand::SaveProfile {
@@ -1040,8 +1092,44 @@ async fn handle_command(
             }
         }
 
+        UiCommand::StartDaemon => {
+            let sock = state.active_socket.read().await.clone();
+            let cfg_path = state.config_path.read().await.clone();
+            match start_daemon_and_emit_state(&sock, &ev_tx, &ctx).await {
+                Ok(()) => {
+                    if let Ok(exe) = current_exe_sanitized() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            ensure_user_tray_started(&exe, Some(&cfg_path))
+                        })
+                        .await;
+                    }
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: false,
+                            text: "Daemon started and ready.".to_string(),
+                        },
+                    );
+                }
+                Err(e) => emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text: format!("Failed starting daemon: {e:#}"),
+                    },
+                ),
+            }
+        }
+
         UiCommand::InstallDaemon => match run_pkexec_install_daemon().await {
             Ok(()) => {
+                emit(
+                    &ev_tx,
+                    &ctx,
+                    UiEvent::DaemonInstallStatus(is_daemon_unit_installed()),
+                );
                 emit(
                     &ev_tx,
                     &ctx,
@@ -1087,24 +1175,16 @@ async fn handle_command(
 
         UiCommand::LaunchTray => {
             let cfg_path = state.config_path.read().await.clone();
-            let res: Result<()> = (|| {
+            let res: Result<()> = async {
                 let exe = current_exe_sanitized()?;
-                let mut cmd = Command::new(exe);
-                if !cfg_path.as_os_str().is_empty() {
-                    cmd.arg("--config").arg(&cfg_path);
-                }
-                let mut child = cmd
-                    .arg("tray")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .context("failed starting `rusty-vpnclient tray`")?;
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
+                tokio::task::spawn_blocking(move || {
+                    ensure_user_tray_started(&exe, Some(&cfg_path)).map(|_| ())
+                })
+                .await
+                .context("tray launcher task panicked")??;
                 Ok(())
-            })();
+            }
+            .await;
             match res {
                 Ok(()) => emit(
                     &ev_tx,
@@ -1268,6 +1348,36 @@ async fn is_persistent_daemon_running(socket_path: &Path) -> bool {
     matches!(
         send_ipc_request(socket_path, &IpcRequest::Ping).await,
         Ok(IpcResponse::Pong { persistent: true })
+    )
+}
+
+async fn start_daemon_and_emit_state(
+    sock: &Path,
+    ev_tx: &mpsc::Sender<UiEvent>,
+    ctx: &egui::Context,
+) -> Result<()> {
+    let start_res = tokio::time::timeout(
+        Duration::from_secs(35),
+        tokio::task::spawn_blocking(|| start_installed_daemon_service(true)),
+    )
+    .await
+    .context("timed out waiting for `systemctl start rusty-vpnclient.service`")?
+    .context("daemon start task panicked")?;
+    start_res?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(IpcResponse::DaemonState(snap)) =
+            send_ipc_request(sock, &IpcRequest::DaemonState).await
+        {
+            emit(ev_tx, ctx, UiEvent::DaemonSnapshot(snap));
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!(
+        "Daemon started, but control socket {} did not become ready within 3s",
+        sock.display()
     )
 }
 

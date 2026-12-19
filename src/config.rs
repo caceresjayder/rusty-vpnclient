@@ -352,26 +352,8 @@ impl ProfileConfig {
         if let Some(ref cert) = self.trusted_cert {
             normalize_cert_fingerprint(cert)?;
         }
-        if self.table == 0 || self.table == 254 || self.table == 255 || self.table == 253 {
-            bail!(
-                "invalid routing table {}: must not use system tables (0, 253, 254, 255)",
-                self.table
-            );
-        }
-        if self.fwmark == 0 {
-            bail!("fwmark must be non-zero");
-        }
-        let bypass = bypass_fwmark(self.fwmark);
-        for (label, m) in [("fwmark", self.fwmark), ("bypass_fwmark", bypass)] {
-            if (m & 0x00ff_0000) == 0x0008_0000 || (m & 0x00ff_0000) == 0x0004_0000 {
-                bail!(
-                    "{label} 0x{m:x} collides with Tailscale fwmark mask 0x00ff0000 (0x40000/0x80000)"
-                );
-            }
-            if m == 0x0004_93e0 {
-                bail!("{label} 0x{m:x} collides with Surfshark fwmark 0x493e0");
-            }
-        }
+        validate_routing_table(self.table)?;
+        validate_fwmark(self.fwmark)?;
         if self.rule_prio == 0 || self.rule_prio >= 32766 {
             bail!(
                 "invalid rule_prio {}: expected 1..=32000 (must precede Linux `main` table rule at priority 32766)",
@@ -439,10 +421,45 @@ pub fn bypass_fwmark(fwmark: u32) -> u32 {
     }
 }
 
-/// Validates a Linux network interface name (`1..=15` ASCII chars, `[a-zA-Z0-9_-]`).
+/// Validates a custom Linux policy routing table ID (rejects system tables 0, 253, 254, 255).
+pub fn validate_routing_table(table: u32) -> Result<()> {
+    if matches!(table, 0 | 253 | 254 | 255) {
+        bail!("invalid routing table {table}: must not use system tables (0, 253, 254, 255)");
+    }
+    Ok(())
+}
+
+/// Validates a non-zero fwmark and ensures neither it nor its derived bypass mark collide
+/// with Tailscale (`0x40000`/`0x80000`) or Surfshark (`0x493e0`).
+pub fn validate_fwmark(fwmark: u32) -> Result<()> {
+    if fwmark == 0 {
+        bail!("fwmark must be non-zero");
+    }
+    let bypass = bypass_fwmark(fwmark);
+    for (label, m) in [("fwmark", fwmark), ("bypass_fwmark", bypass)] {
+        if (m & 0x00ff_0000) == 0x0008_0000 || (m & 0x00ff_0000) == 0x0004_0000 {
+            bail!(
+                "{label} 0x{m:x} collides with Tailscale fwmark mask 0x00ff0000 (0x40000/0x80000)"
+            );
+        }
+        if m == 0x0004_93e0 {
+            bail!("{label} 0x{m:x} collides with Surfshark fwmark 0x493e0");
+        }
+    }
+    Ok(())
+}
+
+/// Validates a Linux network interface name (`1..=15` ASCII chars, `[a-zA-Z0-9_-]`,
+/// not starting with `-`, and not `lo`).
 pub fn validate_iface_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 15 {
         bail!("interface name '{name}' must be 1..=15 characters");
+    }
+    if name.starts_with('-') {
+        bail!("interface name '{name}' must not start with '-'");
+    }
+    if name == "lo" {
+        bail!("interface name cannot be 'lo'");
     }
     if !name
         .bytes()
@@ -684,6 +701,19 @@ pub fn uid_gid_for_username(username: &str) -> Result<(u32, u32)> {
 
 pub fn user_home_for_uid(uid: u32) -> Option<PathBuf> {
     passwd_info_for_uid(uid).and_then(|(_, home)| home)
+}
+
+pub fn username_for_uid(uid: u32) -> Option<String> {
+    unsafe {
+        let pw = libc::getpwuid(uid as libc::uid_t);
+        if pw.is_null() || (*pw).pw_name.is_null() {
+            return None;
+        }
+        CStr::from_ptr((*pw).pw_name)
+            .to_str()
+            .ok()
+            .map(str::to_string)
+    }
 }
 
 fn passwd_info_for_uid(uid: u32) -> Option<(u32, Option<PathBuf>)> {
@@ -961,9 +991,23 @@ mod tests {
     fn test_validation_helpers() {
         assert!(validate_iface_name("rvpn0").is_ok());
         assert!(validate_iface_name("vpn_map-1").is_ok());
+        assert!(validate_iface_name("vpn1").is_ok());
         assert!(validate_iface_name("").is_err());
+        assert!(validate_iface_name("-x").is_err());
+        assert!(validate_iface_name("--help").is_err());
+        assert!(validate_iface_name("lo").is_err());
         assert!(validate_iface_name("toolonginterfacename").is_err());
         assert!(validate_iface_name("bad/name").is_err());
+
+        assert!(validate_routing_table(220).is_ok());
+        for bad_tbl in [0, 253, 254, 255] {
+            assert!(validate_routing_table(bad_tbl).is_err());
+        }
+
+        assert!(validate_fwmark(0x5650).is_ok());
+        for bad_mark in [0, 0x0008_0000, 0x0004_0000, 0x0004_93e0, 0x0004_93e1] {
+            assert!(validate_fwmark(bad_mark).is_err());
+        }
 
         assert!(validate_cgroup_name("rusty-vpnclient").is_ok());
         assert!(validate_cgroup_name("vpn.work_1").is_ok());
@@ -1183,5 +1227,8 @@ route_all_host = true
 "#;
         let cfg_all: AppConfig = toml::from_str(toml_all).unwrap();
         assert!(cfg_all.profiles["work"].route_all_host);
+
+        let cur_user = username_for_uid(unsafe { libc::getuid() });
+        assert!(cur_user.as_deref().is_some_and(|u| !u.is_empty()));
     }
 }

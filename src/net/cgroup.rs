@@ -36,6 +36,7 @@ pub fn ensure_cgroup(name: &str) -> Result<PathBuf> {
         fs::create_dir(&dir)
             .with_context(|| format!("failed creating cgroup directory {}", dir.display()))?;
     }
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
     Ok(dir)
 }
 

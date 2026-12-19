@@ -5,8 +5,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use tracing::warn;
 
-use crate::config::{invoking_user_identity, user_home_for_uid};
+use crate::config::{invoking_user_identity, user_home_for_uid, username_for_uid};
 use crate::ui::desktop::{
     find_rusty_pids, install_desktop_entry_for, install_tray_autostart_for, is_daemon_cmdline,
     restart_user_tray_session, stop_user_tray_session, stop_user_ui_sessions,
@@ -16,6 +17,92 @@ use crate::ui::desktop::{
 pub const DEFAULT_INSTALL_BIN: &str = "/usr/local/bin/rusty-vpnclient";
 pub const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/rusty-vpnclient.service";
 pub const SYSTEMD_UNIT_NAME: &str = "rusty-vpnclient.service";
+pub const POLKIT_RULE_PATH: &str = "/etc/polkit-1/rules.d/50-rusty-vpnclient.rules";
+const POLKIT_RULES_DIR: &str = "/etc/polkit-1/rules.d";
+
+/// Returns `true` when the persistent systemd service unit file is installed.
+pub fn is_daemon_unit_installed() -> bool {
+    Path::new(SYSTEMD_UNIT_PATH).exists()
+}
+
+/// Returns `true` when `rusty-vpnclient.service` is currently reported active by systemd.
+pub fn is_daemon_service_active() -> bool {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", SYSTEMD_UNIT_NAME])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn manage_installed_daemon_service(verb: &str, allow_interactive_auth: bool) -> Result<()> {
+    if !is_daemon_unit_installed() {
+        bail!("{SYSTEMD_UNIT_NAME} is not installed; run `sudo rusty-vpnclient install`");
+    }
+    let mut cmd = Command::new("systemctl");
+    if !allow_interactive_auth {
+        cmd.arg("--no-ask-password");
+    }
+    let out = cmd
+        .args([verb, SYSTEMD_UNIT_NAME])
+        .output()
+        .with_context(|| format!("failed running `systemctl {verb} {SYSTEMD_UNIT_NAME}`"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "`systemctl {verb} {SYSTEMD_UNIT_NAME}` failed ({})",
+                out.status
+            );
+        } else {
+            bail!(
+                "`systemctl {verb} {SYSTEMD_UNIT_NAME}` failed ({}): {detail}",
+                out.status
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Starts the installed `rusty-vpnclient.service` unit via `systemctl`.
+pub fn start_installed_daemon_service(allow_interactive_auth: bool) -> Result<()> {
+    manage_installed_daemon_service("start", allow_interactive_auth)
+}
+
+/// Stops the installed `rusty-vpnclient.service` unit via `systemctl`.
+pub fn stop_installed_daemon_service(allow_interactive_auth: bool) -> Result<()> {
+    manage_installed_daemon_service("stop", allow_interactive_auth)
+}
+
+/// Renders a Polkit JS authorization rule allowing `username` to start, stop, or restart
+/// `rusty-vpnclient.service` without an administrator password prompt.
+pub fn render_polkit_rule(username: &str) -> Result<String> {
+    let user = username.trim();
+    if user.is_empty()
+        || user.len() > 64
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        bail!("invalid username '{username}' for polkit rule");
+    }
+    Ok(format!(
+        "// Installed by rusty-vpnclient so the configured desktop user can start/stop\n\
+         // rusty-vpnclient.service from the active local session without repeated prompts.\n\
+         polkit.addRule(function(action, subject) {{\n\
+             if (action.id == \"org.freedesktop.systemd1.manage-units\" &&\n\
+                 action.lookup(\"unit\") == \"{SYSTEMD_UNIT_NAME}\" &&\n\
+                 subject.user == \"{user}\" &&\n\
+                 subject.local &&\n\
+                 subject.active) {{\n\
+                 var verb = action.lookup(\"verb\");\n\
+                 if (verb == \"start\" || verb == \"stop\" || verb == \"restart\") {{\n\
+                     return polkit.Result.YES;\n\
+                 }}\n\
+             }}\n\
+         }});\n"
+    ))
+}
 
 #[derive(Debug, Clone)]
 pub struct FullInstallReport {
@@ -39,6 +126,10 @@ pub fn stop_running_daemon() -> usize {
     terminate_pids_gracefully(&pids, Duration::from_secs(5))
 }
 
+fn path_in_protected_home(p: &Path) -> bool {
+    p.starts_with("/home") || p.starts_with("/root") || p.starts_with("/run/user")
+}
+
 pub fn render_systemd_unit(
     bin_path: &Path,
     allowed_uid: u32,
@@ -46,6 +137,22 @@ pub fn render_systemd_unit(
     socket_path: &str,
 ) -> String {
     let bin = bin_path.display();
+    let sock_path = Path::new(socket_path);
+    let protect_home = if path_in_protected_home(bin_path) || path_in_protected_home(sock_path) {
+        "ProtectHome=read-only"
+    } else {
+        "ProtectHome=yes"
+    };
+    let extra_rw_paths_line = match sock_path.parent() {
+        Some(parent)
+            if !parent.as_os_str().is_empty()
+                && parent != Path::new("/")
+                && parent != Path::new("/run/rusty-vpnclient") =>
+        {
+            format!("ReadWritePaths={}\n", parent.display())
+        }
+        _ => String::new(),
+    };
     format!(
         "[Unit]\n\
          Description=Rusty VPNClient persistent multi-provider per-app VPN daemon\n\
@@ -63,6 +170,24 @@ pub fn render_systemd_unit(
          KillMode=process\n\
          TimeoutStopSec=15\n\
          LimitNOFILE=65536\n\
+         LimitCORE=0\n\
+         UMask=0077\n\
+         NoNewPrivileges=yes\n\
+         CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER\n\
+         ProtectSystem=strict\n\
+         {protect_home}\n\
+         {extra_rw_paths_line}\
+         PrivateTmp=yes\n\
+         ProtectKernelModules=yes\n\
+         ProtectKernelLogs=yes\n\
+         ProtectClock=yes\n\
+         DevicePolicy=closed\n\
+         DeviceAllow=/dev/net/tun rw\n\
+         LockPersonality=yes\n\
+         RestrictSUIDSGID=yes\n\
+         MemoryDenyWriteExecute=yes\n\
+         RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\
+         SystemCallArchitectures=native\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"
@@ -136,6 +261,26 @@ pub fn install_daemon(
     fs::set_permissions(SYSTEMD_UNIT_PATH, fs::Permissions::from_mode(0o644))
         .with_context(|| format!("failed setting 0644 permissions on {SYSTEMD_UNIT_PATH}"))?;
 
+    if allowed_uid == 0 {
+        if Path::new(POLKIT_RULE_PATH).exists() {
+            let _ = fs::remove_file(POLKIT_RULE_PATH);
+        }
+    } else if Path::new(POLKIT_RULES_DIR).is_dir() {
+        match username_for_uid(allowed_uid) {
+            Some(username) => match render_polkit_rule(&username) {
+                Ok(rule) => {
+                    if let Err(e) = fs::write(POLKIT_RULE_PATH, rule).and_then(|()| {
+                        fs::set_permissions(POLKIT_RULE_PATH, fs::Permissions::from_mode(0o644))
+                    }) {
+                        warn!("failed installing polkit rule at {POLKIT_RULE_PATH}: {e}");
+                    }
+                }
+                Err(e) => warn!("skipping polkit rule install: {e:#}"),
+            },
+            None => warn!("could not resolve username for uid {allowed_uid}; skipping polkit rule"),
+        }
+    }
+
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["enable", "--now", SYSTEMD_UNIT_NAME])?;
 
@@ -167,6 +312,9 @@ pub fn uninstall_daemon() -> Result<()> {
     if Path::new(SYSTEMD_UNIT_PATH).exists() {
         fs::remove_file(SYSTEMD_UNIT_PATH)
             .with_context(|| format!("failed removing {SYSTEMD_UNIT_PATH}"))?;
+    }
+    if Path::new(POLKIT_RULE_PATH).exists() {
+        let _ = fs::remove_file(POLKIT_RULE_PATH);
     }
 
     run_systemctl(&["daemon-reload"])?;
@@ -271,9 +419,65 @@ mod tests {
         assert!(unit.contains("LimitNOFILE=65536"));
         assert!(unit.contains("RuntimeDirectory=rusty-vpnclient"));
         assert!(unit.contains("RuntimeDirectoryPreserve=yes"));
+        assert!(unit.contains("NoNewPrivileges=yes"));
+        assert!(unit
+            .contains("CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER"));
+        assert!(unit.contains("ProtectSystem=strict"));
+        assert!(unit.contains("ProtectHome=yes"));
+        assert!(!unit.contains("ReadWritePaths="));
+        assert!(unit.contains("PrivateTmp=yes"));
+        assert!(unit.contains("ProtectKernelModules=yes"));
+        assert!(unit.contains("ProtectKernelLogs=yes"));
+        assert!(unit.contains("ProtectClock=yes"));
+        assert!(unit.contains("DevicePolicy=closed"));
+        assert!(unit.contains("DeviceAllow=/dev/net/tun rw"));
+        assert!(unit.contains("LockPersonality=yes"));
+        assert!(unit.contains("RestrictSUIDSGID=yes"));
+        assert!(unit.contains("MemoryDenyWriteExecute=yes"));
+        assert!(unit.contains("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"));
+        assert!(unit.contains("SystemCallArchitectures=native"));
+        assert!(unit.contains("LimitCORE=0"));
+        assert!(unit.contains("UMask=0077"));
         assert!(unit.contains("After=network-online.target"));
         assert!(unit.contains("WantedBy=multi-user.target"));
         assert!(unit.contains("[Install]\nWantedBy=multi-user.target\n"));
         assert!(!unit.contains('\\'));
+
+        let custom_unit = render_systemd_unit(
+            Path::new("/home/alice/.local/bin/rusty-vpnclient"),
+            1000,
+            1000,
+            "/var/run/custom-vpn/control.sock",
+        );
+        assert!(custom_unit.contains("ProtectHome=read-only"));
+        assert!(custom_unit.contains("ReadWritePaths=/var/run/custom-vpn\n"));
+    }
+
+    #[test]
+    fn test_render_polkit_rule_valid_and_rejects_injection() {
+        let rule = render_polkit_rule("alice.dev_1-test").unwrap();
+        assert!(rule.contains("org.freedesktop.systemd1.manage-units"));
+        assert!(rule.contains("rusty-vpnclient.service"));
+        assert!(rule.contains("subject.user == \"alice.dev_1-test\""));
+        assert!(rule.contains("subject.local"));
+        assert!(rule.contains("subject.active"));
+        assert!(rule.contains("verb == \"start\""));
+        assert!(rule.contains("verb == \"stop\""));
+        assert!(rule.contains("verb == \"restart\""));
+        assert!(rule.contains("return polkit.Result.YES;"));
+
+        for bad in [
+            "",
+            "   ",
+            "alice\" || true",
+            "alice;rm",
+            "alice smith",
+            "alice\nbob",
+        ] {
+            assert!(
+                render_polkit_rule(bad).is_err(),
+                "expected polkit rule validation error for {bad:?}"
+            );
+        }
     }
 }

@@ -122,6 +122,7 @@ case "${1:-}" in
             systemctl stop rusty-vpnclient.service >/dev/null 2>&1 || true
             systemctl disable rusty-vpnclient.service >/dev/null 2>&1 || true
             rm -f /etc/systemd/system/rusty-vpnclient.service
+            rm -f /etc/polkit-1/rules.d/50-rusty-vpnclient.rules
             systemctl daemon-reload >/dev/null 2>&1 || true
         fi
         ;;

@@ -715,6 +715,15 @@ fn apply_script(script: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn nft_table_exists_for_iface(iface: &str) -> bool {
+    let table = nft_table_name(iface);
+    Command::new(nft_bin())
+        .args(["list", "table", "inet", &table])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 pub fn delete_table() {
     delete_table_for_iface(DEFAULT_IFACE);
 }

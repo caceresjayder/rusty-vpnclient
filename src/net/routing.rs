@@ -6,7 +6,8 @@ use anyhow::{bail, Context, Result};
 use tracing::{debug, warn};
 
 use crate::config::{
-    canonicalize_mapped_cidrs, fwmark_mask, normalize_ipv4_cidr, validate_ipv4_cidr,
+    canonicalize_mapped_cidrs, fwmark_mask, normalize_ipv4_cidr, validate_iface_name,
+    validate_ipv4_cidr,
 };
 use crate::providers::SplitTunnelRoute;
 
@@ -401,6 +402,127 @@ pub fn setup_routing(params: &RoutingParams) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableRouteOwnership {
+    Empty,
+    OwnedByIface,
+    BlackholeOnly,
+    ForeignDevice(String),
+}
+
+/// Parses `/sys/class/net/<iface>/tun_flags` and returns true when `IFF_TUN` (`0x0001`) is set.
+pub fn parse_tun_flags_is_tun(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let val = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    };
+    val.is_some_and(|flags| (flags & 0x0001) != 0)
+}
+
+/// Returns true only when `iface` is a valid interface name backed by a Linux TUN device.
+pub fn is_tun_interface(iface: &str) -> bool {
+    if validate_iface_name(iface).is_err() {
+        return false;
+    }
+    let path = format!("/sys/class/net/{iface}/tun_flags");
+    fs::read_to_string(path)
+        .map(|raw| parse_tun_flags_is_tun(&raw))
+        .unwrap_or(false)
+}
+
+/// Classifies `ip -4 route show table <id>` output to determine whether flushing the table
+/// would affect routes owned by a device other than `iface`.
+pub fn classify_table_routes(ip_route_output: &str, iface: &str) -> TableRouteOwnership {
+    let mut saw_iface = false;
+    let mut saw_blackhole = false;
+    for raw_line in ip_route_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut tokens = line.split_whitespace();
+        let first = tokens.next();
+        let mut dev: Option<&str> = None;
+        while let Some(tok) = tokens.next() {
+            if tok == "dev" {
+                dev = tokens.next();
+                break;
+            }
+        }
+        if let Some(d) = dev {
+            if d != iface {
+                return TableRouteOwnership::ForeignDevice(d.to_string());
+            }
+            saw_iface = true;
+        } else if first == Some("blackhole") {
+            saw_blackhole = true;
+        } else {
+            return TableRouteOwnership::ForeignDevice(line.to_string());
+        }
+    }
+    if saw_iface {
+        TableRouteOwnership::OwnedByIface
+    } else if saw_blackhole {
+        TableRouteOwnership::BlackholeOnly
+    } else {
+        TableRouteOwnership::Empty
+    }
+}
+
+/// Inspects live `ip -4 route show table <table_id>` ownership relative to `iface`.
+pub fn inspect_table_routes(table_id: u32, iface: &str) -> TableRouteOwnership {
+    let table_str = table_id.to_string();
+    let Ok(out) = Command::new(ip_bin())
+        .args(["-4", "route", "show", "table", &table_str])
+        .output()
+    else {
+        return TableRouteOwnership::Empty;
+    };
+    if !out.status.success() {
+        return TableRouteOwnership::Empty;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    classify_table_routes(&text, iface)
+}
+
+/// Returns true if `ip -4 rule show` contains a policy rule targeting `lookup <table_id>`
+/// scoped to either `oif <iface>` or `fwmark 0x<fwmark:x>[/mask]`.
+pub fn has_policy_rule_for_table(fwmark: u32, iface: &str, table_id: u32) -> bool {
+    let Ok(out) = Command::new(ip_bin()).args(["-4", "rule", "show"]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let table_str = table_id.to_string();
+    let mark_hex = format!("0x{fwmark:x}");
+    let mark_prefix = format!("{mark_hex}/");
+    let oif_needle = format!("oif {iface}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let has_lookup = tokens
+            .windows(2)
+            .any(|w| w[0] == "lookup" && w[1] == table_str);
+        if !has_lookup {
+            continue;
+        }
+        let has_oif = line.contains(&oif_needle);
+        let has_fwmark = tokens
+            .windows(2)
+            .any(|w| w[0] == "fwmark" && (w[1] == mark_hex || w[1].starts_with(&mark_prefix)));
+        if has_oif || has_fwmark {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn teardown_routing(table_id: u32, fwmark: u32, iface: &str) {
     let table_str = table_id.to_string();
 
@@ -410,8 +532,16 @@ pub fn teardown_routing(table_id: u32, fwmark: u32, iface: &str) {
             break;
         }
     }
-    let _ = run_ip_ignore_err(&["route", "flush", "table", &table_str]);
-    let _ = run_ip_ignore_err(&["link", "delete", "dev", iface]);
+    if let TableRouteOwnership::ForeignDevice(other) = inspect_table_routes(table_id, iface) {
+        warn!(
+            "skipping `ip route flush table {table_str}` during teardown: table contains foreign route for '{other}'"
+        );
+    } else {
+        let _ = run_ip_ignore_err(&["route", "flush", "table", &table_str]);
+    }
+    if is_tun_interface(iface) {
+        let _ = run_ip_ignore_err(&["link", "delete", "dev", iface]);
+    }
 }
 
 /// Parses `ip -4 route show table main` output for local LAN / bridge / static CIDRs
@@ -591,5 +721,34 @@ default via 192.168.50.1 dev enp5s0 proto dhcp src 192.168.50.100 metric 100
         assert!(detect_tailscale_from_rules(rules_ts));
         let rules_plain = "0:\tfrom all lookup local\n32766:\tfrom all lookup main\n";
         assert!(!detect_tailscale_from_rules(rules_plain));
+    }
+
+    #[test]
+    fn test_tun_flags_and_table_route_ownership() {
+        assert!(parse_tun_flags_is_tun("0x1001\n"));
+        assert!(parse_tun_flags_is_tun("0x1\n"));
+        assert!(!parse_tun_flags_is_tun("0x5102\n"));
+        assert!(!parse_tun_flags_is_tun("0x1002\n"));
+        assert!(!parse_tun_flags_is_tun("invalid"));
+
+        assert_eq!(
+            classify_table_routes("", "rvpn0"),
+            TableRouteOwnership::Empty
+        );
+        assert_eq!(
+            classify_table_routes(
+                "default dev rvpn0 scope link src 10.0.0.2 metric 10\nblackhole default metric 1000\n",
+                "rvpn0"
+            ),
+            TableRouteOwnership::OwnedByIface
+        );
+        assert_eq!(
+            classify_table_routes("blackhole default metric 1000\n", "rvpn0"),
+            TableRouteOwnership::BlackholeOnly
+        );
+        assert_eq!(
+            classify_table_routes("100.64.0.1 dev tailscale0 scope link\n", "rvpn0"),
+            TableRouteOwnership::ForeignDevice("tailscale0".into())
+        );
     }
 }
