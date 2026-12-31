@@ -1,12 +1,14 @@
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{bail, Context, Result};
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
+
+use crate::config::validate_iface_name;
 
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
@@ -19,7 +21,8 @@ pub struct TunDevice {
 
 impl TunDevice {
     pub fn open(iface: &str) -> Result<Self> {
-        if iface.is_empty() || iface.len() >= libc::IFNAMSIZ {
+        validate_iface_name(iface)?;
+        if iface.len() >= libc::IFNAMSIZ {
             bail!("invalid TUN interface name '{iface}'");
         }
 
@@ -30,7 +33,7 @@ impl TunDevice {
             .open("/dev/net/tun")
             .context("failed opening /dev/net/tun (are you running with sudo / CAP_NET_ADMIN?)")?;
 
-        let owned = unsafe { OwnedFd::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(file)) };
+        let owned = OwnedFd::from(file);
 
         let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
         let c_name = CString::new(iface).context("interface name contains NUL byte")?;

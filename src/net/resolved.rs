@@ -3,7 +3,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::Command;
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::config::validate_iface_name;
 
@@ -56,18 +56,38 @@ pub fn nsswitch_uses_systemd_resolve() -> bool {
         .unwrap_or(false)
 }
 
+/// Validates and normalizes a server-pushed DNS routing/search domain,
+/// rejecting bare TLDs, empty/oversized labels, underscores, leading/trailing hyphens,
+/// and all-numeric TLDs (IP literals).
 fn normalize_domain(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim()
         .trim_start_matches('~')
         .trim_start_matches('.')
         .trim_end_matches('.');
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
-    {
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.contains('.') {
+        return None;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return None;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+    let tld = labels.last()?;
+    if tld.len() < 2 || !tld.bytes().any(|b| b.is_ascii_alphabetic()) {
         return None;
     }
     Some(trimmed.to_ascii_lowercase())
@@ -104,7 +124,7 @@ pub fn build_resolved_domains(
 }
 
 /// Best-effort per-link DNS configuration via `resolvectl` for `systemd-resolved`.
-/// Never fails VPN connection setup if `systemd-resolved` is inactive or absent.
+/// Reverts partial state and returns `false` if any `resolvectl` subcommand fails.
 pub fn configure_link_dns(
     iface: &str,
     dns_servers: &[Ipv4Addr],
@@ -139,28 +159,44 @@ pub fn configure_link_dns(
     if !domains.is_empty() {
         let mut dom_args: Vec<&str> = vec!["domain", "--", iface];
         dom_args.extend(domains.iter().map(String::as_str));
-        if let Ok(out) = Command::new(bin).args(&dom_args).output() {
-            if !out.status.success() {
-                debug!(
-                    "`{bin} domain {iface}` failed ({}): {}",
+        match Command::new(bin).args(&dom_args).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                warn!(
+                    "`{bin} domain {iface}` failed ({}): {}; reverting link DNS",
                     out.status,
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
+                revert_link_dns(iface);
+                return false;
+            }
+            Err(e) => {
+                warn!("`{bin} domain {iface}` spawn failed: {e}; reverting link DNS");
+                revert_link_dns(iface);
+                return false;
             }
         }
     }
 
     let dr_flag = if default_route { "yes" } else { "no" };
-    if let Ok(out) = Command::new(bin)
+    match Command::new(bin)
         .args(["default-route", "--", iface, dr_flag])
         .output()
     {
-        if !out.status.success() {
-            debug!(
-                "`{bin} default-route {iface} {dr_flag}` failed ({}): {}",
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            warn!(
+                "`{bin} default-route {iface} {dr_flag}` failed ({}): {}; reverting link DNS",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
+            revert_link_dns(iface);
+            return false;
+        }
+        Err(e) => {
+            warn!("`{bin} default-route {iface} {dr_flag}` spawn failed: {e}; reverting link DNS");
+            revert_link_dns(iface);
+            return false;
         }
     }
 
@@ -203,12 +239,20 @@ mod tests {
     }
 
     #[test]
-    fn test_build_resolved_domains_across_modes() {
+    fn test_build_resolved_domains_across_modes_and_validation() {
         let corp = vec![
             "Corp.Internal.".to_string(),
             ".corp.internal".to_string(),
             "dev.corp".to_string(),
             "bad domain".to_string(),
+            "com".to_string(),
+            "~org".to_string(),
+            "-bad.example".to_string(),
+            "a-.example".to_string(),
+            "foo..bar".to_string(),
+            "1.2.3.4".to_string(),
+            "bad_label.example".to_string(),
+            format!("{}.com", "a".repeat(64)),
         ];
 
         assert_eq!(

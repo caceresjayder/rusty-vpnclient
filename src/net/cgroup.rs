@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::validate_cgroup_name;
+use crate::config::{validate_cgroup_name, write_private_atomic};
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
@@ -23,6 +24,178 @@ pub struct PidUids {
     pub euid: u32,
     pub suid: u32,
     pub fsuid: u32,
+}
+
+impl PidUids {
+    pub fn is_strictly_owned_by(self, uid: u32) -> bool {
+        self.ruid == uid && self.euid == uid && self.suid == uid && self.fsuid == uid
+    }
+}
+
+struct VerifiedProc {
+    tgid: u32,
+    start_ticks: u64,
+    pidfd: Option<OwnedFd>,
+}
+
+impl VerifiedProc {
+    fn is_still_alive(&self) -> bool {
+        match self.pidfd {
+            Some(ref fd) => pidfd_is_alive(fd),
+            None => pid_start_ticks(self.tgid).ok() == Some(self.start_ticks),
+        }
+    }
+}
+
+enum PidfdOpen {
+    Opened(OwnedFd),
+    Exited,
+    Unsupported,
+}
+
+fn open_pidfd(pid: u32) -> PidfdOpen {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return PidfdOpen::Exited;
+    }
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+    if raw >= 0 {
+        // SAFETY: `SYS_pidfd_open` returned a fresh owned file descriptor.
+        return PidfdOpen::Opened(unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) });
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(e) if e == libc::ESRCH => PidfdOpen::Exited,
+        Some(e) if e == libc::ENOSYS || e == libc::EPERM || e == libc::EINVAL => {
+            PidfdOpen::Unsupported
+        }
+        _ => PidfdOpen::Unsupported,
+    }
+}
+
+fn pidfd_is_alive(fd: &OwnedFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc == 0 || (rc > 0 && (pfd.revents & libc::POLLIN) == 0)
+}
+
+fn parse_status_tgid_and_uids(status: &str) -> (Option<u32>, Option<PidUids>) {
+    let mut tgid = None;
+    let mut uids = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Tgid:") {
+            tgid = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_whitespace();
+            if let (Some(r), Some(e), Some(s), Some(f)) =
+                (cols.next(), cols.next(), cols.next(), cols.next())
+            {
+                if let (Ok(ruid), Ok(euid), Ok(suid), Ok(fsuid)) = (
+                    r.parse::<u32>(),
+                    e.parse::<u32>(),
+                    s.parse::<u32>(),
+                    f.parse::<u32>(),
+                ) {
+                    uids = Some(PidUids {
+                        ruid,
+                        euid,
+                        suid,
+                        fsuid,
+                    });
+                }
+            }
+        }
+        if tgid.is_some() && uids.is_some() {
+            break;
+        }
+    }
+    (tgid, uids)
+}
+
+fn read_proc_status_pair(pid: u32) -> Result<(u32, PidUids)> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))
+        .with_context(|| format!("process {pid} not found or unreadable"))?;
+    let (tgid, uids) = parse_status_tgid_and_uids(&status);
+    let tgid = tgid.with_context(|| format!("could not determine Tgid of PID {pid}"))?;
+    let uids = uids.with_context(|| format!("could not determine UIDs of PID {pid}"))?;
+    Ok((tgid, uids))
+}
+
+fn verify_live_proc(
+    pid: u32,
+    allowed_uid: u32,
+    expected_start_ticks: Option<u64>,
+) -> Option<VerifiedProc> {
+    let pidfd = match open_pidfd(pid) {
+        PidfdOpen::Opened(fd) => Some(fd),
+        PidfdOpen::Exited => return None,
+        PidfdOpen::Unsupported => None,
+    };
+    let (tgid, uids) = read_proc_status_pair(pid).ok()?;
+    if !uids.is_strictly_owned_by(allowed_uid) {
+        return None;
+    }
+    let start_ticks = pid_start_ticks(pid).ok()?;
+    if let Some(exp) = expected_start_ticks {
+        if start_ticks != exp {
+            return None;
+        }
+    }
+    if let Some(ref fd) = pidfd {
+        if !pidfd_is_alive(fd) {
+            return None;
+        }
+    }
+    Some(VerifiedProc {
+        tgid,
+        start_ticks,
+        pidfd,
+    })
+}
+
+/// Validates a relative cgroup v2 path using `Component::Normal` only (rejecting `..`, `.`,
+/// absolute roots, prefixes, empty strings, and NUL bytes).
+pub fn validate_relative_cgroup_path(rel_cgroup: &str) -> Result<PathBuf> {
+    if rel_cgroup.bytes().any(|b| b == 0) {
+        bail!("invalid relative cgroup path '{rel_cgroup}': contains NUL byte");
+    }
+    let clean = rel_cgroup.trim().trim_start_matches('/');
+    if clean.is_empty() {
+        bail!("invalid relative cgroup path '{rel_cgroup}': cannot be empty");
+    }
+    let path = Path::new(clean);
+    let mut out = PathBuf::new();
+    let mut count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => {
+                out.push(part);
+                count += 1;
+            }
+            _ => bail!("invalid relative cgroup path '{rel_cgroup}': must contain only normal path components"),
+        }
+    }
+    if count == 0 {
+        bail!("invalid relative cgroup path '{rel_cgroup}'");
+    }
+    Ok(out)
+}
+
+fn cgroup_path_matches_uid_scope(rel_path: &Path, allowed_uid: u32) -> bool {
+    let mut comps = rel_path.components();
+    if let Some(Component::Normal(first)) = comps.next() {
+        if first == "user.slice" {
+            let expected = format!("user-{allowed_uid}.slice");
+            return match comps.next() {
+                Some(Component::Normal(second)) => second == expected.as_str(),
+                _ => false,
+            };
+        }
+    }
+    true
 }
 
 pub fn cgroup_dir(name: &str) -> Result<PathBuf> {
@@ -60,24 +233,32 @@ fn collect_dir_pids_recursive(
     out: &mut Vec<u32>,
 ) -> Result<()> {
     let procs_path = dir.join("cgroup.procs");
-    if procs_path.exists() {
-        let content = fs::read_to_string(&procs_path)
-            .with_context(|| format!("failed reading {}", procs_path.display()))?;
-        for line in content.lines() {
-            if let Ok(pid) = line.trim().parse::<u32>() {
-                if seen.insert(pid) {
-                    out.push(pid);
+    match fs::read_to_string(&procs_path) {
+        Ok(content) => {
+            for line in content.lines() {
+                if let Ok(pid) = line.trim().parse::<u32>() {
+                    if seen.insert(pid) {
+                        out.push(pid);
+                    }
                 }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed reading {}", procs_path.display()));
+        }
     }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                collect_dir_pids_recursive(&p, seen, out)?;
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_dir_pids_recursive(&p, seen, out)?;
+                }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
     }
     Ok(())
 }
@@ -93,19 +274,34 @@ pub fn list_pids(name: &str) -> Result<Vec<u32>> {
     Ok(pids)
 }
 
-/// Recursively lists unique PIDs inside a relative cgroup v2 directory path (e.g. a Snap or Flatpak `.scope`).
+/// Recursively lists unique PIDs inside a validated relative cgroup v2 directory path.
 pub fn list_scope_pids(rel_cgroup: &str) -> Result<Vec<u32>> {
-    let clean = rel_cgroup.trim().trim_start_matches('/');
-    if clean.is_empty() || clean.contains("..") {
-        bail!("invalid relative cgroup path '{rel_cgroup}'");
-    }
-    let dir = Path::new(CGROUP_ROOT).join(clean);
+    let rel = validate_relative_cgroup_path(rel_cgroup)?;
+    let dir = Path::new(CGROUP_ROOT).join(rel);
     if !dir.exists() {
         return Ok(Vec::new());
     }
     let mut seen = HashSet::new();
     let mut pids = Vec::new();
     collect_dir_pids_recursive(&dir, &mut seen, &mut pids)?;
+    Ok(pids)
+}
+
+/// Recursively lists unique PIDs strictly owned by `allowed_uid` inside a validated
+/// relative cgroup v2 directory path scoped to `allowed_uid`.
+pub fn list_scope_pids_for_uid(rel_cgroup: &str, allowed_uid: u32) -> Result<Vec<u32>> {
+    let rel = validate_relative_cgroup_path(rel_cgroup)?;
+    if !cgroup_path_matches_uid_scope(&rel, allowed_uid) {
+        bail!("relative cgroup path '{rel_cgroup}' is outside user-{allowed_uid}.slice");
+    }
+    let dir = Path::new(CGROUP_ROOT).join(rel);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::new();
+    let mut pids = Vec::new();
+    collect_dir_pids_recursive(&dir, &mut seen, &mut pids)?;
+    pids.retain(|&pid| pid_is_strictly_owned_by(pid, allowed_uid).unwrap_or(false));
     Ok(pids)
 }
 
@@ -174,22 +370,13 @@ pub fn load_tracked_procs(path: &Path) -> TrackedProcStore {
 }
 
 pub fn save_tracked_procs(path: &Path, store: &TrackedProcStore) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed creating {}", parent.display()))?;
-    }
     let json =
         serde_json::to_string_pretty(store).context("failed serializing tracked process store")?;
-    let tmp = path.with_file_name(format!(".tracked-procs.tmp.{}", std::process::id()));
-    fs::write(&tmp, json).with_context(|| format!("failed writing {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed setting 0600 permissions on {}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("failed renaming {} to {}", tmp.display(), path.display()))?;
-    Ok(())
+    write_private_atomic(path, json.as_bytes(), None)
 }
 
-/// Captures `(pid, start_ticks)` for every strictly `allowed_uid`-owned process in `cgroup`.
+/// Captures `(pid, start_ticks)` for every strictly `allowed_uid`-owned process in `cgroup`,
+/// pinning each PID with `pidfd_open` where supported.
 pub fn snapshot_cgroup_tracked_procs(cgroup: &str, allowed_uid: u32) -> Vec<TrackedProc> {
     let Ok(pids) = list_pids(cgroup) else {
         return Vec::new();
@@ -197,13 +384,15 @@ pub fn snapshot_cgroup_tracked_procs(cgroup: &str, allowed_uid: u32) -> Vec<Trac
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for pid in pids {
-        if !pid_is_strictly_owned_by(pid, allowed_uid).unwrap_or(false) {
-            continue;
-        }
-        if let Ok(start_ticks) = pid_start_ticks(pid) {
-            let entry = TrackedProc { pid, start_ticks };
-            if seen.insert(entry.clone()) {
-                out.push(entry);
+        if let Some(vp) = verify_live_proc(pid, allowed_uid, None) {
+            if vp.is_still_alive() {
+                let entry = TrackedProc {
+                    pid,
+                    start_ticks: vp.start_ticks,
+                };
+                if seen.insert(entry.clone()) {
+                    out.push(entry);
+                }
             }
         }
     }
@@ -220,18 +409,18 @@ pub fn filter_surviving_tracked_procs(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for tp in tracked {
-        if !pid_is_strictly_owned_by(tp.pid, allowed_uid).unwrap_or(false) {
-            continue;
-        }
-        if pid_start_ticks(tp.pid).ok() == Some(tp.start_ticks) && seen.insert(tp.clone()) {
-            out.push(tp.clone());
+        if let Some(vp) = verify_live_proc(tp.pid, allowed_uid, Some(tp.start_ticks)) {
+            if vp.is_still_alive() && seen.insert(tp.clone()) {
+                out.push(tp.clone());
+            }
         }
     }
     out
 }
 
 /// Re-attaches surviving remembered processes (and their live child trees) into `cgroup`,
-/// returning `(newly_reattached_count, surviving_entries)`.
+/// deduplicating overlapping subtrees and verifying PID identity via `pidfd_open` + single
+/// `/proc` reads. Returns `(newly_reattached_count, surviving_entries)`.
 pub fn reattach_tracked_procs(
     cgroup: &str,
     allowed_uid: u32,
@@ -242,36 +431,66 @@ pub fn reattach_tracked_procs(
     let mut surviving = Vec::new();
     let mut reattached = 0usize;
 
-    let mut push_surviving = |pid: u32| {
-        if let Ok(start_ticks) = pid_start_ticks(pid) {
-            let entry = TrackedProc { pid, start_ticks };
-            if surviving_seen.insert(entry.clone()) {
-                surviving.push(entry);
-            }
-        }
-    };
-
     for &pid in &already_in {
-        if pid_is_strictly_owned_by(pid, allowed_uid).unwrap_or(false) {
-            push_surviving(pid);
+        if let Some(vp) = verify_live_proc(pid, allowed_uid, None) {
+            if vp.is_still_alive() {
+                let entry = TrackedProc {
+                    pid,
+                    start_ticks: vp.start_ticks,
+                };
+                if surviving_seen.insert(entry.clone()) {
+                    surviving.push(entry);
+                }
+            }
         }
     }
 
+    let mut walked_pids = HashSet::new();
+    let mut tgid_seen = HashSet::new();
+    let mut cached_ppid_children: Option<HashMap<u32, Vec<u32>>> = None;
+
     for root in filter_surviving_tracked_procs(tracked, allowed_uid) {
-        let mut tree_seen = HashSet::new();
-        for p in collect_process_tree(root.pid) {
-            let tgid = pid_tgid(p).unwrap_or(p);
-            if !tree_seen.insert(tgid) {
+        let mut tree = Vec::new();
+        collect_process_tree_into(
+            root.pid,
+            &mut walked_pids,
+            &mut tree,
+            &mut cached_ppid_children,
+        );
+        for p in tree {
+            let Some(vp) = verify_live_proc(p, allowed_uid, None) else {
+                continue;
+            };
+            let tgid = vp.tgid;
+            if !tgid_seen.insert(tgid) {
                 continue;
             }
-            if !pid_is_strictly_owned_by(tgid, allowed_uid).unwrap_or(false) {
+            if already_in.contains(&tgid) {
+                if vp.is_still_alive() {
+                    let entry = TrackedProc {
+                        pid: tgid,
+                        start_ticks: vp.start_ticks,
+                    };
+                    if surviving_seen.insert(entry.clone()) {
+                        surviving.push(entry);
+                    }
+                }
                 continue;
             }
-            if already_in.contains(&tgid) || add_pid(cgroup, tgid).is_ok() {
+            if !vp.is_still_alive() {
+                continue;
+            }
+            if add_pid(cgroup, tgid).is_ok() && vp.is_still_alive() {
                 if already_in.insert(tgid) {
                     reattached += 1;
                 }
-                push_surviving(tgid);
+                let entry = TrackedProc {
+                    pid: tgid,
+                    start_ticks: vp.start_ticks,
+                };
+                if surviving_seen.insert(entry.clone()) {
+                    surviving.push(entry);
+                }
             }
         }
     }
@@ -280,31 +499,8 @@ pub fn reattach_tracked_procs(
 }
 
 pub fn pid_uids(pid: u32) -> Result<PidUids> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status"))
-        .with_context(|| format!("process {pid} not found or unreadable"))?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            let mut cols = rest.split_whitespace();
-            if let (Some(r), Some(e), Some(s), Some(f)) =
-                (cols.next(), cols.next(), cols.next(), cols.next())
-            {
-                if let (Ok(ruid), Ok(euid), Ok(suid), Ok(fsuid)) = (
-                    r.parse::<u32>(),
-                    e.parse::<u32>(),
-                    s.parse::<u32>(),
-                    f.parse::<u32>(),
-                ) {
-                    return Ok(PidUids {
-                        ruid,
-                        euid,
-                        suid,
-                        fsuid,
-                    });
-                }
-            }
-        }
-    }
-    bail!("could not determine UIDs of PID {pid}");
+    let (_, uids) = read_proc_status_pair(pid)?;
+    Ok(uids)
 }
 
 pub fn pid_owner_uid(pid: u32) -> Result<u32> {
@@ -313,22 +509,13 @@ pub fn pid_owner_uid(pid: u32) -> Result<u32> {
 
 /// Returns true only when RUID, EUID, SUID, and FSUID all equal `uid` (rejects setuid-root processes).
 pub fn pid_is_strictly_owned_by(pid: u32, uid: u32) -> Result<bool> {
-    let u = pid_uids(pid)?;
-    Ok(u.ruid == uid && u.euid == uid && u.suid == uid && u.fsuid == uid)
+    Ok(pid_uids(pid)?.is_strictly_owned_by(uid))
 }
 
 /// Returns the thread-group leader PID (`Tgid`) for `pid` from `/proc/<pid>/status`.
 pub fn pid_tgid(pid: u32) -> Result<u32> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status"))
-        .with_context(|| format!("process {pid} not found or unreadable"))?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Tgid:") {
-            if let Ok(tgid) = rest.trim().parse::<u32>() {
-                return Ok(tgid);
-            }
-        }
-    }
-    bail!("could not determine Tgid of PID {pid}");
+    let (tgid, _) = read_proc_status_pair(pid)?;
+    Ok(tgid)
 }
 
 /// Reads `/proc/<pid>/cgroup` and returns the relative cgroup v2 path (without leading `/`).
@@ -344,12 +531,26 @@ pub fn pid_cgroup_path(pid: u32) -> Option<String> {
 }
 
 /// Collects `root_pid` and all descendant PIDs via `/proc/<pid>/task/*/children`,
-/// falling back to scanning `/proc/*/stat` PPID if `children` is unavailable.
+/// falling back to an `O(total_pids)` `/proc/*/stat` PPID adjacency map if `children` is unavailable.
 pub fn collect_process_tree(root_pid: u32) -> Vec<u32> {
     let mut visited = HashSet::new();
     let mut order = Vec::new();
+    let mut cached_map = None;
+    collect_process_tree_into(root_pid, &mut visited, &mut order, &mut cached_map);
+    order
+}
+
+fn collect_process_tree_into(
+    root_pid: u32,
+    visited: &mut HashSet<u32>,
+    order: &mut Vec<u32>,
+    cached_ppid_map: &mut Option<HashMap<u32, Vec<u32>>>,
+) {
+    if !visited.insert(root_pid) {
+        return;
+    }
+    let start_idx = order.len();
     let mut queue = VecDeque::new();
-    visited.insert(root_pid);
     queue.push_back(root_pid);
 
     let mut used_fallback = false;
@@ -371,20 +572,20 @@ pub fn collect_process_tree(root_pid: u32) -> Vec<u32> {
     }
 
     if used_fallback {
-        let ppid_map = scan_proc_ppids();
-        let mut idx = 0;
+        let children_map = cached_ppid_map.get_or_insert_with(scan_proc_ppid_children);
+        let mut idx = start_idx;
         while idx < order.len() {
             let parent = order[idx];
-            for &(child, ppid) in &ppid_map {
-                if ppid == parent && visited.insert(child) {
-                    order.push(child);
+            if let Some(children) = children_map.get(&parent) {
+                for &child in children {
+                    if visited.insert(child) {
+                        order.push(child);
+                    }
                 }
             }
             idx += 1;
         }
     }
-
-    order
 }
 
 enum ChildrenRead {
@@ -423,10 +624,10 @@ fn read_direct_children_procfs(pid: u32) -> ChildrenRead {
     }
 }
 
-fn scan_proc_ppids() -> Vec<(u32, u32)> {
-    let mut pairs = Vec::new();
+fn scan_proc_ppid_children() -> HashMap<u32, Vec<u32>> {
+    let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
     let Ok(entries) = fs::read_dir("/proc") else {
-        return pairs;
+        return map;
     };
     for entry in entries.flatten() {
         let fname = entry.file_name();
@@ -443,28 +644,27 @@ fn scan_proc_ppids() -> Vec<(u32, u32)> {
                 let _state = fields.next();
                 if let Some(ppid_str) = fields.next() {
                     if let Ok(ppid) = ppid_str.parse::<u32>() {
-                        pairs.push((pid, ppid));
+                        map.entry(ppid).or_default().push(pid);
                     }
                 }
             }
         }
     }
-    pairs
+    map
 }
 
 /// Checks whether `dir` is a valid cgroup v2 leaf (or root) destination for detaching processes.
-/// Rejects non-root domain parents with active `cgroup.subtree_control` (kernel `EBUSY`),
-/// `threaded`/`domain invalid` cgroups (`EOPNOTSUPP`), frozen cgroups, the VPN cgroup itself,
-/// and `rusty-vpnclient-tray.service` (which can be stopped during tray restarts/upgrades).
 pub fn is_valid_detach_dir(dir: &Path, exclude_vpn_cgroup: Option<&str>) -> bool {
     is_valid_detach_dir_under(Path::new(CGROUP_ROOT), dir, exclude_vpn_cgroup)
 }
 
 fn is_valid_detach_dir_under(root: &Path, dir: &Path, exclude_vpn_cgroup: Option<&str>) -> bool {
     if let Some(vpn) = exclude_vpn_cgroup.map(str::trim).filter(|s| !s.is_empty()) {
-        let vpn_dir = root.join(vpn.trim_start_matches('/'));
-        if dir == vpn_dir || dir.starts_with(&vpn_dir) {
-            return false;
+        if let Ok(rel_vpn) = validate_relative_cgroup_path(vpn) {
+            let vpn_dir = root.join(rel_vpn);
+            if dir == vpn_dir || dir.starts_with(&vpn_dir) {
+                return false;
+            }
         }
     }
     if dir.file_name().and_then(|s| s.to_str()) == Some("rusty-vpnclient-tray.service") {
@@ -474,7 +674,6 @@ fn is_valid_detach_dir_under(root: &Path, dir: &Path, exclude_vpn_cgroup: Option
         return false;
     }
     if dir == root {
-        // Root cgroup is exempt from cgroup v2's no-internal-processes constraint.
         return true;
     }
     if let Ok(ctrl) = fs::read_to_string(dir.join("cgroup.subtree_control")) {
@@ -496,8 +695,22 @@ fn is_valid_detach_dir_under(root: &Path, dir: &Path, exclude_vpn_cgroup: Option
     true
 }
 
-/// Returns ordered candidate `cgroup.procs` destinations for detaching PIDs out of the VPN cgroup,
-/// guaranteed to end with the root cgroup (`/sys/fs/cgroup/cgroup.procs`).
+fn session_scope_id(path: &Path) -> u64 {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.strip_prefix("session-"))
+        .and_then(|s| s.strip_suffix(".scope"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Returns ordered candidate `cgroup.procs` destinations for detaching PIDs out of the VPN cgroup:
+/// 1. `preferred_rel` (if valid and scoped to `fallback_uid`)
+/// 2. `user@{fallback_uid}.service/init.scope` (avoids SIGKILL on unrelated session logout)
+/// 3. Active `session-*.scope` (newest numeric ID first)
+/// 4. Empty `session-*.scope` (newest numeric ID first)
+/// 5. Root cgroup (`/sys/fs/cgroup/cgroup.procs`) as last resort so detached PIDs aren't stranded
 pub fn resolve_detach_candidates(
     preferred_rel: Option<&str>,
     exclude_vpn_cgroup: Option<&str>,
@@ -524,12 +737,13 @@ fn resolve_detach_candidates_under(
         }
     };
 
-    if let Some(rel) = preferred_rel {
-        let clean = rel.trim().trim_start_matches('/');
-        if !clean.is_empty() && !clean.contains("..") {
-            let dir = root.join(clean);
-            if is_valid_detach_dir_under(root, &dir, exclude_vpn_cgroup) {
-                push_unique(dir.join("cgroup.procs"));
+    if let Some(rel_raw) = preferred_rel {
+        if let Ok(rel) = validate_relative_cgroup_path(rel_raw) {
+            if cgroup_path_matches_uid_scope(&rel, fallback_uid) {
+                let dir = root.join(rel);
+                if is_valid_detach_dir_under(root, &dir, exclude_vpn_cgroup) {
+                    push_unique(dir.join("cgroup.procs"));
+                }
             }
         }
     }
@@ -537,6 +751,14 @@ fn resolve_detach_candidates_under(
     let user_slice_dir = root
         .join("user.slice")
         .join(format!("user-{fallback_uid}.slice"));
+    // Prefer the persistent user manager scope over an arbitrary unrelated login session.
+    let init_scope = user_slice_dir
+        .join(format!("user@{fallback_uid}.service"))
+        .join("init.scope");
+    if is_valid_detach_dir_under(root, &init_scope, exclude_vpn_cgroup) {
+        push_unique(init_scope.join("cgroup.procs"));
+    }
+
     if let Ok(entries) = fs::read_dir(&user_slice_dir) {
         let mut active_sessions = Vec::new();
         let mut empty_sessions = Vec::new();
@@ -562,18 +784,11 @@ fn resolve_detach_candidates_under(
                 empty_sessions.push(procs);
             }
         }
-        active_sessions.sort();
-        empty_sessions.sort();
+        active_sessions.sort_by(|a, b| session_scope_id(b).cmp(&session_scope_id(a)).then(a.cmp(b)));
+        empty_sessions.sort_by(|a, b| session_scope_id(b).cmp(&session_scope_id(a)).then(a.cmp(b)));
         for p in active_sessions.into_iter().chain(empty_sessions) {
             push_unique(p);
         }
-    }
-
-    let init_scope = user_slice_dir
-        .join(format!("user@{fallback_uid}.service"))
-        .join("init.scope");
-    if is_valid_detach_dir_under(root, &init_scope, exclude_vpn_cgroup) {
-        push_unique(init_scope.join("cgroup.procs"));
     }
 
     push_unique(root.join("cgroup.procs"));
@@ -609,7 +824,6 @@ pub fn detach_pids_from(
                     break;
                 }
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
-                    // Process exited before migration.
                     handled = true;
                     break;
                 }
@@ -637,7 +851,12 @@ pub fn detach_pids(pids: &[u32], preferred_rel: Option<&str>, fallback_uid: u32)
 }
 
 fn remove_cgroup_subdirs_post_order(dir: &Path) -> std::io::Result<()> {
-    for entry in fs::read_dir(dir)?.flatten() {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
             remove_cgroup_subdirs_post_order(&p)?;
@@ -703,6 +922,25 @@ mod tests {
         assert_eq!(pid_owner_uid(me).unwrap(), my_uid);
         assert!(pid_is_strictly_owned_by(me, my_uid).unwrap());
         assert_eq!(pid_tgid(me).unwrap(), me);
+
+        let vp = verify_live_proc(me, my_uid, None).unwrap();
+        assert_eq!(vp.tgid, me);
+        assert!(vp.is_still_alive());
+    }
+
+    #[test]
+    fn test_validate_relative_cgroup_path_and_uid_scope() {
+        assert!(validate_relative_cgroup_path("user.slice/user-1000.slice/app.scope").is_ok());
+        assert!(validate_relative_cgroup_path("/user.slice/user-1000.slice/app.scope").is_ok());
+        assert!(validate_relative_cgroup_path("foo/../bar").is_err());
+        assert!(validate_relative_cgroup_path("./app.scope").is_err());
+        assert!(validate_relative_cgroup_path("").is_err());
+        assert!(validate_relative_cgroup_path("bad\0path").is_err());
+
+        let other = Path::new("user.slice/user-2000.slice/session-1.scope");
+        let own = Path::new("user.slice/user-1000.slice/session-1.scope");
+        assert!(!cgroup_path_matches_uid_scope(other, 1000));
+        assert!(cgroup_path_matches_uid_scope(own, 1000));
     }
 
     #[test]
@@ -716,12 +954,10 @@ mod tests {
         fs::write(root.join("cgroup.procs"), "").unwrap();
         fs::write(root.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
 
-        // VPN cgroup (must be excluded)
         let vpn = root.join("rusty-vpnclient");
         fs::create_dir_all(&vpn).unwrap();
         fs::write(vpn.join("cgroup.procs"), "1234\n").unwrap();
 
-        // Non-leaf user slice (subtree_control non-empty -> must be skipped!)
         let user_slice = root.join("user.slice/user-1000.slice");
         fs::create_dir_all(&user_slice).unwrap();
         fs::write(user_slice.join("cgroup.procs"), "").unwrap();
@@ -731,19 +967,20 @@ mod tests {
         )
         .unwrap();
 
-        // Tray service unit (must be excluded)
+        let other_sess = root.join("user.slice/user-2000.slice/session-9.scope");
+        fs::create_dir_all(&other_sess).unwrap();
+        fs::write(other_sess.join("cgroup.procs"), "").unwrap();
+
         let tray = user_slice.join("user@1000.service/app.slice/rusty-vpnclient-tray.service");
         fs::create_dir_all(&tray).unwrap();
         fs::write(tray.join("cgroup.procs"), "555\n").unwrap();
         fs::write(tray.join("cgroup.subtree_control"), "").unwrap();
 
-        // Threaded cgroup (must be rejected)
         let threaded = user_slice.join("threaded.scope");
         fs::create_dir_all(&threaded).unwrap();
         fs::write(threaded.join("cgroup.procs"), "").unwrap();
         fs::write(threaded.join("cgroup.type"), "threaded\n").unwrap();
 
-        // Valid empty session-1.scope and active session-3.scope
         let sess1 = user_slice.join("session-1.scope");
         fs::create_dir_all(&sess1).unwrap();
         fs::write(sess1.join("cgroup.procs"), "").unwrap();
@@ -754,7 +991,6 @@ mod tests {
         fs::write(sess3.join("cgroup.procs"), "999\n").unwrap();
         fs::write(sess3.join("cgroup.subtree_control"), "").unwrap();
 
-        // Preferred non-leaf `user-1000.slice` -> skipped, active session-3 picked first, then session-1, then root!
         let cands = resolve_detach_candidates_under(
             &root,
             Some("user.slice/user-1000.slice"),
@@ -770,26 +1006,43 @@ mod tests {
             ]
         );
 
-        // Preferred `rusty-vpnclient-tray.service` -> also skipped!
+        // Preferred path from another UID slice must be ignored.
+        let cross_uid = resolve_detach_candidates_under(
+            &root,
+            Some("user.slice/user-2000.slice/session-9.scope"),
+            Some("rusty-vpnclient"),
+            1000,
+        );
+        assert!(!cross_uid.contains(&other_sess.join("cgroup.procs")));
+
+        // When user@1000.service/init.scope exists, it is preferred ahead of unrelated session scopes.
+        let init_scope = user_slice.join("user@1000.service/init.scope");
+        fs::create_dir_all(&init_scope).unwrap();
+        fs::write(init_scope.join("cgroup.procs"), "101\n").unwrap();
+        let with_init = resolve_detach_candidates_under(
+            &root,
+            None,
+            Some("rusty-vpnclient"),
+            1000,
+        );
+        assert_eq!(with_init[0], init_scope.join("cgroup.procs"));
+
         assert!(!is_valid_detach_dir_under(
             &root,
             &tray,
             Some("rusty-vpnclient")
         ));
-        // Preferred `rusty-vpnclient` -> skipped!
         assert!(!is_valid_detach_dir_under(
             &root,
             &vpn,
             Some("rusty-vpnclient")
         ));
-        // Threaded -> skipped!
         assert!(!is_valid_detach_dir_under(
             &root,
             &threaded,
             Some("rusty-vpnclient")
         ));
 
-        // Recursive PID collection across subdirs
         let vpn_sub = vpn.join("sub");
         fs::create_dir_all(&vpn_sub).unwrap();
         fs::write(vpn_sub.join("cgroup.procs"), "1234\n5678\n").unwrap();
