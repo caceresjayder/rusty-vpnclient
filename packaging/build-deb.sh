@@ -11,12 +11,25 @@ VERSION="$2"
 DEB_ARCH="$3"
 OUT_DIR="$4"
 
-if [ ! -f "$BIN_PATH" ]; then
-    printf '%s\n' "ERROR: binary not found at $BIN_PATH" >&2
+if [ ! -f "$BIN_PATH" ] || [ -L "$BIN_PATH" ]; then
+    printf '%s\n' "ERROR: binary not found or is a symlink at $BIN_PATH" >&2
     exit 1
 fi
 
-for cmd in dpkg-deb install du awk; do
+if [ "${#VERSION}" -gt 64 ] || ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([~+-][0-9A-Za-z.+~-]+)?$'; then
+    printf '%s\n' "ERROR: invalid Debian package version '$VERSION'" >&2
+    exit 1
+fi
+
+case "$DEB_ARCH" in
+    amd64|arm64) ;;
+    *)
+        printf '%s\n' "ERROR: unsupported Debian architecture '$DEB_ARCH' (expected amd64 or arm64)" >&2
+        exit 1
+        ;;
+esac
+
+for cmd in dpkg-deb install du awk grep; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         printf '%s\n' "ERROR: required command '$cmd' not found" >&2
         exit 1
@@ -91,6 +104,8 @@ cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -eu
 
+UNIT_PATH="/etc/systemd/system/rusty-vpnclient.service"
+
 if [ "${1:-}" = "configure" ]; then
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
@@ -98,15 +113,25 @@ if [ "${1:-}" = "configure" ]; then
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
     fi
-    TARGET_USER="${SUDO_USER:-${PKEXEC_UID:-}}"
-    if [ -d /run/systemd/system ] && [ -n "$TARGET_USER" ]; then
-        /usr/bin/rusty-vpnclient install-daemon \
-            --binary /usr/bin/rusty-vpnclient \
-            --no-copy-binary \
-            --user "$TARGET_USER" || true
-    elif [ -d /run/systemd/system ] && [ -f /etc/systemd/system/rusty-vpnclient.service ] && command -v systemctl >/dev/null 2>&1; then
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl try-restart rusty-vpnclient.service >/dev/null 2>&1 || true
+
+    if [ "${RUSTY_VPNCLIENT_UPDATED_BY_UPDATER:-0}" = "1" ] && [ -f "$UNIT_PATH" ]; then
+        exit 0
+    fi
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        if [ -f "$UNIT_PATH" ]; then
+            # Preserve existing daemon unit's --allowed-uid/--allowed-gid configuration on upgrade.
+            systemctl daemon-reload || true
+            systemctl try-restart rusty-vpnclient.service || true
+        else
+            TARGET_USER="${SUDO_USER:-${PKEXEC_UID:-}}"
+            if [ -n "$TARGET_USER" ]; then
+                /usr/bin/rusty-vpnclient install-daemon \
+                    --binary /usr/bin/rusty-vpnclient \
+                    --no-copy-binary \
+                    --user "$TARGET_USER"
+            fi
+        fi
     fi
 fi
 EOF
@@ -117,18 +142,40 @@ cat > "$STAGE/DEBIAN/prerm" <<'EOF'
 set -eu
 
 case "${1:-}" in
-    remove|purge)
+    remove)
         if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-            systemctl stop rusty-vpnclient.service >/dev/null 2>&1 || true
-            systemctl disable rusty-vpnclient.service >/dev/null 2>&1 || true
-            rm -f /etc/systemd/system/rusty-vpnclient.service
-            rm -f /etc/polkit-1/rules.d/50-rusty-vpnclient.rules
-            systemctl daemon-reload >/dev/null 2>&1 || true
+            if systemctl is-active --quiet rusty-vpnclient.service; then
+                systemctl stop rusty-vpnclient.service
+            fi
+            if systemctl is-enabled --quiet rusty-vpnclient.service; then
+                systemctl disable rusty-vpnclient.service
+            fi
         fi
         ;;
 esac
 EOF
 chmod 0755 "$STAGE/DEBIAN/prerm"
+
+cat > "$STAGE/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    remove)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    purge)
+        rm -f /etc/systemd/system/rusty-vpnclient.service
+        rm -f /etc/polkit-1/rules.d/50-rusty-vpnclient.rules
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+esac
+EOF
+chmod 0755 "$STAGE/DEBIAN/postrm"
 
 mkdir -p "$OUT_DIR"
 find "$STAGE" -type d -exec chmod 0755 {} +

@@ -2,27 +2,31 @@ pub mod framing;
 pub mod xml;
 
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::watch;
 use tokio_rustls::client::TlsStream;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::config::validate_http_header_value;
 use crate::ipc::DaemonMetrics;
 use crate::net::tun::TunDevice;
-use crate::providers::f5::framing::F5FramingMode;
+use crate::providers::f5::framing::{F5BufferedReader, F5FramingMode};
 use crate::providers::http_util::{
     build_cookie_header, merge_cookies, percent_encode_form, read_http_upgrade_headers,
-    send_http_logout_request, send_http_request, HttpEndpoint,
+    send_http_logout_request, send_http_request, send_http_upgrade_request, HttpEndpoint,
 };
-use crate::providers::ppp::{PppConfig, PppEngine, PppOutcome};
-use crate::providers::tls::{self, connect_tunnel_tls_addr_marked, TlsVerifyMode};
-use crate::providers::{wait_disconnect, AbortOnDrop, AuthChallenge, ConnectContext, TunnelConfig};
+use crate::providers::ppp::{negotiate_ppp, PppConfig, PppEngine, PppFrameIo, PppOutcome};
+use crate::providers::stream_tunnel::{
+    run_stream_tunnel, FrameAction, PacketIo, RxBuffer, StreamTunnelHandler,
+};
+use crate::providers::tls::{self, TlsVerifyMode};
+use crate::providers::{AuthChallenge, ConnectContext, TunnelConfig};
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) RustyVPNClient/1.0";
 
@@ -37,48 +41,206 @@ pub struct F5Session {
     pub tunnel_config: TunnelConfig,
     pub stream: TlsStream<TcpStream>,
     pub ppp: PppEngine,
+    pub initial_rx: Vec<u8>,
+}
+
+impl Zeroize for F5Session {
+    fn zeroize(&mut self) {
+        self.mrh_session.zeroize();
+        self.initial_rx.zeroize();
+    }
+}
+
+impl Drop for F5Session {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+struct F5PppTransport<R, W> {
+    reader: F5BufferedReader<R>,
+    writer: W,
+    mode: F5FramingMode,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> PppFrameIo for F5PppTransport<R, W> {
+    async fn read_frame<'a>(&'a mut self, buf: &'a mut Vec<u8>) -> Result<()> {
+        self.reader.read_frame(self.mode, buf).await
+    }
+
+    async fn write_frame<'a>(&'a mut self, frame: &'a [u8]) -> Result<()> {
+        framing::write_f5_frame(&mut self.writer, self.mode, frame).await
+    }
+}
+
+struct F5StreamHandler<'a> {
+    ppp: &'a mut PppEngine,
+    framing_mode: F5FramingMode,
+    scratch: Vec<u8>,
+    frame_buf: Vec<u8>,
+}
+
+impl StreamTunnelHandler for F5StreamHandler<'_> {
+    fn label(&self) -> &'static str {
+        "F5"
+    }
+
+    fn encode_tx_ip(&mut self, ip_pkt: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        PppEngine::encode_ip_packet_into(ip_pkt, &mut self.scratch);
+        framing::encode_f5_frame_into(self.framing_mode, &self.scratch, out)?;
+        Ok(true)
+    }
+
+    fn try_decode_rx(
+        &mut self,
+        rx_buf: &mut RxBuffer,
+        rx_pkt: &mut Vec<u8>,
+        ctrl_out: &mut Vec<u8>,
+    ) -> Result<Option<FrameAction>> {
+        let Some(consumed) =
+            framing::try_decode_f5_frame(self.framing_mode, rx_buf.unread(), &mut self.frame_buf)?
+        else {
+            return Ok(None);
+        };
+        rx_buf.consume(consumed);
+
+        // Fast path for IPv4 packets once PPP is Up (no PPP state mutation or Vec alloc).
+        if self.ppp.try_copy_ip_fast(&self.frame_buf, rx_pkt) {
+            return Ok(Some(FrameAction::IpPacket));
+        }
+
+        match self.ppp.handle_frame(&self.frame_buf) {
+            Ok(PppOutcome::IpPacket(pkt)) => {
+                rx_pkt.clear();
+                rx_pkt.extend_from_slice(&pkt);
+                Ok(Some(FrameAction::IpPacket))
+            }
+            Ok(PppOutcome::Send(frames)) | Ok(PppOutcome::Up { frames, .. }) => {
+                for f in frames {
+                    framing::encode_f5_frame_into(self.framing_mode, &f, ctrl_out)?;
+                }
+                Ok(Some(FrameAction::Control))
+            }
+            Ok(PppOutcome::Terminate { frames }) => {
+                for f in frames {
+                    let _ = framing::encode_f5_frame_into(self.framing_mode, &f, ctrl_out);
+                }
+                Ok(Some(FrameAction::Terminate(
+                    "F5 gateway sent PPP Terminate-Request".to_string(),
+                )))
+            }
+            Ok(PppOutcome::None) => Ok(Some(FrameAction::Control)),
+            Err(e) => {
+                warn!("F5 PPP frame error: {e}");
+                Ok(Some(FrameAction::Control))
+            }
+        }
+    }
+
+    fn on_keepalive_tick(&mut self, ctrl_out: &mut Vec<u8>) -> Result<()> {
+        if self.ppp.outstanding_echoes() >= 3 {
+            bail!("F5 LCP keepalive timed out (3 missed replies)");
+        }
+        let echo_frame = self.ppp.build_echo_request();
+        framing::encode_f5_frame_into(self.framing_mode, &echo_frame, ctrl_out)?;
+        Ok(())
+    }
+
+    fn encode_disconnect(&mut self, ctrl_out: &mut Vec<u8>) {
+        let term = self.ppp.build_terminate_request();
+        let _ = framing::encode_f5_frame_into(self.framing_mode, &term, ctrl_out);
+    }
 }
 
 fn extract_mrh_session(cookies: &[(String, String)]) -> Option<String> {
-    cookies
-        .iter()
-        .rev()
-        .find(|(k, v)| k == "MRHSession" && !v.is_empty() && v != "deleted")
-        .map(|(_, v)| v.clone())
+    let (_, val) = cookies.iter().rev().find(|(k, _)| k == "MRHSession")?;
+    let trimmed = val.trim();
+    (!trimmed.is_empty()
+        && trimmed != "\"\""
+        && !trimmed.eq_ignore_ascii_case("null")
+        && !trimmed.eq_ignore_ascii_case("deleted"))
+    .then(|| val.clone())
+}
+
+/// Detects an actual F5 2FA/OTP HTML form input instead of matching arbitrary words like "token"
+/// in page scripts, CSRF hidden fields, or error messages.
+pub fn has_f5_2fa_form(body_lower: &str) -> bool {
+    let mut rest = body_lower;
+    while let Some(idx) = rest.find("<input") {
+        let after = &rest[idx + 6..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..end];
+        let is_hidden = tag.contains("type=\"hidden\"")
+            || tag.contains("type='hidden'")
+            || tag.contains("type=hidden");
+        if !is_hidden
+            && [
+                "name=\"_f5_challenge\"",
+                "name='_f5_challenge'",
+                "name=_f5_challenge",
+                "name=\"token\"",
+                "name='token'",
+                "name=\"otp\"",
+                "name='otp'",
+                "name=\"passcode\"",
+                "name='passcode'",
+            ]
+            .iter()
+            .any(|needle| tag.contains(needle))
+        {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
 }
 
 impl F5Session {
-    pub async fn connect<F, Fut>(ctx: ConnectContext, mut otp_provider: F) -> Result<Self>
+    pub async fn connect<F, Fut>(mut ctx: ConnectContext, mut otp_provider: F) -> Result<Self>
     where
         F: FnMut(AuthChallenge) -> Fut,
         Fut: std::future::Future<Output = Result<String>>,
     {
+        let host = std::mem::take(&mut ctx.host);
+        let host_header = std::mem::take(&mut ctx.host_header);
+        let username = std::mem::take(&mut ctx.username);
+        let password = Zeroizing::new(std::mem::take(&mut ctx.password));
+        let pre_cookie = ctx.pre_cookie.take().map(Zeroizing::new);
+        let port = ctx.port;
+        let mtu = ctx.profile.mtu;
+        let tls_mode = ctx.tls_mode.clone();
+        let bypass_mark = ctx.bypass_mark;
+        let fallback_addr = ctx.fallback_addr;
+        let prefer_fallback_addr = ctx.prefer_fallback_addr;
+
         let resolved_addr = tls::resolve_gateway_with_fallback(
-            &ctx.host,
-            ctx.port,
-            ctx.bypass_mark,
-            ctx.fallback_addr,
-            ctx.prefer_fallback_addr,
+            &host,
+            port,
+            bypass_mark,
+            fallback_addr,
+            prefer_fallback_addr,
         )
         .await?;
-        info!(
-            "Resolved F5 BIG-IP gateway {}:{} -> {resolved_addr}",
-            ctx.host, ctx.port
-        );
+        info!("Resolved F5 BIG-IP gateway {host}:{port} -> {resolved_addr}");
 
         let ep = HttpEndpoint {
-            tls_mode: &ctx.tls_mode,
+            tls_mode: &tls_mode,
             resolved_addr,
-            host: &ctx.host,
-            host_header: &ctx.host_header,
-            bypass_mark: ctx.bypass_mark,
+            host: &host,
+            host_header: &host_header,
+            bypass_mark,
             user_agent: USER_AGENT,
         };
 
-        let mrh_session = if let Some(tok) = ctx.pre_cookie.clone().filter(|s| !s.is_empty()) {
+        let mrh_session: Zeroizing<String> = if let Some(tok) = pre_cookie.filter(|s| !s.is_empty())
+        {
+            validate_http_header_value(&tok, "F5 MRHSession")?;
             tok
         } else {
             let mut jar = Vec::new();
+            let mut pre_auth_mrh: Vec<Zeroizing<String>> = Vec::new();
             if let Ok(pre) = send_http_request(
                 &ep,
                 "GET",
@@ -91,14 +253,18 @@ impl F5Session {
             )
             .await
             {
-                merge_cookies(&mut jar, pre.set_cookies());
+                let pre_cookies = pre.set_cookies();
+                if let Some(m) = extract_mrh_session(&pre_cookies) {
+                    pre_auth_mrh.push(Zeroizing::new(m));
+                }
+                merge_cookies(&mut jar, pre_cookies);
             }
 
-            let login_body = format!(
+            let login_body = Zeroizing::new(format!(
                 "username={}&password={}",
-                percent_encode_form(&ctx.username),
-                percent_encode_form(&ctx.password),
-            );
+                percent_encode_form(&username),
+                percent_encode_form(&password),
+            ));
             let cookie_hdr = build_cookie_header(&jar);
             let resp = send_http_request(
                 &ep,
@@ -116,19 +282,26 @@ impl F5Session {
             if resp.status >= 400 {
                 bail!("F5 /my.policy returned HTTP {}", resp.status);
             }
-            merge_cookies(&mut jar, resp.set_cookies());
+            let step1_cookies = resp.set_cookies();
+            let step1_mrh = extract_mrh_session(&step1_cookies);
+            if let Some(ref m) = step1_mrh {
+                pre_auth_mrh.push(Zeroizing::new(m.clone()));
+            }
+            merge_cookies(&mut jar, step1_cookies);
 
-            let body_str = String::from_utf8_lossy(&resp.body);
-            let mrh = if body_str.to_ascii_lowercase().contains("token")
-                || body_str.to_ascii_lowercase().contains("otp")
-                || body_str.to_ascii_lowercase().contains("challenge")
-            {
-                let code = otp_provider(AuthChallenge {
-                    prompt: "Enter F5 BIG-IP 2FA / OTP code:".to_string(),
-                    tokeninfo: String::new(),
-                })
-                .await?;
-                let otp_body = format!("_F5_challenge={}", percent_encode_form(code.trim()));
+            let body_lower = String::from_utf8_lossy(&resp.body).to_ascii_lowercase();
+            let mrh = if has_f5_2fa_form(&body_lower) {
+                let code = Zeroizing::new(
+                    otp_provider(AuthChallenge {
+                        prompt: "Enter F5 BIG-IP 2FA / OTP code:".to_string(),
+                        tokeninfo: String::new(),
+                    })
+                    .await?,
+                );
+                let otp_body = Zeroizing::new(format!(
+                    "_F5_challenge={}",
+                    percent_encode_form(code.trim())
+                ));
                 let c2 = build_cookie_header(&jar);
                 let r2 = send_http_request(
                     &ep,
@@ -141,16 +314,33 @@ impl F5Session {
                     Duration::from_secs(90),
                 )
                 .await?;
-                merge_cookies(&mut jar, r2.set_cookies());
-                extract_mrh_session(&jar)
+                if r2.status >= 400 {
+                    bail!("F5 2FA /my.policy returned HTTP {}", r2.status);
+                }
+                if r2.status == 200 {
+                    let r2_body_lower = String::from_utf8_lossy(&r2.body).to_ascii_lowercase();
+                    if has_f5_2fa_form(&r2_body_lower) {
+                        bail!("F5 2FA failed: gateway re-presented the 2FA challenge");
+                    }
+                }
+                // Only accept a fresh MRHSession issued by step 2 (reject stale/re-echoed pre-auth cookies).
+                let fresh = extract_mrh_session(&r2.set_cookies());
+                if let Some(ref tok) = fresh {
+                    if pre_auth_mrh.iter().any(|old| old.as_str() == tok.as_str()) {
+                        bail!("F5 2FA failed: gateway re-echoed pre-auth MRHSession cookie");
+                    }
+                }
+                fresh
             } else {
-                extract_mrh_session(&jar)
+                step1_mrh
             };
 
-            mrh.context("F5 login failed: server did not issue MRHSession cookie")?
+            let tok = mrh.context("F5 login failed: server did not issue MRHSession cookie")?;
+            validate_http_header_value(&tok, "F5 MRHSession")?;
+            Zeroizing::new(tok)
         };
 
-        let cookie_hdr = format!("MRHSession={mrh_session}");
+        let cookie_hdr = Zeroizing::new(format!("MRHSession={}", *mrh_session));
         let cfg_resp = send_http_request(
             &ep,
             "GET",
@@ -176,32 +366,15 @@ impl F5Session {
         };
         let framing_param = if f5_xml.hdlc_framing { "yes" } else { "no" };
 
-        let mut stream = connect_tunnel_tls_addr_marked(
-            resolved_addr,
-            &ctx.host,
-            &ctx.tls_mode,
-            ctx.bypass_mark,
-        )
-        .await?;
-
         let myvpn_path = format!(
             "/myvpn?sess={}&hdlc_framing={framing_param}&ipv4=1&ipv6=0&Z=none&hostname=rusty-vpnclient",
             percent_encode_form(&mrh_session)
         );
-        let req = format!(
-            "GET {myvpn_path} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             User-Agent: {USER_AGENT}\r\n\
-             Cookie: MRHSession={mrh_session}\r\n\r\n",
-            ctx.host_header
-        );
-        stream
-            .write_all(req.as_bytes())
+        let mut stream = send_http_upgrade_request(&ep, "GET", &myvpn_path, Some(&cookie_hdr), &[])
             .await
             .context("failed opening F5 /myvpn tunnel")?;
-        stream.flush().await.ok();
 
-        let (status, _hdrs, _) = tokio::time::timeout(
+        let (status, _hdrs, leftover) = tokio::time::timeout(
             Duration::from_secs(15),
             read_http_upgrade_headers(&mut stream),
         )
@@ -213,60 +386,23 @@ impl F5Session {
         }
 
         let mut ppp = PppEngine::new(PppConfig {
-            mru: ctx.profile.mtu,
+            mru: mtu,
             initial_ip: f5_xml.assigned_ip,
             initial_dns1: f5_xml.dns_servers.first().copied(),
             initial_dns2: f5_xml.dns_servers.get(1).copied(),
         });
 
-        for frame in ppp.start() {
-            framing::write_f5_frame(&mut stream, framing_mode, &frame)
-                .await
-                .context("Failed writing initial F5 PPP LCP frame")?;
-        }
-
-        let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let mut retransmit_interval = tokio::time::interval(Duration::from_secs(3));
-        retransmit_interval.tick().await;
-
-        let mut read_buf = Vec::with_capacity(4096);
-        let params = loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(handshake_deadline) => {
-                    bail!("F5 PPP handshake timed out after 30s");
-                }
-                _ = retransmit_interval.tick() => {
-                    for frame in ppp.next_retransmit_frames()? {
-                        framing::write_f5_frame(&mut stream, framing_mode, &frame).await?;
-                    }
-                }
-                res = framing::read_f5_frame(&mut stream, framing_mode, &mut read_buf) => {
-                    res.context("Failed reading F5 PPP frame during negotiation")?;
-                    match ppp.handle_frame(&read_buf)? {
-                        PppOutcome::Send(frames) => {
-                            for frame in frames {
-                                framing::write_f5_frame(&mut stream, framing_mode, &frame).await?;
-                            }
-                            if let Some(p) = ppp.params().cloned() {
-                                break p;
-                            }
-                        }
-                        PppOutcome::Up { frames, params } => {
-                            for frame in frames {
-                                framing::write_f5_frame(&mut stream, framing_mode, &frame).await?;
-                            }
-                            break params;
-                        }
-                        PppOutcome::Terminate { frames } => {
-                            for frame in frames {
-                                let _ = framing::write_f5_frame(&mut stream, framing_mode, &frame).await;
-                            }
-                            bail!("F5 gateway terminated PPP session during negotiation");
-                        }
-                        PppOutcome::IpPacket(_) | PppOutcome::None => {}
-                    }
-                }
-            }
+        let (params, initial_rx) = {
+            let (rx, tx) = tokio::io::split(&mut stream);
+            let mut transport = F5PppTransport {
+                reader: F5BufferedReader::with_initial(rx, leftover),
+                writer: tx,
+                mode: framing_mode,
+            };
+            let params =
+                negotiate_ppp(&mut transport, &mut ppp, "F5", Duration::from_secs(30)).await?;
+            let (_, rem) = transport.reader.into_parts();
+            (params, rem)
         };
 
         let mut dns_servers = Vec::new();
@@ -275,7 +411,7 @@ impl F5Session {
             .into_iter()
             .chain(f5_xml.dns_servers.iter().copied())
         {
-            if !ip.is_unspecified() && !dns_servers.contains(&ip) {
+            if !ip.is_unspecified() && !ip.is_loopback() && !dns_servers.contains(&ip) {
                 dns_servers.push(ip);
             }
         }
@@ -283,7 +419,7 @@ impl F5Session {
         let tunnel_config = TunnelConfig {
             local_ip: params.local_ip,
             peer_ip: params.peer_ip,
-            mtu: params.mtu.min(ctx.profile.mtu),
+            mtu: params.mtu.min(mtu),
             dns_servers,
             dns_domains: f5_xml.dns_suffix.iter().cloned().collect(),
             dns_suffix: f5_xml.dns_suffix,
@@ -292,16 +428,17 @@ impl F5Session {
         };
 
         Ok(Self {
-            host: ctx.host,
-            host_header: ctx.host_header,
+            host,
+            host_header,
             resolved_addr,
-            tls_mode: ctx.tls_mode,
-            bypass_mark: ctx.bypass_mark,
-            mrh_session,
+            tls_mode,
+            bypass_mark,
+            mrh_session: mrh_session.to_string(),
             framing_mode,
             tunnel_config,
             stream,
             ppp,
+            initial_rx,
         })
     }
 
@@ -314,7 +451,7 @@ impl F5Session {
             bypass_mark: self.bypass_mark,
             user_agent: USER_AGENT,
         };
-        let cookie_hdr = format!("MRHSession={}", self.mrh_session);
+        let cookie_hdr = Zeroizing::new(format!("MRHSession={}", self.mrh_session));
         let _ = send_http_logout_request(
             &ep,
             "GET",
@@ -327,217 +464,111 @@ impl F5Session {
         .await;
     }
 
-    pub async fn pump(
-        self,
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pump_io<S, T>(
+        stream: &mut S,
+        ppp: &mut PppEngine,
+        framing_mode: F5FramingMode,
+        tun_mtu: u16,
+        initial_rx: Vec<u8>,
+        tun: Arc<T>,
+        metrics: Arc<DaemonMetrics>,
+        disconnect_rx: &mut watch::Receiver<bool>,
+    ) -> String
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        T: PacketIo,
+    {
+        let mut handler = F5StreamHandler {
+            ppp,
+            framing_mode,
+            scratch: Vec::with_capacity(usize::from(tun_mtu) + 16),
+            frame_buf: Vec::with_capacity(usize::from(tun_mtu) + 32),
+        };
+        run_stream_tunnel(
+            stream,
+            tun,
+            metrics,
+            disconnect_rx,
+            tun_mtu,
+            initial_rx,
+            Duration::from_secs(10),
+            &mut handler,
+        )
+        .await
+    }
+
+    pub async fn pump_session(
+        &mut self,
         tun: Arc<TunDevice>,
         metrics: Arc<DaemonMetrics>,
         disconnect_rx: &mut watch::Receiver<bool>,
     ) -> String {
-        let tls_mode = self.tls_mode.clone();
-        let host = self.host.clone();
-        let resolved_addr = self.resolved_addr;
-        let host_header = self.host_header.clone();
-        let cookie = self.mrh_session.clone();
-        let bypass_mark = self.bypass_mark;
-        let framing_mode = self.framing_mode;
-        let tun_mtu = self.tunnel_config.mtu;
-
-        let (mut tls_rx, mut tls_tx) = tokio::io::split(self.stream);
-        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(1024);
-        let ppp = Arc::new(Mutex::new(self.ppp));
-        let (drop_tx, mut drop_rx) = mpsc::unbounded_channel::<String>();
-
-        let drop_w = drop_tx.clone();
-        let _writer_task = AbortOnDrop(tokio::spawn(async move {
-            let mut ctrl_closed = false;
-            let mut data_closed = false;
-            loop {
-                let frame = tokio::select! {
-                    biased;
-                    c = ctrl_rx.recv(), if !ctrl_closed => match c {
-                        Some(f) => f,
-                        None => { ctrl_closed = true; continue; }
-                    },
-                    d = data_rx.recv(), if !data_closed => match d {
-                        Some(f) => f,
-                        None => { data_closed = true; continue; }
-                    },
-                    else => break,
-                };
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    framing::write_f5_frame(&mut tls_tx, framing_mode, &frame),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        let _ = drop_w.send(format!("F5 tunnel write error: {e}"));
-                        break;
-                    }
-                    Err(_) => {
-                        let _ = drop_w.send("F5 tunnel write timed out after 10s".to_string());
-                        break;
-                    }
-                }
-            }
-        }));
-
-        let tun_w = Arc::clone(&tun);
-        let ppp_r = Arc::clone(&ppp);
-        let ctrl_tx_r = ctrl_tx.clone();
-        let metrics_r = Arc::clone(&metrics);
-        let drop_r = drop_tx.clone();
-        let _reader_task = AbortOnDrop(tokio::spawn(async move {
-            let mut buf = Vec::with_capacity(4096);
-            loop {
-                match framing::read_f5_frame(&mut tls_rx, framing_mode, &mut buf).await {
-                    Ok(()) => {
-                        let outcome = {
-                            let mut guard = ppp_r.lock().await;
-                            guard.handle_frame(&buf)
-                        };
-                        match outcome {
-                            Ok(PppOutcome::IpPacket(pkt)) => {
-                                if pkt.first().map(|b| b >> 4) == Some(4) {
-                                    if let Err(e) = tun_w.write_packet(&pkt).await {
-                                        warn!("TUN write failed: {e}");
-                                    } else {
-                                        metrics_r.rx_packets.fetch_add(1, Ordering::Relaxed);
-                                        metrics_r
-                                            .rx_bytes
-                                            .fetch_add(pkt.len() as u64, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                            Ok(PppOutcome::Send(frames)) | Ok(PppOutcome::Up { frames, .. }) => {
-                                for f in frames {
-                                    if ctrl_tx_r.send(f).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Ok(PppOutcome::Terminate { frames }) => {
-                                for f in frames {
-                                    let _ = ctrl_tx_r.send(f).await;
-                                }
-                                let _ = drop_r
-                                    .send("F5 gateway sent PPP Terminate-Request".to_string());
-                                break;
-                            }
-                            Ok(PppOutcome::None) => {}
-                            Err(e) => {
-                                warn!("F5 PPP frame error: {e}");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = drop_r.send(format!("F5 tunnel closed: {e}"));
-                        break;
-                    }
-                }
-            }
-        }));
-
-        let tun_r = Arc::clone(&tun);
-        let data_tx_tun = data_tx.clone();
-        let metrics_t = Arc::clone(&metrics);
-        let drop_t = drop_tx.clone();
-        let _tun_reader_task = AbortOnDrop(tokio::spawn(async move {
-            let buf_len = usize::from(tun_mtu).saturating_add(128).max(4096);
-            let mut buf = vec![0u8; buf_len];
-            loop {
-                match tun_r.read_packet(&mut buf).await {
-                    Ok(n) if n > 0 => {
-                        if buf[0] >> 4 != 4 {
-                            continue;
-                        }
-                        let frame = PppEngine::encode_ip_packet(&buf[..n]);
-                        metrics_t.tx_packets.fetch_add(1, Ordering::Relaxed);
-                        metrics_t.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        match data_tx_tun.try_send(frame) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        debug!("TUN read ended: {e}");
-                        let _ = drop_t.send(format!("TUN read error: {e}"));
-                        break;
-                    }
-                }
-            }
-        }));
-
-        let ppp_k = Arc::clone(&ppp);
-        let ctrl_tx_k = ctrl_tx.clone();
-        let drop_k = drop_tx.clone();
-        let _keepalive_task = AbortOnDrop(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(10));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let (missed, echo_frame) = {
-                    let mut guard = ppp_k.lock().await;
-                    let missed = guard.outstanding_echoes();
-                    let frame = guard.build_echo_request();
-                    (missed, frame)
-                };
-                if missed >= 3 {
-                    let _ =
-                        drop_k.send("F5 LCP keepalive timed out (3 missed replies)".to_string());
-                    break;
-                }
-                match ctrl_tx_k.try_send(echo_frame) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        let _ = drop_k.send("F5 keepalive control queue saturated".to_string());
-                        break;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
-                }
-            }
-        }));
-
-        let reason = tokio::select! {
-            _ = wait_disconnect(disconnect_rx) => {
-                let term = ppp.lock().await.build_terminate_request();
-                let _ = tokio::time::timeout(Duration::from_millis(300), ctrl_tx.send(term)).await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let ep = HttpEndpoint {
-                    tls_mode: &tls_mode,
-                    resolved_addr,
-                    host: &host,
-                    host_header: &host_header,
-                    bypass_mark,
-                    user_agent: USER_AGENT,
-                };
-                let cookie_hdr = format!("MRHSession={cookie}");
-                let _ = send_http_logout_request(
-                    &ep,
-                    "GET",
-                    "/vdesk/hangup.php3",
-                    Some(&cookie_hdr),
-                    None,
-                    &[],
-                    None,
-                )
-                .await;
-                "disconnected by user".to_string()
-            }
-            msg = drop_rx.recv() => {
-                msg.unwrap_or_else(|| "tunnel stream ended".to_string())
-            }
-        };
-
-        drop(ctrl_tx);
-        drop(data_tx);
-        if reason != "disconnected by user" {
-            warn!("F5 BIG-IP VPN session interrupted: {reason}");
+        let initial_rx = std::mem::take(&mut self.initial_rx);
+        let reason = Self::pump_io(
+            &mut self.stream,
+            &mut self.ppp,
+            self.framing_mode,
+            self.tunnel_config.mtu,
+            initial_rx,
+            tun,
+            metrics,
+            disconnect_rx,
+        )
+        .await;
+        if reason == "disconnected by user" {
+            self.logout().await;
         }
         reason
+    }
+
+    pub async fn pump(
+        mut self,
+        tun: Arc<TunDevice>,
+        metrics: Arc<DaemonMetrics>,
+        disconnect_rx: &mut watch::Receiver<bool>,
+    ) -> String {
+        self.pump_session(tun, metrics, disconnect_rx).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_has_f5_2fa_form_avoids_false_positives() {
+        assert!(!has_f5_2fa_form(
+            "<p>invalid csrf token</p><input type=\"hidden\" name=\"token\" value=\"abc\">"
+        ));
+        assert!(!has_f5_2fa_form("<div>otp challenge help page</div>"));
+        assert!(has_f5_2fa_form(
+            "<form><input type=\"text\" name=\"_f5_challenge\"></form>"
+        ));
+        assert!(has_f5_2fa_form(
+            "<form><input type=\"password\" name='otp'></form>"
+        ));
+    }
+
+    #[test]
+    fn test_extract_mrh_session_rejects_deleted_null_empty_after_valid() {
+        let cookies = vec![
+            ("MRHSession".into(), "deleted".into()),
+            ("OTHER".into(), "x".into()),
+            ("MRHSession".into(), "fresh-tok".into()),
+        ];
+        assert_eq!(extract_mrh_session(&cookies).as_deref(), Some("fresh-tok"));
+
+        for clearing in ["", "\"\"", "null", "NULL", "deleted", "DELETED"] {
+            let valid_then_cleared = vec![
+                ("MRHSession".into(), "fresh-tok".into()),
+                ("MRHSession".into(), clearing.into()),
+            ];
+            assert_eq!(
+                extract_mrh_session(&valid_then_cleared),
+                None,
+                "expected MRHSession cleared by {clearing:?} to be rejected"
+            );
+        }
     }
 }

@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::providers::{SplitTunnelRoute, TunnelConfig};
+use crate::providers::{clamp_mtu_safe, SplitTunnelRoute, TunnelConfig};
 
 pub const CSTP_MAGIC: [u8; 4] = *b"STF\x01";
 pub const CSTP_HEADER_LEN: usize = 8;
@@ -22,7 +22,7 @@ pub struct CstpFrame {
     pub payload: Vec<u8>,
 }
 
-pub fn encode_cstp_frame(pkt_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
+pub fn encode_cstp_frame_into(pkt_type: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
     if payload.len() > MAX_CSTP_PAYLOAD {
         bail!(
             "CSTP payload too large ({} > {MAX_CSTP_PAYLOAD})",
@@ -30,13 +30,42 @@ pub fn encode_cstp_frame(pkt_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
         );
     }
     let len = payload.len() as u16;
-    let mut out = Vec::with_capacity(CSTP_HEADER_LEN + payload.len());
+    out.reserve(CSTP_HEADER_LEN + payload.len());
     out.extend_from_slice(&CSTP_MAGIC);
     out.extend_from_slice(&len.to_be_bytes());
     out.push(pkt_type);
     out.push(0x00);
     out.extend_from_slice(payload);
+    Ok(())
+}
+
+pub fn encode_cstp_frame(pkt_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(CSTP_HEADER_LEN + payload.len());
+    encode_cstp_frame_into(pkt_type, payload, &mut out)?;
     Ok(out)
+}
+
+/// Decodes one CSTP frame from `raw`, returning `(consumed_bytes, pkt_type)` and copying
+/// the payload into `out_payload`. Returns `Ok(None)` if incomplete.
+pub fn try_decode_cstp_frame(raw: &[u8], out_payload: &mut Vec<u8>) -> Result<Option<(usize, u8)>> {
+    if raw.len() < CSTP_HEADER_LEN {
+        return Ok(None);
+    }
+    if raw[0..4] != CSTP_MAGIC {
+        bail!("invalid CSTP frame magic: {:02x?}", &raw[0..4]);
+    }
+    let len = u16::from_be_bytes([raw[4], raw[5]]) as usize;
+    if len > MAX_CSTP_PAYLOAD {
+        bail!("CSTP frame length {len} exceeds {MAX_CSTP_PAYLOAD}");
+    }
+    let total = CSTP_HEADER_LEN + len;
+    if raw.len() < total {
+        return Ok(None);
+    }
+    let pkt_type = raw[6];
+    out_payload.clear();
+    out_payload.extend_from_slice(&raw[CSTP_HEADER_LEN..total]);
+    Ok(Some((total, pkt_type)))
 }
 
 pub async fn write_cstp_frame<W: AsyncWrite + Unpin>(
@@ -93,7 +122,7 @@ pub fn parse_cstp_connect_headers(
 
     let mtu = find_first("X-CSTP-MTU")
         .and_then(|v| v.trim().parse::<u16>().ok())
-        .map(|m| m.clamp(576, requested_mtu))
+        .map(|m| clamp_mtu_safe(m, requested_mtu))
         .unwrap_or(requested_mtu);
 
     let mut dns_servers = Vec::new();
@@ -101,7 +130,7 @@ pub fn parse_cstp_connect_headers(
         if k.eq_ignore_ascii_case("X-CSTP-DNS") {
             for part in v.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
                 if let Ok(ip) = part.parse::<Ipv4Addr>() {
-                    if !ip.is_unspecified() && !dns_servers.contains(&ip) {
+                    if !ip.is_unspecified() && !ip.is_loopback() && !dns_servers.contains(&ip) {
                         dns_servers.push(ip);
                     }
                 }
@@ -177,7 +206,7 @@ mod tests {
 
         let hdrs = vec![
             ("X-CSTP-Address".into(), "10.50.0.10".into()),
-            ("X-CSTP-DNS".into(), "10.50.0.1".into()),
+            ("X-CSTP-DNS".into(), "10.50.0.1, 127.0.0.1".into()),
             (
                 "X-CSTP-Split-Include".into(),
                 "10.50.0.0/255.255.0.0".into(),
@@ -201,5 +230,11 @@ mod tests {
                 prefix: 16
             }]
         );
+
+        // Safe MTU clamp when requested_mtu < 576
+        let (tc_small, _) =
+            parse_cstp_connect_headers(&hdrs, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 500)
+                .unwrap();
+        assert_eq!(tc_small.mtu, 500);
     }
 }

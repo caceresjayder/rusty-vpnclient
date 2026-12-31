@@ -1,15 +1,17 @@
-use std::net::Ipv4Addr;
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use boringtun::x25519::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{
     parse_host_port, parse_ipv4_interface_addr, validate_base64_key32, validate_ipv4_cidr,
     ProfileConfig, VpnProvider, WireGuardProfileConfig, DEFAULT_WG_MTU,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedWireGuardConf {
     pub private_key: String,
     pub address: String,
@@ -23,10 +25,54 @@ pub struct ParsedWireGuardConf {
     pub persistent_keepalive: Option<u16>,
 }
 
+// Manual redacted Debug + Zeroize (no Drop impl because external callers move `private_key`/`preshared_key`).
+impl fmt::Debug for ParsedWireGuardConf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedWireGuardConf")
+            .field("private_key", &"[REDACTED]")
+            .field("address", &self.address)
+            .field("dns_servers", &self.dns_servers)
+            .field("mtu", &self.mtu)
+            .field("peer_public_key", &self.peer_public_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("endpoint_host", &self.endpoint_host)
+            .field("endpoint_port", &self.endpoint_port)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .finish()
+    }
+}
+
+impl Zeroize for ParsedWireGuardConf {
+    fn zeroize(&mut self) {
+        self.private_key.zeroize();
+        if let Some(ref mut psk) = self.preshared_key {
+            psk.zeroize();
+        }
+    }
+}
+
+fn is_valid_ipv6_cidr(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some((ip_s, prefix_s)) = trimmed.split_once('/') {
+        if ip_s.trim().parse::<Ipv6Addr>().is_ok() {
+            if let Ok(prefix) = prefix_s.trim().parse::<u8>() {
+                return prefix <= 128;
+            }
+        }
+        false
+    } else {
+        trimmed.parse::<Ipv6Addr>().is_ok()
+    }
+}
+
 /// Derives the X25519 public key (Base64) from a Base64-encoded 32-byte WireGuard private key.
 pub fn derive_public_key_b64(private_b64: &str) -> Result<String> {
-    let bytes = validate_base64_key32(private_b64, "WireGuard private key")?;
-    let secret = StaticSecret::from(bytes);
+    let bytes = Zeroizing::new(validate_base64_key32(private_b64, "WireGuard private key")?);
+    let secret = StaticSecret::from(*bytes);
     let public = PublicKey::from(&secret);
     Ok(base64::engine::general_purpose::STANDARD.encode(public.as_bytes()))
 }
@@ -52,6 +98,7 @@ pub fn parse_wireguard_conf(text: &str) -> Result<ParsedWireGuardConf> {
     let mut preshared_key: Option<String> = None;
     let mut endpoint: Option<(String, u16)> = None;
     let mut allowed_ips: Vec<String> = Vec::new();
+    let mut saw_allowed_ips_key = false;
     let mut persistent_keepalive: Option<u16> = None;
 
     for (line_no, raw_line) in text.lines().enumerate() {
@@ -97,7 +144,7 @@ pub fn parse_wireguard_conf(text: &str) -> Result<ParsedWireGuardConf> {
         match section {
             Section::Interface => match key.as_str() {
                 "privatekey" => {
-                    validate_base64_key32(val, "WireGuard PrivateKey")?;
+                    let _tmp = Zeroizing::new(validate_base64_key32(val, "WireGuard PrivateKey")?);
                     private_key = Some(val.to_string());
                 }
                 "address" => {
@@ -110,9 +157,11 @@ pub fn parse_wireguard_conf(text: &str) -> Result<ParsedWireGuardConf> {
                 "dns" => {
                     for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                         if let Ok(ip) = part.parse::<Ipv4Addr>() {
-                            let s = ip.to_string();
-                            if !dns_servers.contains(&s) {
-                                dns_servers.push(s);
+                            if !ip.is_unspecified() && !ip.is_loopback() {
+                                let s = ip.to_string();
+                                if !dns_servers.contains(&s) {
+                                    dns_servers.push(s);
+                                }
                             }
                         }
                     }
@@ -136,7 +185,8 @@ pub fn parse_wireguard_conf(text: &str) -> Result<ParsedWireGuardConf> {
                 }
                 "presharedkey" => {
                     if !val.is_empty() {
-                        validate_base64_key32(val, "WireGuard PresharedKey")?;
+                        let _tmp =
+                            Zeroizing::new(validate_base64_key32(val, "WireGuard PresharedKey")?);
                         preshared_key = Some(val.to_string());
                     }
                 }
@@ -144,12 +194,18 @@ pub fn parse_wireguard_conf(text: &str) -> Result<ParsedWireGuardConf> {
                     endpoint = Some(parse_host_port(val, 51820)?);
                 }
                 "allowedips" => {
+                    saw_allowed_ips_key = true;
                     for part in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                         if let Ok((net, prefix)) = validate_ipv4_cidr(part) {
                             let canonical = format!("{net}/{prefix}");
                             if !allowed_ips.contains(&canonical) {
                                 allowed_ips.push(canonical);
                             }
+                        } else if !is_valid_ipv6_cidr(part) {
+                            bail!(
+                                "invalid AllowedIPs entry '{part}' in WireGuard config (line {})",
+                                line_no + 1
+                            );
                         }
                     }
                 }
@@ -184,6 +240,11 @@ pub fn parse_wireguard_conf(text: &str) -> Result<ParsedWireGuardConf> {
         endpoint.context("WireGuard config missing required [Peer] Endpoint")?;
 
     if allowed_ips.is_empty() {
+        if saw_allowed_ips_key {
+            bail!(
+                "WireGuard config AllowedIPs contains no IPv4 CIDR entries (IPv6-only AllowedIPs are not supported)"
+            );
+        }
         allowed_ips.push("0.0.0.0/0".to_string());
     }
 
@@ -235,7 +296,7 @@ mod tests {
 [Interface]
 PrivateKey = {priv_b64}
 Address = 10.66.12.34/32, fc00:bbbb:bbbb:bb01::1/128
-DNS = 10.64.0.1, 2606:4700:4700::1111, 1.1.1.1
+DNS = 10.64.0.1, 2606:4700:4700::1111, 1.1.1.1, 127.0.0.1
 MTU = 1380
 
 [Peer]
@@ -247,7 +308,12 @@ PersistentKeepalive = 25
 "#
         );
 
-        let parsed = parse_wireguard_conf(&conf).unwrap();
+        let mut parsed = parse_wireguard_conf(&conf).unwrap();
+        let dbg = format!("{parsed:?}");
+        assert!(!dbg.contains(&priv_b64));
+        assert!(!dbg.contains(&psk_b64));
+        assert!(dbg.contains("[REDACTED]"));
+
         assert_eq!(parsed.private_key, priv_b64);
         assert_eq!(parsed.address, "10.66.12.34/32");
         assert_eq!(parsed.dns_servers, vec!["10.64.0.1", "1.1.1.1"]);
@@ -267,10 +333,14 @@ PersistentKeepalive = 25
         assert_eq!(prof.mtu, 1380);
         assert!(prof.wireguard.private_key.is_none());
         assert!(prof.validate().is_ok());
+
+        parsed.zeroize();
+        assert!(parsed.private_key.is_empty());
+        assert_eq!(parsed.preshared_key.as_deref(), Some(""));
     }
 
     #[test]
-    fn test_derive_public_key_and_reject_invalid_conf() {
+    fn test_derive_public_key_and_reject_ipv6_only_allowed_ips() {
         let priv_b64 = base64::engine::general_purpose::STANDARD.encode([11u8; 32]);
         let pub_b64 = derive_public_key_b64(&priv_b64).unwrap();
         assert_eq!(validate_base64_key32(&pub_b64, "pub").unwrap().len(), 32);
@@ -282,5 +352,16 @@ PersistentKeepalive = 25
             "[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {pub_b64}\n"
         );
         assert!(parse_wireguard_conf(&missing_endpoint).is_err());
+
+        let v6_only = format!(
+            "[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {pub_b64}\nAllowedIPs = ::/0, fc00::/7\nEndpoint = 198.51.100.42:51820\n"
+        );
+        let err = parse_wireguard_conf(&v6_only).unwrap_err();
+        assert!(format!("{err:#}").contains("IPv6-only"));
+
+        let bad_allowed = format!(
+            "[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {pub_b64}\nAllowedIPs = not-a-cidr\nEndpoint = 198.51.100.42:51820\n"
+        );
+        assert!(parse_wireguard_conf(&bad_allowed).is_err());
     }
 }

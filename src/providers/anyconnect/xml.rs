@@ -42,6 +42,18 @@ impl ConfigAuthResponse {
     }
 }
 
+/// Validates an XML element tag name or attribute key (ASCII subset of XML Name).
+pub fn is_valid_xml_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b':') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
 pub fn build_init_xml(group: Option<&str>) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -64,7 +76,7 @@ pub fn build_auth_reply_xml(
     inputs: &[(&str, &str)],
     group: Option<&str>,
     opaque_inner: Option<&str>,
-) -> String {
+) -> Result<String> {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <config-auth client=\"vpn\" type=\"auth-reply\" aggregate-auth-version=\"2\">\n\
@@ -82,15 +94,18 @@ pub fn build_auth_reply_xml(
     }
     xml.push_str("  <auth>\n");
     for (k, v) in inputs {
+        if !is_valid_xml_name(k) {
+            bail!("AnyConnect auth-reply contains invalid XML field name '{k}'");
+        }
         xml.push_str(&format!("    <{}>{}</{}>\n", k, xml_escape(v), k));
     }
     xml.push_str("  </auth>\n</config-auth>\n");
-    xml
+    Ok(xml)
 }
 
 pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(false);
 
     let mut out = ConfigAuthResponse::default();
     let mut stack: Vec<String> = Vec::new();
@@ -98,6 +113,8 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
     let mut current_field: Option<FormField> = None;
     let mut opaque_buf = String::new();
     let mut in_opaque = false;
+    let mut text_buf = String::new();
+    let mut capture_first_message = false;
 
     let mut buf = Vec::new();
     loop {
@@ -138,12 +155,21 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
                         value: get("value").unwrap_or_default(),
                     });
                 } else if in_opaque {
+                    if !is_valid_xml_name(&tag) {
+                        bail!("AnyConnect opaque XML contains invalid element name '{tag}'");
+                    }
                     opaque_buf.push('<');
                     opaque_buf.push_str(&tag);
                     for (k, v) in &attrs {
+                        if !is_valid_xml_name(k) {
+                            bail!("AnyConnect opaque XML contains invalid attribute name '{k}'");
+                        }
                         opaque_buf.push_str(&format!(" {k}=\"{}\"", xml_escape(v)));
                     }
                     opaque_buf.push('>');
+                } else {
+                    text_buf.clear();
+                    capture_first_message = tag == "message" && out.message.is_none();
                 }
                 stack.push(tag);
             }
@@ -173,9 +199,15 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
                         value: get("value").unwrap_or_default(),
                     });
                 } else if in_opaque {
+                    if !is_valid_xml_name(&tag) {
+                        bail!("AnyConnect opaque XML contains invalid element name '{tag}'");
+                    }
                     opaque_buf.push('<');
                     opaque_buf.push_str(&tag);
                     for (k, v) in &attrs {
+                        if !is_valid_xml_name(k) {
+                            bail!("AnyConnect opaque XML contains invalid attribute name '{k}'");
+                        }
                         opaque_buf.push_str(&format!(" {k}=\"{}\"", xml_escape(v)));
                     }
                     opaque_buf.push_str("/>");
@@ -184,31 +216,17 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
             Ok(Event::Text(ref e)) => {
                 let text = e.xml10_content().context("invalid XML text")?.to_string();
                 if in_opaque {
-                    opaque_buf.push_str(&xml_escape(text.trim()));
-                } else if let Some(top) = stack.last() {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        match top.as_str() {
-                            "session-token" => out.session_token = Some(trimmed.to_string()),
-                            "message" => {
-                                if out.message.is_none() {
-                                    out.message = Some(trimmed.to_string());
-                                }
-                            }
-                            "error" => out.error = Some(trimmed.to_string()),
-                            "label" if current_field.is_some() => {
-                                if let Some(ref mut f) = current_field {
-                                    f.label = trimmed.to_string();
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    opaque_buf.push_str(&xml_escape(&text));
+                } else {
+                    text_buf.push_str(&text);
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
+                let resolved = decode_xml_general_ref(e);
                 if in_opaque {
-                    opaque_buf.push_str(&xml_escape(&decode_xml_general_ref(e)));
+                    opaque_buf.push_str(&xml_escape(&resolved));
+                } else {
+                    text_buf.push_str(&resolved);
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -219,12 +237,36 @@ pub fn parse_config_auth(xml: &str) -> Result<ConfigAuthResponse> {
                         out.opaque_inner = Some(std::mem::take(&mut opaque_buf));
                     }
                 } else if in_opaque {
+                    if !is_valid_xml_name(&tag) {
+                        bail!("AnyConnect opaque XML contains invalid closing tag '{tag}'");
+                    }
                     opaque_buf.push_str(&format!("</{tag}>"));
-                } else if tag == "form" {
-                    in_form = false;
-                } else if tag == "input" {
-                    if let Some(f) = current_field.take() {
-                        out.fields.push(f);
+                } else {
+                    let trimmed = text_buf.trim();
+                    if !trimmed.is_empty() {
+                        match tag.as_str() {
+                            "session-token" => out.session_token = Some(trimmed.to_string()),
+                            "message" if capture_first_message => {
+                                out.message = Some(trimmed.to_string());
+                            }
+                            "error" => out.error = Some(trimmed.to_string()),
+                            "label" if current_field.is_some() => {
+                                if let Some(ref mut f) = current_field {
+                                    f.label = trimmed.to_string();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    text_buf.clear();
+                    if tag == "message" {
+                        capture_first_message = false;
+                    } else if tag == "form" {
+                        in_form = false;
+                    } else if tag == "input" {
+                        if let Some(f) = current_field.take() {
+                            out.fields.push(f);
+                        }
                     }
                 }
                 stack.pop();
@@ -252,7 +294,7 @@ mod tests {
 <config-auth client="vpn" type="auth-request">
   <opaque is-for="sg"><tunnel-group>Employees</tunnel-group></opaque>
   <auth id="main">
-    <message>Please enter your OTP token code:</message>
+    <message>Enter OTP &amp; PIN:</message>
     <form method="post" action="/+webvpn+/index.html">
       <input type="text" name="answer" label="OTP:"/>
     </form>
@@ -260,16 +302,21 @@ mod tests {
 </config-auth>"#;
         let parsed = parse_config_auth(chal_xml).unwrap();
         assert_eq!(parsed.auth_type, "auth-request");
+        assert_eq!(parsed.message.as_deref(), Some("Enter OTP & PIN:"));
         assert_eq!(parsed.challenge_field_name(), Some("answer"));
         assert!(!parsed.has_username_and_password());
         assert!(parsed.opaque_inner.is_some());
 
         let complete_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <config-auth client="vpn" type="complete">
-  <session-token>tok-abc-123</session-token>
+  <session-token>tok&amp;abc&#x2d;123</session-token>
 </config-auth>"#;
         let comp = parse_config_auth(complete_xml).unwrap();
         assert_eq!(comp.auth_type, "complete");
-        assert_eq!(comp.session_token.as_deref(), Some("tok-abc-123"));
+        assert_eq!(comp.session_token.as_deref(), Some("tok&abc-123"));
+
+        // Reject XML tag injection in field names
+        assert!(build_auth_reply_xml(&[("a><evil", "x")], None, None).is_err());
+        assert!(build_auth_reply_xml(&[("answer", "123")], None, None).is_ok());
     }
 }
