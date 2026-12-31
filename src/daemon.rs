@@ -1,18 +1,24 @@
+use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{watch, Mutex};
 use tracing::{info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{
     bypass_fwmark, canonicalize_mapped_cidrs, invoking_user_identity, normalize_cert_fingerprint,
     parse_host_port, ProfileConfig, VpnProvider,
 };
-use crate::ipc::{bind_control_socket, run_ipc_server, DaemonMetrics, IpcServerContext};
+use crate::ipc::{
+    bind_control_socket, format_mode_label, remove_socket_if_socket, run_ipc_server,
+    DaemonMetrics, IpcServerContext, MAX_IPC_REQUEST_BYTES,
+};
 use crate::net::cgroup::{
     is_valid_detach_dir, load_tracked_procs, pid_cgroup_path, reattach_tracked_procs,
     save_tracked_procs, snapshot_cgroup_tracked_procs, tracked_procs_path_for_socket,
@@ -21,8 +27,15 @@ use crate::net::tun::TunDevice;
 use crate::net::{format_dns_list, NetGuard, NetSetupParams};
 use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
 use crate::providers::{AuthChallenge, ConnectContext, TunnelConfig, VpnSession};
+use crate::secret::SecretString;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+const UI_BRIDGE_OTP_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn redact_opt(val: &Option<String>) -> Option<&'static str> {
+    val.as_ref().map(|_| "[REDACTED]")
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiBridgeInbound {
     Credentials {
@@ -38,6 +51,58 @@ pub enum UiBridgeInbound {
         code: String,
     },
     Cancel,
+}
+
+impl fmt::Debug for UiBridgeInbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Credentials {
+                password,
+                otp,
+                cookie,
+                wg_private_key,
+                wg_preshared_key,
+            } => f
+                .debug_struct("Credentials")
+                .field("password", &redact_opt(password))
+                .field("otp", &redact_opt(otp))
+                .field("cookie", &redact_opt(cookie))
+                .field("wg_private_key", &redact_opt(wg_private_key))
+                .field("wg_preshared_key", &redact_opt(wg_preshared_key))
+                .finish(),
+            Self::Otp { .. } => f.debug_struct("Otp").field("code", &"[REDACTED]").finish(),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
+}
+
+impl Zeroize for UiBridgeInbound {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Credentials {
+                password,
+                otp,
+                cookie,
+                wg_private_key,
+                wg_preshared_key,
+            } => {
+                for s in [password, otp, cookie, wg_private_key, wg_preshared_key]
+                    .into_iter()
+                    .flatten()
+                {
+                    s.zeroize();
+                }
+            }
+            Self::Otp { code } => code.zeroize(),
+            Self::Cancel => {}
+        }
+    }
+}
+
+impl Drop for UiBridgeInbound {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,6 +163,55 @@ pub struct DaemonRunOptions {
     pub ui_bridge: bool,
 }
 
+async fn read_bridge_line_capped<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+    timeout: Option<Duration>,
+) -> Result<Option<Zeroizing<String>>> {
+    let mut raw: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let read_fut = async {
+        loop {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if raw.len() + take > max_bytes {
+                    reader.consume(take);
+                    bail!("UI bridge message exceeds maximum size of {max_bytes} bytes");
+                }
+                raw.extend_from_slice(&chunk[..take]);
+                reader.consume(take);
+                break;
+            }
+            let len = chunk.len();
+            if raw.len() + len > max_bytes {
+                reader.consume(len);
+                bail!("UI bridge message exceeds maximum size of {max_bytes} bytes");
+            }
+            raw.extend_from_slice(chunk);
+            reader.consume(len);
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    match timeout {
+        Some(dur) => tokio::time::timeout(dur, read_fut)
+            .await
+            .with_context(|| format!("2FA prompt timed out after {}s", dur.as_secs()))?
+            .context("failed reading from UI bridge stdin")?,
+        None => read_fut
+            .await
+            .context("failed reading from UI bridge stdin")?,
+    }
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let s = String::from_utf8(std::mem::take(&mut *raw))
+        .context("UI bridge message was not valid UTF-8")?;
+    Ok(Some(Zeroizing::new(s)))
+}
+
 pub async fn run_daemon(opts: DaemonRunOptions) -> Result<()> {
     let ui_bridge = opts.ui_bridge;
     let res = run_daemon_inner(opts).await;
@@ -150,6 +264,10 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         bail!("/dev/net/tun does not exist; ensure the Linux `tun` kernel module is loaded");
     }
 
+    // Register SIGINT/SIGTERM BEFORE connecting or mutating host networking via NetGuard::setup.
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     let ui_bridge = opts.ui_bridge;
     let bridge_stdin = if ui_bridge {
         Some(Arc::new(Mutex::new(BufReader::new(tokio::io::stdin()))))
@@ -157,24 +275,24 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         None
     };
 
-    let mut bridge_password = None;
-    let mut bridge_otp = None;
-    let mut bridge_cookie = None;
-    let mut bridge_wg_priv = None;
-    let mut bridge_wg_psk = None;
+    let mut bridge_password: Option<SecretString> = None;
+    let mut bridge_otp: Option<Zeroizing<String>> = None;
+    let mut bridge_cookie: Option<SecretString> = None;
+    let mut bridge_wg_priv: Option<SecretString> = None;
+    let mut bridge_wg_psk: Option<SecretString> = None;
 
     if let Some(ref reader_arc) = bridge_stdin {
-        let mut line = String::new();
-        let n = {
+        let line = {
             let mut guard = reader_arc.lock().await;
-            guard.read_line(&mut line).await?
+            read_bridge_line_capped(&mut *guard, MAX_IPC_REQUEST_BYTES, None).await?
         };
-        if n == 0 {
+        let Some(line) = line else {
             bail!("UI bridge closed stdin before sending credentials");
-        }
-        match serde_json::from_str::<UiBridgeInbound>(&line)
-            .context("invalid JSON credentials message on UI bridge stdin")?
-        {
+        };
+        let mut inbound: UiBridgeInbound = serde_json::from_str(&line)
+            .context("invalid JSON credentials message on UI bridge stdin")?;
+        drop(line);
+        match &mut inbound {
             UiBridgeInbound::Credentials {
                 password,
                 otp,
@@ -182,11 +300,11 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
                 wg_private_key,
                 wg_preshared_key,
             } => {
-                bridge_password = password;
-                bridge_otp = otp;
-                bridge_cookie = cookie;
-                bridge_wg_priv = wg_private_key;
-                bridge_wg_psk = wg_preshared_key;
+                bridge_password = password.take().map(SecretString::from);
+                bridge_otp = otp.take().map(Zeroizing::new);
+                bridge_cookie = cookie.take().map(SecretString::from);
+                bridge_wg_priv = wg_private_key.take().map(SecretString::from);
+                bridge_wg_psk = wg_preshared_key.take().map(SecretString::from);
             }
             UiBridgeInbound::Cancel => bail!("connection cancelled by user"),
             UiBridgeInbound::Otp { .. } => {
@@ -196,15 +314,15 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     }
 
     let pre_cookie = bridge_cookie
-        .or(opts.pre_cookie)
-        .filter(|c| !c.trim().is_empty());
+        .or_else(|| opts.pre_cookie.take().map(SecretString::from))
+        .filter(|c| !c.expose_secret().trim().is_empty());
 
     let wg_private_key = bridge_wg_priv
-        .or_else(|| opts.profile.wireguard.private_key.take())
-        .filter(|k| !k.trim().is_empty());
+        .or_else(|| opts.profile.wireguard.private_key.take().map(SecretString::from))
+        .filter(|k| !k.expose_secret().trim().is_empty());
     let wg_preshared_key = bridge_wg_psk
-        .or_else(|| opts.profile.wireguard.preshared_key.take())
-        .filter(|k| !k.trim().is_empty());
+        .or_else(|| opts.profile.wireguard.preshared_key.take().map(SecretString::from))
+        .filter(|k| !k.expose_secret().trim().is_empty());
 
     let (username, password, wg_private_key) = if opts.profile.provider == VpnProvider::WireGuard {
         let priv_k = match wg_private_key {
@@ -213,14 +331,14 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
                 if ui_bridge {
                     bail!("WireGuard private key is required");
                 }
-                prompt_secret("WireGuard PrivateKey (Base64): ")?
+                SecretString::from(prompt_secret("WireGuard PrivateKey (Base64): ")?)
             }
         };
-        (String::new(), String::new(), Some(priv_k))
+        (String::new(), SecretString::default(), Some(priv_k))
     } else if pre_cookie.is_some() {
         (
             opts.profile.username.clone().unwrap_or_default(),
-            String::new(),
+            SecretString::default(),
             None,
         )
     } else {
@@ -239,21 +357,21 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
             }
         };
         let pass = match bridge_password
-            .or_else(|| opts.profile.password.clone())
-            .filter(|p| !p.is_empty())
+            .or_else(|| opts.profile.password.take().map(SecretString::from))
+            .filter(|p| !p.expose_secret().is_empty())
         {
             Some(p) => p,
             None => {
                 if ui_bridge {
                     bail!("VPN password is required");
                 }
-                prompt_secret(&format!("VPN Password for {user}: "))?
+                SecretString::from(prompt_secret(&format!("VPN Password for {user}: "))?)
             }
         };
         (user, pass, None)
     };
 
-    let mut cli_otp = bridge_otp.or_else(|| opts.otp.clone());
+    let mut cli_otp = bridge_otp.or_else(|| opts.otp.take().map(Zeroizing::new));
 
     if ui_bridge {
         emit_ui_event(&UiBridgeEvent::Connecting {
@@ -263,7 +381,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     let provider_label = opts.profile.provider.short_name();
     info!("Connecting to {provider_label} {host}:{port}...");
 
-    let session = VpnSession::connect(
+    let connect_fut = VpnSession::connect(
         ConnectContext {
             profile: opts.profile.clone(),
             host: host.clone(),
@@ -271,10 +389,14 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
             host_header: host_header.clone(),
             tls_mode,
             username,
-            password,
-            pre_cookie,
-            wg_private_key,
-            wg_preshared_key,
+            password: password.expose_secret().to_string(),
+            pre_cookie: pre_cookie.as_ref().map(|c| c.expose_secret().to_string()),
+            wg_private_key: wg_private_key
+                .as_ref()
+                .map(|k| k.expose_secret().to_string()),
+            wg_preshared_key: wg_preshared_key
+                .as_ref()
+                .map(|k| k.expose_secret().to_string()),
             bypass_mark: Some(bypass_fwmark(opts.profile.fwmark)),
             fallback_addr: None,
             prefer_fallback_addr: false,
@@ -284,25 +406,30 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
             let bridge_reader = bridge_stdin.clone();
             async move {
                 if let Some(code) = supplied {
-                    return Ok(code);
+                    return Ok(code.to_string());
                 }
                 if let Some(reader_arc) = bridge_reader {
                     emit_ui_event(&UiBridgeEvent::OtpRequired {
                         prompt: chal.prompt,
                         tokeninfo: chal.tokeninfo,
                     });
-                    let mut line = String::new();
-                    let n = {
+                    let line = {
                         let mut guard = reader_arc.lock().await;
-                        guard.read_line(&mut line).await?
+                        read_bridge_line_capped(
+                            &mut *guard,
+                            MAX_IPC_REQUEST_BYTES,
+                            Some(UI_BRIDGE_OTP_TIMEOUT),
+                        )
+                        .await?
                     };
-                    if n == 0 {
+                    let Some(line) = line else {
                         bail!("2FA cancelled by user");
-                    }
-                    match serde_json::from_str::<UiBridgeInbound>(&line)
-                        .context("invalid JSON OTP response on UI bridge stdin")?
-                    {
-                        UiBridgeInbound::Otp { code } => Ok(code),
+                    };
+                    let mut inbound: UiBridgeInbound = serde_json::from_str(&line)
+                        .context("invalid JSON OTP response on UI bridge stdin")?;
+                    drop(line);
+                    match &mut inbound {
+                        UiBridgeInbound::Otp { code } => Ok(std::mem::take(code)),
                         UiBridgeInbound::Cancel => bail!("2FA cancelled by user"),
                         UiBridgeInbound::Credentials { .. } => {
                             bail!("unexpected credentials message during 2FA")
@@ -313,8 +440,23 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
                 }
             }
         },
-    )
-    .await?;
+    );
+    drop(password);
+    drop(pre_cookie);
+    drop(wg_private_key);
+    drop(wg_preshared_key);
+
+    let session = tokio::select! {
+        _ = sigint.recv() => {
+            info!("Received SIGINT during connect; aborting cleanly.");
+            return Ok(());
+        }
+        _ = sigterm.recv() => {
+            info!("Received SIGTERM during connect; aborting cleanly.");
+            return Ok(());
+        }
+        res = connect_fut => res?,
+    };
 
     let tunnel_cfg = session.tunnel_config().clone();
     let gateway_ip = Some(session.resolved_addr().ip());
@@ -328,7 +470,12 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         format_dns_list(&tunnel_cfg.dns_servers)
     );
 
-    let tun = Arc::new(TunDevice::open(&opts.profile.iface)?);
+    let iface_req = opts.profile.iface.clone();
+    let tun = Arc::new(
+        tokio::task::spawn_blocking(move || TunDevice::open(&iface_req))
+            .await
+            .context("TUN open task panicked")??,
+    );
 
     let net_params = NetSetupParams {
         iface: tun.name().to_string(),
@@ -351,43 +498,71 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         fallback_uid: allowed_uid,
     };
 
-    let mut net_guard = NetGuard::setup(net_params, &tun, &tunnel_cfg).await?;
+    let setup_res = tokio::select! {
+        _ = sigint.recv() => {
+            info!("Received SIGINT during network setup; logging out.");
+            session.logout().await;
+            return Ok(());
+        }
+        _ = sigterm.recv() => {
+            info!("Received SIGTERM during network setup; logging out.");
+            session.logout().await;
+            return Ok(());
+        }
+        res = NetGuard::setup(net_params, &tun, &tunnel_cfg) => res,
+    };
+    let net_guard = match setup_res {
+        Ok(ng) => ng,
+        Err(e) => {
+            session.logout().await;
+            return Err(e);
+        }
+    };
     let active_mtu = net_guard.effective_mtu();
 
     let socket_path = PathBuf::from(&opts.profile.socket_path);
     let tracked_path = tracked_procs_path_for_socket(&socket_path);
     {
-        let mut store = load_tracked_procs(&tracked_path);
-        if let Some(remembered) = store.by_cgroup.get(&opts.profile.cgroup).cloned() {
-            let (reattached, surviving) =
-                reattach_tracked_procs(&opts.profile.cgroup, allowed_uid, &remembered);
-            if surviving.is_empty() {
-                store.by_cgroup.remove(&opts.profile.cgroup);
-            } else {
-                store
-                    .by_cgroup
-                    .insert(opts.profile.cgroup.clone(), surviving);
+        let tracked_c = tracked_path.clone();
+        let cg_c = opts.profile.cgroup.clone();
+        let reattached = tokio::task::spawn_blocking(move || {
+            let mut store = load_tracked_procs(&tracked_c);
+            let mut count = 0usize;
+            if let Some(remembered) = store.by_cgroup.get(&cg_c).cloned() {
+                let (re, surviving) = reattach_tracked_procs(&cg_c, allowed_uid, &remembered);
+                count = re;
+                if surviving.is_empty() {
+                    store.by_cgroup.remove(&cg_c);
+                } else {
+                    store.by_cgroup.insert(cg_c, surviving);
+                }
+                let _ = save_tracked_procs(&tracked_c, &store);
             }
-            let _ = save_tracked_procs(&tracked_path, &store);
-            if reattached > 0 {
-                info!(
-                    "Re-attached {reattached} previously isolated process(es) into /sys/fs/cgroup/{}",
-                    opts.profile.cgroup
-                );
-            }
+            count
+        })
+        .await
+        .unwrap_or(0);
+        if reattached > 0 {
+            info!(
+                "Re-attached {reattached} previously isolated process(es) into /sys/fs/cgroup/{}",
+                opts.profile.cgroup
+            );
         }
     }
-    let ipc_listener = bind_control_socket(&socket_path, allowed_uid, allowed_gid)?;
+
+    let ipc_listener = match bind_control_socket(&socket_path, allowed_uid, allowed_gid) {
+        Ok(l) => l,
+        Err(e) => {
+            session.logout().await;
+            net_guard.shutdown().await;
+            return Err(e);
+        }
+    };
 
     let metrics = Arc::new(DaemonMetrics::default());
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-    let mode_label = match (opts.profile.route_all_host, opts.profile.split_tunnel) {
-        (true, false) => "full-pc (all host traffic via VPN)".to_string(),
-        (true, true) => "full-pc split-tunnel (all host apps -> VPN subnets)".to_string(),
-        (false, false) => "full-tunnel (isolated apps only)".to_string(),
-        (false, true) => "split-tunnel (isolated apps -> VPN subnets)".to_string(),
-    };
+    let mode_label = format_mode_label(opts.profile.route_all_host, opts.profile.split_tunnel);
 
     let ipc_ctx = IpcServerContext {
         profile_name: opts.profile_name.clone(),
@@ -407,7 +582,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
             .map(ToString::to_string)
             .collect(),
         dns_port: net_guard.dns_port,
-        mode: mode_label.clone(),
+        mode: mode_label.to_string(),
         route_all_host: opts.profile.route_all_host,
         mapped_cidrs: canonical_mapped.clone(),
         dns_capture: opts.profile.dns_capture.to_string(),
@@ -418,7 +593,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         allow_cgroup_ops: true,
     };
 
-    let ipc_task = tokio::spawn(run_ipc_server(ipc_listener, ipc_ctx, shutdown_rx.clone()));
+    let mut ipc_task = tokio::spawn(run_ipc_server(ipc_listener, ipc_ctx, shutdown_rx.clone()));
 
     if ui_bridge {
         emit_ui_event(&UiBridgeEvent::Connected {
@@ -436,7 +611,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
                 .collect(),
             dns_port: net_guard.dns_port,
             cgroup: opts.profile.cgroup.clone(),
-            mode: mode_label.clone(),
+            mode: mode_label.to_string(),
             route_all_host: opts.profile.route_all_host,
             mapped_cidrs: canonical_mapped.clone(),
         });
@@ -445,7 +620,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
             &opts.profile,
             &tunnel_cfg,
             net_guard.dns_port,
-            &mode_label,
+            mode_label,
             &canonical_mapped,
             &host,
             port,
@@ -455,17 +630,20 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     let (pump_disc_tx, mut pump_disc_rx) = watch::channel(false);
     let tun_c = Arc::clone(&tun);
     let metrics_c = Arc::clone(&metrics);
-    let mut pump_task =
-        tokio::spawn(async move { session.pump(tun_c, metrics_c, &mut pump_disc_rx).await });
-
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut session = session;
+    let mut pump_task = tokio::spawn(async move {
+        let reason = session
+            .pump_session(tun_c, metrics_c, &mut pump_disc_rx)
+            .await;
+        session.logout().await;
+        reason
+    });
 
     let exit_reason = tokio::select! {
         _ = sigint.recv() => {
             info!("Received SIGINT; shutting down...");
             let _ = pump_disc_tx.send(true);
-            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut pump_task).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(3), &mut pump_task).await.is_err() {
                 pump_task.abort();
                 let _ = pump_task.await;
             }
@@ -474,7 +652,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         _ = sigterm.recv() => {
             info!("Received SIGTERM; shutting down...");
             let _ = pump_disc_tx.send(true);
-            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut pump_task).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(3), &mut pump_task).await.is_err() {
                 pump_task.abort();
                 let _ = pump_task.await;
             }
@@ -483,7 +661,7 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         _ = shutdown_rx.changed() => {
             info!("Shutdown requested; tearing down...");
             let _ = pump_disc_tx.send(true);
-            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut pump_task).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(3), &mut pump_task).await.is_err() {
                 pump_task.abort();
                 let _ = pump_task.await;
             }
@@ -495,21 +673,50 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
     };
 
     let _ = shutdown_tx.send(true);
-    ipc_task.abort();
+    if tokio::time::timeout(Duration::from_secs(4), &mut ipc_task)
+        .await
+        .is_err()
     {
-        let live = snapshot_cgroup_tracked_procs(&opts.profile.cgroup, allowed_uid);
-        let mut store = load_tracked_procs(&tracked_path);
-        if live.is_empty() {
-            store.by_cgroup.remove(&opts.profile.cgroup);
-        } else {
-            store.by_cgroup.insert(opts.profile.cgroup.clone(), live);
-        }
-        let _ = save_tracked_procs(&tracked_path, &store);
+        warn!("Timed out draining foreground IPC server; aborting IPC task");
+        ipc_task.abort();
+        let _ = ipc_task.await;
     }
+
+    {
+        let tracked_c = tracked_path.clone();
+        let cg_c = opts.profile.cgroup.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let live = snapshot_cgroup_tracked_procs(&cg_c, allowed_uid);
+            let mut store = load_tracked_procs(&tracked_c);
+            if live.is_empty() {
+                store.by_cgroup.remove(&cg_c);
+            } else {
+                store.by_cgroup.insert(cg_c, live);
+            }
+            let _ = save_tracked_procs(&tracked_c, &store);
+        })
+        .await;
+    }
+
     net_guard.set_tunnel_ready(false);
-    net_guard.teardown();
-    let _ = std::fs::remove_file(&socket_path);
-    info!("rusty-vpnclient stopped cleanly; host network remains untouched.");
+    net_guard.shutdown().await;
+
+    let sock_rm = socket_path.clone();
+    let rm_res = tokio::task::spawn_blocking(move || remove_socket_if_socket(&sock_rm))
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("socket cleanup task panicked: {e}")));
+    if let Err(e) = &rm_res {
+        warn!("failed removing control socket {}: {e:#}", socket_path.display());
+    }
+
+    if rm_res.is_ok() && !opts.profile.route_all_host {
+        info!("rusty-vpnclient stopped cleanly; host network remains untouched.");
+    } else if opts.profile.route_all_host {
+        info!("rusty-vpnclient stopped; full-PC routing and firewall rules torn down.");
+    } else {
+        info!("rusty-vpnclient stopped with cleanup warnings (see logs above).");
+    }
+
     if ui_bridge {
         emit_ui_event(&UiBridgeEvent::Disconnected {
             reason: exit_reason,

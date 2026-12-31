@@ -166,7 +166,7 @@ pub fn username_for_uid(uid: u32) -> Option<String> {
     passwd_by_uid(uid).and_then(|pw| pw.name)
 }
 
-fn passwd_info_for_uid(uid: u32) -> Option<(u32, Option<PathBuf>)> {
+pub fn passwd_info_for_uid(uid: u32) -> Option<(u32, Option<PathBuf>)> {
     passwd_by_uid(uid).map(|pw| (pw.gid, pw.home))
 }
 

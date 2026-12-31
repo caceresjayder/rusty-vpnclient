@@ -147,7 +147,8 @@ async fn poll_daemon_phase(socket_path: &Path) -> Option<ConnectionPhase> {
     if validate_ipc_socket_path(socket_path).is_err() {
         return None;
     }
-    let fut = send_ipc_request(socket_path, &IpcRequest::DaemonState);
+    let req = IpcRequest::DaemonState;
+    let fut = send_ipc_request(socket_path, &req);
     match tokio::time::timeout(Duration::from_secs(1), fut).await {
         Ok(Ok(IpcResponse::DaemonState(snap))) => Some(snap.phase),
         _ => None,
