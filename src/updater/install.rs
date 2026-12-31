@@ -126,33 +126,40 @@ pub(crate) fn verify_root_staged_integrity(
         return Ok(());
     }
 
-    if let (Some(bundle_path), Some(raw_tag)) = (
-        options.attestation_bundle_path.as_deref(),
-        options.release_tag.as_deref(),
-    ) {
-        let tag = validate_tag_name(raw_tag)?;
-        let bundle_bytes =
-            read_staged_file_capped(bundle_path, MAX_API_BYTES, "attestation bundle")?;
-        let bundle_json = String::from_utf8(bundle_bytes)
-            .context("attestation bundle JSON is not valid UTF-8")?;
-        let att_stage = TempDirGuard::create_private("rusty-vpnclient-root-att")?;
-        let source_ref = format!("refs/tags/{tag}");
-        match verify_with_gh_attestation(
-            root_copy_path,
-            Some(&bundle_json),
-            GITHUB_REPO,
-            &source_ref,
-            &att_stage.path,
-        ) {
-            GhVerifyOutcome::Verified => return Ok(()),
-            GhVerifyOutcome::Unsupported => {
-                bail!("refusing privileged update: trusted gh CLI lacks 'attestation verify' subcommand")
-            }
-            GhVerifyOutcome::NotFound => {
-                bail!("refusing privileged update: trusted gh binary (/usr/bin/gh or /usr/local/bin/gh) not found")
-            }
-            GhVerifyOutcome::Failed(reason) => {
-                bail!("refusing privileged update: gh attestation verify failed: {reason}")
+    if let Some(raw_tag) = options.release_tag.as_deref() {
+        let should_verify_bundle = options.attestation_bundle_path.is_some();
+        if should_verify_bundle || !options.allow_unsigned {
+            let tag = validate_tag_name(raw_tag)?;
+            let bundle_json = match options.attestation_bundle_path.as_deref() {
+                Some(bundle_path) => {
+                    let bundle_bytes =
+                        read_staged_file_capped(bundle_path, MAX_API_BYTES, "attestation bundle")?;
+                    Some(
+                        String::from_utf8(bundle_bytes)
+                            .context("attestation bundle JSON is not valid UTF-8")?,
+                    )
+                }
+                None => None,
+            };
+            let att_stage = TempDirGuard::create_private("rusty-vpnclient-root-att")?;
+            let source_ref = format!("refs/tags/{tag}");
+            match verify_with_gh_attestation(
+                root_copy_path,
+                bundle_json.as_deref(),
+                GITHUB_REPO,
+                &source_ref,
+                &att_stage.path,
+            ) {
+                GhVerifyOutcome::Verified => return Ok(()),
+                GhVerifyOutcome::Unsupported => {
+                    bail!("refusing privileged update: trusted gh CLI lacks 'attestation verify' subcommand")
+                }
+                GhVerifyOutcome::NotFound => {
+                    bail!("refusing privileged update: trusted gh binary (/usr/bin/gh or /usr/local/bin/gh) not found")
+                }
+                GhVerifyOutcome::Failed(reason) => {
+                    bail!("refusing privileged update: gh attestation verify failed: {reason}")
+                }
             }
         }
     }
@@ -1179,16 +1186,10 @@ pub fn apply_staged_with_privilege(
     apply_staged_with_privilege_options(staged, elevation, target_uid, target_gid, &opts)
 }
 
-pub fn apply_staged_with_privilege_options(
-    staged: &StagedUpdate,
-    elevation: ElevationMethod,
-    target_uid: u32,
-    target_gid: u32,
-    options: &ApplyOptions,
-) -> Result<ApplyReport> {
-    let effective_opts = ApplyOptions {
+fn effective_apply_options(staged: &StagedUpdate, options: &ApplyOptions) -> ApplyOptions {
+    ApplyOptions {
         allow_downgrade: options.allow_downgrade,
-        allow_unsigned: options.allow_unsigned || staged.allow_unsigned,
+        allow_unsigned: options.allow_unsigned,
         release_tag: options
             .release_tag
             .clone()
@@ -1210,7 +1211,17 @@ pub fn apply_staged_with_privilege_options(
             .clone()
             .or_else(|| staged.attestation_bundle_path.clone()),
         ed25519_pubkey: options.ed25519_pubkey.clone(),
-    };
+    }
+}
+
+pub fn apply_staged_with_privilege_options(
+    staged: &StagedUpdate,
+    elevation: ElevationMethod,
+    target_uid: u32,
+    target_gid: u32,
+    options: &ApplyOptions,
+) -> Result<ApplyReport> {
+    let effective_opts = effective_apply_options(staged, options);
     let euid = unsafe { libc::geteuid() };
     if !staged.install_method.needs_root() || euid == 0 || elevation == ElevationMethod::Direct {
         return apply_staged_update_with_options(
@@ -1475,5 +1486,67 @@ mod tests {
             format!("{err_missing_sig:#}").contains("--signature-file is missing"),
             "unexpected error: {err_missing_sig:#}"
         );
+
+        // (f) Explicit allow_unsigned == true with release_tag and no bundle skips online gh.
+        let unsigned_with_tag = ApplyOptions {
+            allow_unsigned: true,
+            release_tag: Some("v9.9.9".to_string()),
+            attestation_bundle_path: None,
+            ..Default::default()
+        };
+        verify_root_staged_integrity(&artifact_path, &real_digest, &unsigned_with_tag).unwrap();
+
+        // (g) Online fallback path validates release_tag strictly before invoking gh.
+        let bad_tag_opts = ApplyOptions {
+            allow_unsigned: false,
+            release_tag: Some("../evil".to_string()),
+            attestation_bundle_path: None,
+            ..Default::default()
+        };
+        assert!(verify_root_staged_integrity(&artifact_path, &real_digest, &bad_tag_opts).is_err());
+    }
+
+    #[test]
+    fn test_effective_apply_options_does_not_or_staged_allow_unsigned() {
+        let td = TempDirGuard::create_private("rusty-vpnclient-eff-opts").unwrap();
+        let staged_path = td.path.join("rusty-vpnclient");
+        let sums_path = td.path.join("SHA256SUMS.txt");
+        let staged = StagedUpdate {
+            _temp_dir: td,
+            staged_path,
+            sha256: "00".repeat(32),
+            tag: "v9.9.9".to_string(),
+            version: "9.9.9".to_string(),
+            asset_name: "rusty-vpnclient-x86_64-unknown-linux-gnu".to_string(),
+            checksums_path: sums_path.clone(),
+            signature_path: None,
+            attestation_bundle_path: None,
+            allow_unsigned: true,
+            install_method: InstallMethod::SystemInstall {
+                binary_path: PathBuf::from("/usr/local/bin/rusty-vpnclient"),
+                daemon_installed: false,
+            },
+            verification: crate::updater::ReleaseVerification::UnsignedAllowed,
+        };
+
+        let eff_deny = effective_apply_options(
+            &staged,
+            &ApplyOptions {
+                allow_unsigned: false,
+                ..Default::default()
+            },
+        );
+        assert!(!eff_deny.allow_unsigned);
+        assert_eq!(eff_deny.release_tag.as_deref(), Some("v9.9.9"));
+        assert_eq!(eff_deny.checksums_path.as_deref(), Some(sums_path.as_path()));
+
+        let eff_allow = effective_apply_options(
+            &staged,
+            &ApplyOptions {
+                allow_unsigned: true,
+                ..Default::default()
+            },
+        );
+        assert!(eff_allow.allow_unsigned);
     }
 }

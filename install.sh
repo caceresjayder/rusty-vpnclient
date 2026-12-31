@@ -298,6 +298,21 @@ download_allowed_https() {
     done
 }
 
+normalize_https_host_port() {
+    _n_url="$1"
+    _n_rest="${_n_url#https://}"
+    _n_auth="${_n_rest%%/*}"
+    _n_auth="${_n_auth%%\?*}"
+    _n_auth="${_n_auth%%\#*}"
+    _n_tail="${_n_rest#"$_n_auth"}"
+    case "$_n_auth" in
+        *:443) _n_host="${_n_auth%:443}" ;;
+        *) _n_host="$_n_auth" ;;
+    esac
+    _n_host_lc="$(LC_ALL=C printf '%s' "$_n_host" | LC_ALL=C awk '{ print tolower($0) }')"
+    printf 'https://%s%s\n' "$_n_host_lc" "$_n_tail"
+}
+
 resolve_latest_tag() {
     _t_repo="$1"
     _t_hdr="$2"
@@ -309,9 +324,10 @@ resolve_latest_tag() {
             rm -f "$_t_hdr"
             err "refusing disallowed latest-release URL: ${_t_url}"
         fi
-        case "$_t_url" in
+        _t_norm="$(normalize_https_host_port "$_t_url")"
+        case "$_t_norm" in
             "${_t_prefix}"*)
-                _t_tag="${_t_url#"$_t_prefix"}"
+                _t_tag="${_t_norm#"$_t_prefix"}"
                 _t_tag="${_t_tag%%\?*}"
                 _t_tag="${_t_tag%%\#*}"
                 rm -f "$_t_hdr"
