@@ -13,10 +13,12 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 use crate::config::{parse_ipv4_interface_addr, validate_base64_key32};
 use crate::ipc::DaemonMetrics;
 use crate::net::tun::TunDevice;
+use crate::providers::stream_tunnel::PacketIo;
 use crate::providers::tls::{self, set_socket_mark};
 use crate::providers::{wait_disconnect, ConnectContext, SplitTunnelRoute, TunnelConfig};
 
@@ -39,7 +41,7 @@ impl WireGuardSession {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("WireGuard private key is required")?;
-        let priv_bytes = validate_base64_key32(priv_b64, "WireGuard private key")?;
+        let priv_bytes = Zeroizing::new(validate_base64_key32(priv_b64, "WireGuard private key")?);
 
         let peer_pub_b64 = ctx
             .profile
@@ -51,13 +53,13 @@ impl WireGuardSession {
             .context("WireGuard peer public key is required")?;
         let peer_pub_bytes = validate_base64_key32(peer_pub_b64, "WireGuard peer public key")?;
 
-        let psk_opt = ctx
+        let psk_opt: Option<Zeroizing<[u8; 32]>> = ctx
             .wg_preshared_key
             .as_deref()
             .or(ctx.profile.wireguard.preshared_key.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| validate_base64_key32(s, "WireGuard preshared key"))
+            .map(|s| validate_base64_key32(s, "WireGuard preshared key").map(Zeroizing::new))
             .transpose()?;
 
         let addr_str = ctx
@@ -76,7 +78,7 @@ impl WireGuardSession {
                 .trim()
                 .parse()
                 .with_context(|| format!("invalid WireGuard DNS IP '{dns_s}'"))?;
-            if !ip.is_unspecified() && !dns_servers.contains(&ip) {
+            if !ip.is_unspecified() && !ip.is_loopback() && !dns_servers.contains(&ip) {
                 dns_servers.push(ip);
             }
         }
@@ -118,17 +120,19 @@ impl WireGuardSession {
         let udp = UdpSocket::from_std(std_sock)
             .context("failed registering WireGuard UDP socket with tokio")?;
 
-        let keepalive = ctx.profile.wireguard.persistent_keepalive.or(Some(25));
+        let keepalive = ctx.profile.wireguard.persistent_keepalive.filter(|&s| s > 0);
         let persistent_keepalive = keepalive.unwrap_or(0);
         let rand_idx: u32 = rand::random();
         let mut tunn = Tunn::new(
-            StaticSecret::from(priv_bytes),
+            StaticSecret::from(*priv_bytes),
             PublicKey::from(peer_pub_bytes),
-            psk_opt,
+            psk_opt.as_deref().copied(),
             keepalive,
             rand_idx,
             None,
         );
+        drop(priv_bytes);
+        drop(psk_opt);
 
         // Perform Noise_IKpsk2 handshake over unconnected UDP (supports IP roaming cleanly)
         let mut rx_buf = vec![0u8; WG_BUF_SIZE];
@@ -172,7 +176,6 @@ impl WireGuardSession {
                     match tunn.decapsulate(None, &rx_buf[..n], &mut out_buf) {
                         TunnResult::WriteToNetwork(pkt) => {
                             let _ = udp.send_to(pkt, resolved_addr).await;
-                            // Drain any queued/follow-up packets
                             while let TunnResult::WriteToNetwork(q) = tunn.decapsulate(None, &[], &mut out_buf) {
                                 let _ = udp.send_to(q, resolved_addr).await;
                             }
@@ -211,9 +214,9 @@ impl WireGuardSession {
         })
     }
 
-    pub async fn pump(
-        mut self,
-        tun: Arc<TunDevice>,
+    pub async fn pump_io<T: PacketIo>(
+        &mut self,
+        tun: Arc<T>,
         metrics: Arc<DaemonMetrics>,
         disconnect_rx: &mut watch::Receiver<bool>,
     ) -> String {
@@ -221,7 +224,6 @@ impl WireGuardSession {
         let mut udp_buf = vec![0u8; WG_BUF_SIZE];
         let mut out_buf = vec![0u8; WG_BUF_SIZE];
         let mut current_mtu = self.tunnel_config.mtu;
-        let mut last_rx = tokio::time::Instant::now();
         let mut timer_interval = tokio::time::interval(Duration::from_millis(250));
         timer_interval.tick().await;
 
@@ -236,28 +238,36 @@ impl WireGuardSession {
                             if tun_buf[0] >> 4 != 4 {
                                 continue;
                             }
-                            metrics.tx_packets.fetch_add(1, Ordering::Relaxed);
-                            metrics.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                             match self.tunn.encapsulate(&tun_buf[..n], &mut out_buf) {
                                 TunnResult::WriteToNetwork(pkt) => {
-                                    if let Err(e) = self.udp.send_to(pkt, self.resolved_addr).await {
-                                        if e.raw_os_error() == Some(libc::EMSGSIZE) {
-                                            let next_mtu = if current_mtu > 1280 {
-                                                current_mtu.saturating_sub(80).clamp(1200, current_mtu - 1)
-                                            } else {
-                                                current_mtu.saturating_sub(80).max(576)
-                                            };
-                                            if next_mtu < current_mtu {
-                                                if let Err(mtu_err) = crate::net::routing::set_iface_mtu(tun.name(), next_mtu) {
-                                                    warn!("Failed clamping {} MTU after EMSGSIZE: {mtu_err:#}", tun.name());
-                                                } else {
-                                                    warn!("WireGuard outer UDP EMSGSIZE; lowered {} MTU {current_mtu} -> {next_mtu}", tun.name());
-                                                    current_mtu = next_mtu;
-                                                }
-                                            }
-                                            continue;
+                                    match self.udp.send_to(pkt, self.resolved_addr).await {
+                                        Ok(_) => {
+                                            metrics.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                            metrics.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                                         }
-                                        break format!("WireGuard UDP send error: {e}");
+                                        Err(e) => {
+                                            if e.raw_os_error() == Some(libc::EMSGSIZE) {
+                                                let next_mtu = if current_mtu > 1280 {
+                                                    current_mtu.saturating_sub(80).clamp(1200, current_mtu - 1)
+                                                } else {
+                                                    current_mtu.saturating_sub(80).max(576)
+                                                };
+                                                if next_mtu < current_mtu {
+                                                    if let Some(name) = tun.iface_name() {
+                                                        if let Err(mtu_err) = crate::net::routing::set_iface_mtu(name, next_mtu) {
+                                                            warn!("Failed clamping {name} MTU after EMSGSIZE: {mtu_err:#}");
+                                                        } else {
+                                                            warn!("WireGuard outer UDP EMSGSIZE; lowered {name} MTU {current_mtu} -> {next_mtu}");
+                                                            current_mtu = next_mtu;
+                                                        }
+                                                    } else {
+                                                        current_mtu = next_mtu;
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                            break format!("WireGuard UDP send error: {e}");
+                                        }
                                     }
                                 }
                                 TunnResult::Err(e) => {
@@ -280,7 +290,6 @@ impl WireGuardSession {
                             }
                             match self.tunn.decapsulate(None, &udp_buf[..n], &mut out_buf) {
                                 TunnResult::WriteToTunnelV4(pkt, _) => {
-                                    last_rx = tokio::time::Instant::now();
                                     if let Err(e) = tun.write_packet(pkt).await {
                                         warn!("TUN write failed: {e}");
                                     } else {
@@ -289,7 +298,6 @@ impl WireGuardSession {
                                     }
                                 }
                                 TunnResult::WriteToNetwork(pkt) => {
-                                    last_rx = tokio::time::Instant::now();
                                     if let Err(e) = self.udp.send_to(pkt, self.resolved_addr).await {
                                         if e.raw_os_error() != Some(libc::EMSGSIZE) {
                                             break format!("WireGuard UDP send error: {e}");
@@ -301,12 +309,7 @@ impl WireGuardSession {
                                         }
                                     }
                                 }
-                                TunnResult::Done => {
-                                    last_rx = tokio::time::Instant::now();
-                                }
-                                TunnResult::WriteToTunnelV6(_, _) => {
-                                    last_rx = tokio::time::Instant::now();
-                                }
+                                TunnResult::Done | TunnResult::WriteToTunnelV6(_, _) => {}
                                 TunnResult::Err(e) => {
                                     debug!("WireGuard decapsulate dropped packet: {e:?}");
                                 }
@@ -319,17 +322,8 @@ impl WireGuardSession {
                     }
                 }
                 _ = timer_interval.tick() => {
-                    if self.persistent_keepalive > 0 {
-                        let max_idle = Duration::from_secs(
-                            (u64::from(self.persistent_keepalive) * 2 + 15).max(65),
-                        );
-                        if last_rx.elapsed() >= max_idle {
-                            break format!(
-                                "WireGuard peer unresponsive (no authenticated packet for {}s)",
-                                max_idle.as_secs()
-                            );
-                        }
-                    }
+                    // Rely on boringtun's WireGuardError::ConnectionExpired rather than a broken
+                    // idle-RX timeout (keepalives do not trigger replies from quiet peers).
                     match self.tunn.update_timers(&mut out_buf) {
                         TunnResult::WriteToNetwork(pkt) => {
                             if let Err(e) = self.udp.send_to(pkt, self.resolved_addr).await {
@@ -354,5 +348,23 @@ impl WireGuardSession {
             warn!("WireGuard session interrupted: {reason}");
         }
         reason
+    }
+
+    pub async fn pump_session(
+        &mut self,
+        tun: Arc<TunDevice>,
+        metrics: Arc<DaemonMetrics>,
+        disconnect_rx: &mut watch::Receiver<bool>,
+    ) -> String {
+        self.pump_io(tun, metrics, disconnect_rx).await
+    }
+
+    pub async fn pump(
+        mut self,
+        tun: Arc<TunDevice>,
+        metrics: Arc<DaemonMetrics>,
+        disconnect_rx: &mut watch::Receiver<bool>,
+    ) -> String {
+        self.pump_session(tun, metrics, disconnect_rx).await
     }
 }

@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use crate::providers::http_util::decode_xml_general_ref;
 use crate::providers::SplitTunnelRoute;
 
 #[derive(Debug, Clone, Default)]
@@ -18,24 +19,32 @@ pub struct F5VpnConfig {
 
 pub fn parse_f5_vpn_xml(xml: &str) -> Result<F5VpnConfig> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(false);
 
     let mut cfg = F5VpnConfig::default();
     let mut stack: Vec<String> = Vec::new();
+    let mut text_buf = String::new();
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
+                text_buf.clear();
                 stack.push(String::from_utf8_lossy(e.name().as_ref()).to_string());
             }
             Ok(Event::Text(ref e)) => {
-                let text = e.xml10_content().unwrap_or_default().trim().to_string();
-                if text.is_empty() {
-                    buf.clear();
-                    continue;
+                if let Ok(t) = e.xml10_content() {
+                    text_buf.push_str(&t);
                 }
-                if let Some(tag) = stack.last() {
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                text_buf.push_str(&decode_xml_general_ref(e));
+            }
+            Ok(Event::End(ref e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let text = text_buf.trim().to_string();
+                text_buf.clear();
+                if !text.is_empty() {
                     match tag.as_str() {
                         "DNS" | "DNS_PRIMARY" | "DNS_SECONDARY" => {
                             for part in text
@@ -44,7 +53,10 @@ pub fn parse_f5_vpn_xml(xml: &str) -> Result<F5VpnConfig> {
                                 .filter(|s| !s.is_empty())
                             {
                                 if let Ok(ip) = part.parse::<Ipv4Addr>() {
-                                    if !ip.is_unspecified() && !cfg.dns_servers.contains(&ip) {
+                                    if !ip.is_unspecified()
+                                        && !ip.is_loopback()
+                                        && !cfg.dns_servers.contains(&ip)
+                                    {
                                         cfg.dns_servers.push(ip);
                                     }
                                 }
@@ -92,8 +104,6 @@ pub fn parse_f5_vpn_xml(xml: &str) -> Result<F5VpnConfig> {
                         _ => {}
                     }
                 }
-            }
-            Ok(Event::End(_)) => {
                 stack.pop();
             }
             Ok(Event::Eof) => break,
@@ -115,9 +125,9 @@ mod tests {
         let xml = r#"
 <favorites>
   <favorite>
-    <name>/Common/corp-na</name>
+    <name>/Common/corp&amp;na</name>
     <object>
-      <DNS>10.1.1.10, 10.1.1.11</DNS>
+      <DNS>10.1.1.10, 127.0.0.1, 10.1.1.11</DNS>
       <DNSSuffix>corp.internal</DNSSuffix>
       <hdlc_framing>no</hdlc_framing>
       <client_IP>10.90.0.50</client_IP>
@@ -126,7 +136,7 @@ mod tests {
   </favorite>
 </favorites>"#;
         let parsed = parse_f5_vpn_xml(xml).unwrap();
-        assert_eq!(parsed.resource_name.as_deref(), Some("/Common/corp-na"));
+        assert_eq!(parsed.resource_name.as_deref(), Some("/Common/corp&na"));
         assert_eq!(
             parsed.dns_servers,
             vec![Ipv4Addr::new(10, 1, 1, 10), Ipv4Addr::new(10, 1, 1, 11)]

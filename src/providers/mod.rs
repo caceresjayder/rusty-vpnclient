@@ -1,26 +1,22 @@
 pub mod anyconnect;
+pub mod dns_bypass;
 pub mod f5;
 pub mod fortinet;
 pub mod globalprotect;
 pub mod http_util;
 pub mod ppp;
+pub mod stream_tunnel;
 pub mod tls;
 pub mod wireguard;
 
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::sync::watch;
-
-pub(crate) struct AbortOnDrop<T>(pub tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
+use zeroize::Zeroize;
 
 pub(crate) async fn wait_disconnect(rx: &mut watch::Receiver<bool>) {
     loop {
@@ -130,7 +126,7 @@ pub struct AuthChallenge {
     pub tokeninfo: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectContext {
     pub profile: ProfileConfig,
     pub host: String,
@@ -147,6 +143,54 @@ pub struct ConnectContext {
     pub prefer_fallback_addr: bool,
 }
 
+impl fmt::Debug for ConnectContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectContext")
+            .field("profile", &self.profile)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("host_header", &self.host_header)
+            .field("tls_mode", &self.tls_mode)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("pre_cookie", &self.pre_cookie.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "wg_private_key",
+                &self.wg_private_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "wg_preshared_key",
+                &self.wg_preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("bypass_mark", &self.bypass_mark)
+            .field("fallback_addr", &self.fallback_addr)
+            .field("prefer_fallback_addr", &self.prefer_fallback_addr)
+            .finish()
+    }
+}
+
+impl Zeroize for ConnectContext {
+    fn zeroize(&mut self) {
+        self.profile.zeroize();
+        self.password.zeroize();
+        if let Some(ref mut c) = self.pre_cookie {
+            c.zeroize();
+        }
+        if let Some(ref mut k) = self.wg_private_key {
+            k.zeroize();
+        }
+        if let Some(ref mut p) = self.wg_preshared_key {
+            p.zeroize();
+        }
+    }
+}
+
+impl Drop for ConnectContext {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 pub enum VpnSession {
     Fortinet(Box<fortinet::FortiSession>),
     WireGuard(Box<wireguard::WireGuardSession>),
@@ -156,7 +200,7 @@ pub enum VpnSession {
 }
 
 impl VpnSession {
-    pub async fn connect<F, Fut>(ctx: ConnectContext, mut otp_provider: F) -> Result<Self>
+    pub async fn connect<F, Fut>(mut ctx: ConnectContext, mut otp_provider: F) -> Result<Self>
     where
         F: FnMut(AuthChallenge) -> Fut,
         Fut: std::future::Future<Output = Result<String>>,
@@ -165,14 +209,14 @@ impl VpnSession {
             VpnProvider::Fortinet => {
                 let sess = fortinet::FortiSession::connect(
                     fortinet::FortiConnectOptions {
-                        host: ctx.host,
+                        host: std::mem::take(&mut ctx.host),
                         port: ctx.port,
-                        host_header: ctx.host_header,
-                        tls_mode: ctx.tls_mode,
-                        username: ctx.username,
-                        password: ctx.password,
-                        realm: ctx.profile.realm.clone(),
-                        pre_cookie: ctx.pre_cookie,
+                        host_header: std::mem::take(&mut ctx.host_header),
+                        tls_mode: ctx.tls_mode.clone(),
+                        username: std::mem::take(&mut ctx.username),
+                        password: std::mem::take(&mut ctx.password),
+                        realm: ctx.profile.realm.take(),
+                        pre_cookie: ctx.pre_cookie.take(),
                         requested_mtu: ctx.profile.mtu,
                         bypass_mark: ctx.bypass_mark,
                         fallback_addr: ctx.fallback_addr,
@@ -284,19 +328,51 @@ impl VpnSession {
         .await;
     }
 
-    pub async fn pump(
-        self,
+    pub async fn pump_session(
+        &mut self,
         tun: Arc<TunDevice>,
         metrics: Arc<DaemonMetrics>,
         disconnect_rx: &mut watch::Receiver<bool>,
     ) -> String {
         match self {
-            Self::Fortinet(s) => s.pump(tun, metrics, disconnect_rx).await,
-            Self::WireGuard(s) => s.pump(tun, metrics, disconnect_rx).await,
-            Self::AnyConnect(s) => s.pump(tun, metrics, disconnect_rx).await,
-            Self::GlobalProtect(s) => s.pump(tun, metrics, disconnect_rx).await,
-            Self::F5(s) => s.pump(tun, metrics, disconnect_rx).await,
+            Self::Fortinet(s) => s.pump_session(tun, metrics, disconnect_rx).await,
+            Self::WireGuard(s) => s.pump_session(tun, metrics, disconnect_rx).await,
+            Self::AnyConnect(s) => s.pump_session(tun, metrics, disconnect_rx).await,
+            Self::GlobalProtect(s) => s.pump_session(tun, metrics, disconnect_rx).await,
+            Self::F5(s) => s.pump_session(tun, metrics, disconnect_rx).await,
         }
+    }
+
+    pub async fn pump(
+        mut self,
+        tun: Arc<TunDevice>,
+        metrics: Arc<DaemonMetrics>,
+        disconnect_rx: &mut watch::Receiver<bool>,
+    ) -> String {
+        self.pump_session(tun, metrics, disconnect_rx).await
+    }
+}
+
+pub(crate) fn format_host_header(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if port == 443 {
+        if clean.contains(':') {
+            format!("[{clean}]")
+        } else {
+            clean.to_string()
+        }
+    } else if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+pub(crate) fn clamp_mtu_safe(server_mtu: u16, requested_mtu: u16) -> u16 {
+    if requested_mtu < 576 {
+        server_mtu.min(requested_mtu)
+    } else {
+        server_mtu.clamp(576, requested_mtu)
     }
 }
 
@@ -324,5 +400,36 @@ mod tests {
             cfg.all_dns_domains(),
             vec!["Corp.Internal", "dev.corp.internal"]
         );
+    }
+
+    #[test]
+    fn test_connect_context_redacts_secrets_and_zeroizes() {
+        let mut ctx = ConnectContext {
+            profile: ProfileConfig::default(),
+            host: "vpn.example.com".into(),
+            port: 443,
+            host_header: "vpn.example.com".into(),
+            tls_mode: TlsVerifyMode::SystemRoots,
+            username: "alice".into(),
+            password: "super-secret-password".into(),
+            pre_cookie: Some("secret-cookie".into()),
+            wg_private_key: Some("secret-priv-key".into()),
+            wg_preshared_key: Some("secret-psk".into()),
+            bypass_mark: None,
+            fallback_addr: None,
+            prefer_fallback_addr: false,
+        };
+        let dbg = format!("{ctx:?}");
+        assert!(!dbg.contains("super-secret-password"));
+        assert!(!dbg.contains("secret-cookie"));
+        assert!(!dbg.contains("secret-priv-key"));
+        assert!(!dbg.contains("secret-psk"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        ctx.zeroize();
+        assert!(ctx.password.is_empty());
+        assert_eq!(ctx.pre_cookie.as_deref(), Some(""));
+        assert_eq!(ctx.wg_private_key.as_deref(), Some(""));
+        assert_eq!(ctx.wg_preshared_key.as_deref(), Some(""));
     }
 }

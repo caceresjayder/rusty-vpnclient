@@ -1,10 +1,10 @@
-use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
+use std::hint::black_box;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
@@ -13,12 +13,16 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
-use tokio::task::JoinSet;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
+
+pub use crate::providers::dns_bypass::{
+    build_a_query, collect_bypass_dns_servers, lookup_etc_hosts_from, parse_a_records,
+    resolve_gateway_addr, resolve_gateway_addr_marked, resolve_gateway_with_fallback,
+    resolve_via_dns_servers,
+};
 
 #[derive(Debug, Clone)]
 pub enum TlsVerifyMode {
@@ -40,9 +44,37 @@ enum InnerVerifyMode {
     Insecure,
 }
 
+static RING_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+static SYSTEM_ROOT_VERIFIER: OnceLock<Arc<WebPkiServerVerifier>> = OnceLock::new();
+static SYSTEM_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static INSECURE_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
 #[allow(deprecated)]
 pub fn ring_provider() -> Arc<CryptoProvider> {
-    Arc::new(ring::default_provider())
+    Arc::clone(RING_PROVIDER.get_or_init(|| Arc::new(ring::default_provider())))
+}
+
+fn system_root_verifier(provider: &Arc<CryptoProvider>) -> Result<Arc<WebPkiServerVerifier>> {
+    if let Some(cached) = SYSTEM_ROOT_VERIFIER.get() {
+        return Ok(Arc::clone(cached));
+    }
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    if !native.errors.is_empty() {
+        warn!(
+            count = native.errors.len(),
+            "Some native TLS root certificates failed to load: {:?}", native.errors
+        );
+    }
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let webpki =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+            .build()
+            .context("failed building WebPkiServerVerifier")?;
+    Ok(Arc::clone(SYSTEM_ROOT_VERIFIER.get_or_init(|| webpki)))
 }
 
 impl GatewayCertVerifier {
@@ -52,19 +84,7 @@ impl GatewayCertVerifier {
             TlsVerifyMode::PinnedSha256(fp) => InnerVerifyMode::PinnedSha256(*fp),
             TlsVerifyMode::Insecure => InnerVerifyMode::Insecure,
             TlsVerifyMode::SystemRoots => {
-                let mut roots = RootCertStore::empty();
-                let native = rustls_native_certs::load_native_certs();
-                for cert in native.certs {
-                    let _ = roots.add(cert);
-                }
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let webpki = WebPkiServerVerifier::builder_with_provider(
-                    Arc::new(roots),
-                    Arc::clone(&provider),
-                )
-                .build()
-                .context("failed building WebPkiServerVerifier")?;
-                InnerVerifyMode::SystemRoots(webpki)
+                InnerVerifyMode::SystemRoots(system_root_verifier(&provider)?)
             }
         };
 
@@ -109,6 +129,17 @@ pub fn format_fingerprint_colons(hex64: &str) -> String {
         .join(":")
 }
 
+fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= black_box(x ^ y);
+    }
+    black_box(diff) == 0
+}
+
 impl ServerCertVerifier for GatewayCertVerifier {
     fn verify_server_cert(
         &self,
@@ -122,7 +153,7 @@ impl ServerCertVerifier for GatewayCertVerifier {
             InnerVerifyMode::Insecure => Ok(ServerCertVerified::assertion()),
             InnerVerifyMode::PinnedSha256(expected) => {
                 let actual = Sha256::digest(end_entity.as_ref());
-                if actual.as_slice() == expected.as_slice() {
+                if ct_eq_32(actual.as_slice(), expected) {
                     Ok(ServerCertVerified::assertion())
                 } else {
                     Err(RustlsError::General(format!(
@@ -187,7 +218,7 @@ impl ServerCertVerifier for GatewayCertVerifier {
     }
 }
 
-pub fn build_client_config(mode: &TlsVerifyMode) -> Result<Arc<ClientConfig>> {
+fn build_client_config_uncached(mode: &TlsVerifyMode) -> Result<Arc<ClientConfig>> {
     let verifier = Arc::new(GatewayCertVerifier::new(mode)?);
     let provider = ring_provider();
     let config = ClientConfig::builder_with_provider(provider)
@@ -197,6 +228,27 @@ pub fn build_client_config(mode: &TlsVerifyMode) -> Result<Arc<ClientConfig>> {
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     Ok(Arc::new(config))
+}
+
+pub fn build_client_config(mode: &TlsVerifyMode) -> Result<Arc<ClientConfig>> {
+    match mode {
+        TlsVerifyMode::SystemRoots => {
+            if let Some(cfg) = SYSTEM_CLIENT_CONFIG.get() {
+                return Ok(Arc::clone(cfg));
+            }
+            let cfg = build_client_config_uncached(mode)?;
+            Ok(Arc::clone(SYSTEM_CLIENT_CONFIG.get_or_init(|| cfg)))
+        }
+        TlsVerifyMode::Insecure => {
+            warn!("TLS certificate verification is DISABLED (insecure mode); connection is vulnerable to MITM attacks");
+            if let Some(cfg) = INSECURE_CLIENT_CONFIG.get() {
+                return Ok(Arc::clone(cfg));
+            }
+            let cfg = build_client_config_uncached(mode)?;
+            Ok(Arc::clone(INSECURE_CLIENT_CONFIG.get_or_init(|| cfg)))
+        }
+        TlsVerifyMode::PinnedSha256(_) => build_client_config_uncached(mode),
+    }
 }
 
 /// Applies Linux `SO_MARK` to a socket descriptor so daemon-originated traffic bypasses VPN routing loops.
@@ -218,426 +270,6 @@ pub fn set_socket_mark(fd: RawFd, mark: u32) -> Result<()> {
         anyhow::bail!("setsockopt(SO_MARK=0x{mark:x}) on gateway socket failed: {err}");
     }
     Ok(())
-}
-
-pub async fn resolve_gateway_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    let target = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .with_context(|| format!("DNS lookup for {target} timed out"))?
-    .with_context(|| format!("DNS lookup for {target} failed"))?
-    .collect();
-
-    addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .copied()
-        .or_else(|| addrs.into_iter().next())
-        .with_context(|| format!("DNS lookup for {target} returned no addresses"))
-}
-
-/// Resolves `host` from `/etc/hosts`-style text, preferring IPv4 over IPv6.
-pub fn lookup_etc_hosts_from(contents: &str, host: &str) -> Option<IpAddr> {
-    let target = host.trim().trim_end_matches('.');
-    if target.is_empty() {
-        return None;
-    }
-    let mut first_v6: Option<IpAddr> = None;
-    for line in contents.lines() {
-        let stripped = line.split('#').next().unwrap_or("").trim();
-        if stripped.is_empty() {
-            continue;
-        }
-        let mut parts = stripped.split_whitespace();
-        let Some(ip_str) = parts.next() else {
-            continue;
-        };
-        let Ok(ip) = ip_str.parse::<IpAddr>() else {
-            continue;
-        };
-        if parts.any(|alias| alias.trim_end_matches('.').eq_ignore_ascii_case(target)) {
-            if ip.is_ipv4() {
-                return Some(ip);
-            }
-            if first_v6.is_none() {
-                first_v6 = Some(ip);
-            }
-        }
-    }
-    first_v6
-}
-
-fn lookup_etc_hosts(host: &str) -> Option<IpAddr> {
-    fs::read_to_string("/etc/hosts")
-        .ok()
-        .and_then(|s| lookup_etc_hosts_from(&s, host))
-}
-
-/// Collects non-loopback IPv4 nameservers from the given `resolv.conf`-formatted paths
-/// (e.g. `/run/systemd/resolve/resolv.conf` and `/etc/resolv.conf`), followed by `1.1.1.1`
-/// and `8.8.8.8` fallbacks.
-pub fn collect_bypass_dns_servers(paths: &[&str]) -> Vec<Ipv4Addr> {
-    let mut servers = Vec::new();
-    for path in paths {
-        if let Ok(content) = fs::read_to_string(path) {
-            for line in content.lines() {
-                let stripped = line.split('#').next().unwrap_or("").trim();
-                let mut parts = stripped.split_whitespace();
-                if parts.next() == Some("nameserver") {
-                    if let Some(ip_s) = parts.next() {
-                        if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
-                            if !ip.is_unspecified() && !ip.is_loopback() && !servers.contains(&ip) {
-                                servers.push(ip);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for fb in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)] {
-        if !servers.contains(&fb) {
-            servers.push(fb);
-        }
-    }
-    servers
-}
-
-pub fn build_a_query(id: u16, host: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + host.len());
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&[0x01, 0x00]); // RD=1
-    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
-    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-    for label in host.trim_end_matches('.').split('.') {
-        if label.is_empty() {
-            continue;
-        }
-        let b = label.as_bytes();
-        let len = b.len().min(63);
-        out.push(len as u8);
-        out.extend_from_slice(&b[..len]);
-    }
-    out.push(0);
-    out.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
-    out.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
-    out
-}
-
-fn skip_dns_name(pkt: &[u8], mut offset: usize) -> Option<usize> {
-    for _ in 0..64 {
-        let len = *pkt.get(offset)?;
-        if len == 0 {
-            return Some(offset + 1);
-        }
-        if len & 0xc0 == 0xc0 {
-            return if offset + 1 < pkt.len() {
-                Some(offset + 2)
-            } else {
-                None
-            };
-        }
-        if len > 63 {
-            return None;
-        }
-        offset = offset.checked_add(1 + len as usize)?;
-        if offset > pkt.len() {
-            return None;
-        }
-    }
-    None
-}
-
-pub fn parse_a_records(resp: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>> {
-    if resp.len() < 12 {
-        bail!("truncated DNS response ({} bytes)", resp.len());
-    }
-    let id = u16::from_be_bytes([resp[0], resp[1]]);
-    if id != expected_id {
-        bail!("DNS response ID mismatch (expected {expected_id}, got {id})");
-    }
-    if (resp[2] & 0x80) == 0 {
-        bail!("DNS packet is not a response");
-    }
-    let rcode = resp[3] & 0x0f;
-    if rcode != 0 {
-        bail!("upstream DNS returned RCODE {rcode}");
-    }
-    let qdcount = u16::from_be_bytes([resp[4], resp[5]]);
-    let ancount = u16::from_be_bytes([resp[6], resp[7]]);
-
-    let mut cursor = 12usize;
-    for _ in 0..qdcount {
-        cursor = skip_dns_name(resp, cursor).context("malformed DNS question name")?;
-        if cursor + 4 > resp.len() {
-            bail!("truncated DNS question");
-        }
-        cursor += 4;
-    }
-
-    let mut ips = Vec::new();
-    for _ in 0..ancount {
-        let next = skip_dns_name(resp, cursor).context("malformed DNS answer owner")?;
-        if next + 10 > resp.len() {
-            break;
-        }
-        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
-        let rclass = u16::from_be_bytes([resp[next + 2], resp[next + 3]]);
-        let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
-        let rdata_start = next + 10;
-        let rdata_end = rdata_start + rdlen;
-        if rdata_end > resp.len() {
-            break;
-        }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            let ip = Ipv4Addr::new(
-                resp[rdata_start],
-                resp[rdata_start + 1],
-                resp[rdata_start + 2],
-                resp[rdata_start + 3],
-            );
-            if !ip.is_unspecified() && !ips.contains(&ip) {
-                ips.push(ip);
-            }
-        }
-        cursor = rdata_end;
-    }
-
-    if ips.is_empty() {
-        bail!("no IPv4 A records in DNS response");
-    }
-    Ok(ips)
-}
-
-async fn query_server_a_records(
-    query: &[u8],
-    query_id: u16,
-    server: SocketAddr,
-    so_mark: Option<u32>,
-    deadline: tokio::time::Instant,
-) -> Result<Vec<Ipv4Addr>> {
-    let bind_addr = if server.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let std_sock = std::net::UdpSocket::bind(bind_addr)?;
-    std_sock.set_nonblocking(true)?;
-    if let Some(mark) = so_mark.filter(|&m| m != 0) {
-        set_socket_mark(std_sock.as_raw_fd(), mark)?;
-    }
-    let sock = UdpSocket::from_std(std_sock)?;
-    sock.connect(server).await?;
-    sock.send(query).await?;
-
-    let mut buf = [0u8; 2048];
-    let n = loop {
-        let n = tokio::time::timeout_at(deadline, sock.recv(&mut buf))
-            .await
-            .with_context(|| format!("UDP gateway DNS timeout talking to {server}"))??;
-        if n >= 12 && u16::from_be_bytes([buf[0], buf[1]]) == query_id && (buf[2] & 0x80) != 0 {
-            break n;
-        }
-    };
-
-    if (buf[2] & 0x02) != 0 {
-        return query_server_tcp_a_records(query, query_id, server, so_mark, deadline).await;
-    }
-    parse_a_records(&buf[..n], query_id)
-}
-
-async fn query_server_tcp_a_records(
-    query: &[u8],
-    query_id: u16,
-    server: SocketAddr,
-    so_mark: Option<u32>,
-    deadline: tokio::time::Instant,
-) -> Result<Vec<Ipv4Addr>> {
-    tokio::time::timeout_at(deadline, async {
-        let sock = if server.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        if let Some(mark) = so_mark.filter(|&m| m != 0) {
-            set_socket_mark(sock.as_raw_fd(), mark)?;
-        }
-        let mut stream = sock.connect(server).await?;
-        let qlen = (query.len() as u16).to_be_bytes();
-        stream.write_all(&qlen).await?;
-        stream.write_all(query).await?;
-        stream.flush().await?;
-
-        let mut rlen_b = [0u8; 2];
-        stream.read_exact(&mut rlen_b).await?;
-        let rlen = u16::from_be_bytes(rlen_b) as usize;
-        if !(12..=65535).contains(&rlen) {
-            bail!("invalid TCP DNS length {rlen}");
-        }
-        let mut resp = vec![0u8; rlen];
-        stream.read_exact(&mut resp).await?;
-        parse_a_records(&resp, query_id)
-    })
-    .await
-    .with_context(|| format!("TCP gateway DNS timeout talking to {server}"))?
-}
-
-/// Resolves `host:port` using staggered parallel A-record queries directly against
-/// `servers`, marking sockets with `so_mark` so lookups bypass VPN routing & DNS capture.
-pub async fn resolve_via_dns_servers(
-    host: &str,
-    port: u16,
-    servers: &[SocketAddr],
-    so_mark: Option<u32>,
-) -> Result<SocketAddr> {
-    if servers.is_empty() {
-        bail!("no DNS servers provided for {host}:{port}");
-    }
-    let query_id: u16 = rand::random();
-    let query = build_a_query(query_id, host);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let hedge_stagger = Duration::from_millis(350);
-
-    let mut join_set: JoinSet<(SocketAddr, Result<Vec<Ipv4Addr>>)> = JoinSet::new();
-    let mut next_idx = 0usize;
-    let mut errors = Vec::new();
-
-    let spawn_srv = |join_set: &mut JoinSet<(SocketAddr, Result<Vec<Ipv4Addr>>)>,
-                     srv: SocketAddr| {
-        let q = query.clone();
-        join_set.spawn(async move {
-            let res = query_server_a_records(&q, query_id, srv, so_mark, deadline).await;
-            (srv, res)
-        });
-    };
-
-    spawn_srv(&mut join_set, servers[next_idx]);
-    next_idx += 1;
-
-    while !join_set.is_empty() || next_idx < servers.len() {
-        if next_idx < servers.len() {
-            let wait_until = (tokio::time::Instant::now() + hedge_stagger).min(deadline);
-            tokio::select! {
-                res = join_set.join_next() => {
-                    match res {
-                        Some(Ok((_srv, Ok(ips)))) => {
-                            join_set.abort_all();
-                            return Ok(SocketAddr::V4(SocketAddrV4::new(ips[0], port)));
-                        }
-                        Some(Ok((srv, Err(e)))) => {
-                            errors.push(format!("{srv}: {e:#}"));
-                            if next_idx < servers.len() && tokio::time::Instant::now() < deadline {
-                                spawn_srv(&mut join_set, servers[next_idx]);
-                                next_idx += 1;
-                            }
-                        }
-                        Some(Err(je)) => errors.push(format!("task error: {je}")),
-                        None => break,
-                    }
-                }
-                _ = tokio::time::sleep_until(wait_until) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    if next_idx < servers.len() {
-                        spawn_srv(&mut join_set, servers[next_idx]);
-                        next_idx += 1;
-                    }
-                }
-            }
-        } else {
-            tokio::select! {
-                res = join_set.join_next() => {
-                    match res {
-                        Some(Ok((_srv, Ok(ips)))) => {
-                            join_set.abort_all();
-                            return Ok(SocketAddr::V4(SocketAddrV4::new(ips[0], port)));
-                        }
-                        Some(Ok((srv, Err(e)))) => errors.push(format!("{srv}: {e:#}")),
-                        Some(Err(je)) => errors.push(format!("task error: {je}")),
-                        None => break,
-                    }
-                }
-                _ = tokio::time::sleep_until(deadline) => break,
-            }
-        }
-    }
-
-    join_set.abort_all();
-    bail!(
-        "marked DNS lookup for {host}:{port} failed: [{}]",
-        errors.join("; ")
-    )
-}
-
-/// Resolves a VPN gateway address safely, bypassing VPN `output_nat` and `rvpn0` routing
-/// via `SO_MARK = bypass_mark` when active.
-pub async fn resolve_gateway_addr_marked(
-    host: &str,
-    port: u16,
-    bypass_mark: Option<u32>,
-) -> Result<SocketAddr> {
-    let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    if let Some(ip) = lookup_etc_hosts(clean_host) {
-        return Ok(SocketAddr::new(ip, port));
-    }
-
-    if let Some(mark) = bypass_mark.filter(|&m| m != 0) {
-        let targets: Vec<SocketAddr> =
-            collect_bypass_dns_servers(&["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"])
-                .into_iter()
-                .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, 53)))
-                .collect();
-
-        match resolve_via_dns_servers(clean_host, port, &targets, Some(mark)).await {
-            Ok(addr) => return Ok(addr),
-            Err(e) => {
-                debug!(
-                    "marked gateway DNS lookup for {host}:{port} failed ({e:#}); falling back to system resolver"
-                );
-            }
-        }
-    }
-
-    resolve_gateway_addr(host, port).await
-}
-
-/// Resolves the gateway address, preferring `fallback_addr` immediately when `prefer_fallback`
-/// is set (e.g. fast reconnect attempt #1 or cookie-expiry retry), and falling back to
-/// `fallback_addr` if DNS resolution fails.
-pub async fn resolve_gateway_with_fallback(
-    host: &str,
-    port: u16,
-    bypass_mark: Option<u32>,
-    fallback_addr: Option<SocketAddr>,
-    prefer_fallback: bool,
-) -> Result<SocketAddr> {
-    if prefer_fallback {
-        if let Some(fb) = fallback_addr {
-            debug!("Reusing cached gateway IP {fb} for {host}:{port}");
-            return Ok(fb);
-        }
-    }
-
-    match resolve_gateway_addr_marked(host, port, bypass_mark).await {
-        Ok(addr) => Ok(addr),
-        Err(dns_err) => {
-            if let Some(fb) = fallback_addr {
-                warn!(
-                    "DNS lookup for {host}:{port} failed ({dns_err:#}); reusing cached gateway IP {fb}"
-                );
-                Ok(fb)
-            } else {
-                Err(dns_err)
-            }
-        }
-    }
 }
 
 /// Applies Linux `TCP_USER_TIMEOUT` and `SO_KEEPALIVE` probe timers on long-lived
@@ -800,7 +432,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pinned_and_system_roots_verification() {
+    async fn test_pinned_and_system_roots_verification_and_caching() {
+        let cfg1 = build_client_config(&TlsVerifyMode::SystemRoots).unwrap();
+        let cfg2 = build_client_config(&TlsVerifyMode::SystemRoots).unwrap();
+        assert!(Arc::ptr_eq(&cfg1, &cfg2));
+
         let (cert, key, fp) = make_test_cert();
         let provider = ring_provider();
         let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -827,21 +463,18 @@ mod tests {
             }
         });
 
-        // 1. SystemRoots should fail on self-signed cert and mention fingerprint
         let err = connect_tls("127.0.0.1", port, &TlsVerifyMode::SystemRoots)
             .await
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains(&hex::encode(fp)), "unexpected error: {msg}");
 
-        // 2. Wrong pin should fail
         let wrong_fp = [0u8; 32];
         let err_pin = connect_tls("127.0.0.1", port, &TlsVerifyMode::PinnedSha256(wrong_fp))
             .await
             .unwrap_err();
         assert!(format!("{err_pin:#}").contains(&hex::encode(fp)));
 
-        // 3. Correct pin should succeed
         let mut stream = connect_tls("127.0.0.1", port, &TlsVerifyMode::PinnedSha256(fp))
             .await
             .unwrap();
@@ -875,93 +508,6 @@ mod tests {
 
         assert_eq!(extract_untrusted_cert_fingerprint("some other error"), None);
         assert!(format_fingerprint_colons(hex64).starts_with("01:23:45:67:"));
-    }
-
-    #[test]
-    fn test_lookup_etc_hosts_and_collect_bypass_dns_servers() {
-        let hosts = "\
-127.0.0.1 localhost
-::1 localhost ip6-localhost
-10.20.30.40 VPN.Example.Local # comment
-fe80::1 vpn.example.local
-";
-        assert_eq!(
-            lookup_etc_hosts_from(hosts, "vpn.example.local"),
-            Some(IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40)))
-        );
-        assert_eq!(lookup_etc_hosts_from(hosts, "missing.local"), None);
-
-        let dir = std::env::temp_dir().join(format!("rvpn-bypass-dns-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let p1 = dir.join("resolved.conf");
-        let p2 = dir.join("resolv.conf");
-        fs::write(&p1, "nameserver 192.168.50.250\nnameserver 127.0.0.53\n").unwrap();
-        fs::write(
-            &p2,
-            "nameserver 127.0.0.54\nnameserver 0.0.0.0\nnameserver 9.9.9.9\n",
-        )
-        .unwrap();
-        let servers = collect_bypass_dns_servers(&[p1.to_str().unwrap(), p2.to_str().unwrap()]);
-        let _ = fs::remove_dir_all(&dir);
-
-        assert_eq!(
-            servers,
-            vec![
-                Ipv4Addr::new(192, 168, 50, 250),
-                Ipv4Addr::new(9, 9, 9, 9),
-                Ipv4Addr::new(1, 1, 1, 1),
-                Ipv4Addr::new(8, 8, 8, 8),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_resolve_via_dns_servers_and_fallback() {
-        // Mock UDP DNS server returning CNAME + A record (compressed pointers)
-        let srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let srv_addr = srv.local_addr().unwrap();
-        let srv_c = Arc::clone(&srv);
-        let srv_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            if let Ok((n, peer)) = srv_c.recv_from(&mut buf).await {
-                if n >= 12 {
-                    let mut resp = buf[..n].to_vec();
-                    resp[2] = 0x81;
-                    resp[3] = 0x80;
-                    resp[6..8].copy_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2
-                                                                     // Answer 1: CNAME -> alias.example.com
-                    resp.extend_from_slice(&[0xc0, 0x0c]);
-                    resp.extend_from_slice(&5u16.to_be_bytes());
-                    resp.extend_from_slice(&1u16.to_be_bytes());
-                    resp.extend_from_slice(&60u32.to_be_bytes());
-                    let alias = [5, b'a', b'l', b'i', b'a', b's', 0xc0, 0x10];
-                    resp.extend_from_slice(&(alias.len() as u16).to_be_bytes());
-                    resp.extend_from_slice(&alias);
-                    // Answer 2: A -> 203.0.113.42
-                    resp.extend_from_slice(&[0xc0, 0x0c]);
-                    resp.extend_from_slice(&1u16.to_be_bytes());
-                    resp.extend_from_slice(&1u16.to_be_bytes());
-                    resp.extend_from_slice(&60u32.to_be_bytes());
-                    resp.extend_from_slice(&4u16.to_be_bytes());
-                    resp.extend_from_slice(&[203, 0, 113, 42]);
-                    let _ = srv_c.send_to(&resp, peer).await;
-                }
-            }
-        });
-
-        let got = resolve_via_dns_servers("vpn.example.com", 443, &[srv_addr], None)
-            .await
-            .unwrap();
-        assert_eq!(got, SocketAddr::from(([203, 0, 113, 42], 443)));
-
-        let fb = SocketAddr::from(([198, 51, 100, 9], 443));
-        let cached =
-            resolve_gateway_with_fallback("unresolvable.invalid", 443, None, Some(fb), true)
-                .await
-                .unwrap();
-        assert_eq!(cached, fb);
-
-        srv_task.abort();
     }
 
     #[tokio::test]

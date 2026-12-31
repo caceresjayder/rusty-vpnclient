@@ -23,7 +23,7 @@ pub enum FrameError {
     Io(#[from] std::io::Error),
 }
 
-pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
+pub fn encode_frame_into(payload: &[u8], out: &mut Vec<u8>) -> Result<(), FrameError> {
     if payload.is_empty() {
         return Err(FrameError::EmptyPayload);
     }
@@ -32,12 +32,50 @@ pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     }
     let size = payload.len() as u16;
     let total = size + HEADER_LEN as u16;
-    let mut out = Vec::with_capacity(total as usize);
+    out.reserve(total as usize);
     out.extend_from_slice(&total.to_be_bytes());
     out.extend_from_slice(&FORTI_MAGIC.to_be_bytes());
     out.extend_from_slice(&size.to_be_bytes());
     out.extend_from_slice(payload);
+    Ok(())
+}
+
+pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
+    let mut out = Vec::with_capacity(payload.len() + HEADER_LEN);
+    encode_frame_into(payload, &mut out)?;
     Ok(out)
+}
+
+/// Decodes one FortiGate 0x5050 frame from `raw`, returning `Ok(Some(consumed_bytes))` with the
+/// payload copied into `out`, `Ok(None)` if incomplete, or `Err` on HTTP error/invalid header.
+pub fn try_decode_frame(raw: &[u8], out: &mut Vec<u8>) -> Result<Option<usize>, FrameError> {
+    if raw.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    if raw.starts_with(b"HTTP/") {
+        let snippet_len = raw.len().min(2048);
+        let text = String::from_utf8_lossy(&raw[..snippet_len])
+            .trim()
+            .to_string();
+        return Err(FrameError::GatewayHttpError(text));
+    }
+    let total = u16::from_be_bytes([raw[0], raw[1]]);
+    let magic = u16::from_be_bytes([raw[2], raw[3]]);
+    let size = u16::from_be_bytes([raw[4], raw[5]]);
+    if magic != FORTI_MAGIC
+        || size == 0
+        || (size as usize) > MAX_FRAME_PAYLOAD
+        || total != size.saturating_add(HEADER_LEN as u16)
+    {
+        return Err(FrameError::InvalidHeader { total, magic, size });
+    }
+    let total_usize = total as usize;
+    if raw.len() < total_usize {
+        return Ok(None);
+    }
+    out.clear();
+    out.extend_from_slice(&raw[HEADER_LEN..total_usize]);
+    Ok(Some(total_usize))
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(
@@ -81,8 +119,22 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         return Err(FrameError::InvalidHeader { total, magic, size });
     }
 
-    buf.resize(size as usize, 0);
-    reader.read_exact(buf).await?;
+    buf.clear();
+    buf.reserve(size as usize);
+    let mut remaining = size as usize;
+    let mut tmp = [0u8; 2048];
+    while remaining > 0 {
+        let to_read = remaining.min(tmp.len());
+        let n = reader.read(&mut tmp[..to_read]).await?;
+        if n == 0 {
+            return Err(FrameError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading FortiGate frame payload",
+            )));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        remaining -= n;
+    }
     Ok(())
 }
 
@@ -101,7 +153,6 @@ mod tests {
         assert_eq!(&encoded[2..4], &0x5050u16.to_be_bytes());
         assert_eq!(&encoded[4..6], &(payload.len() as u16).to_be_bytes());
 
-        // Write in two fragmented pieces
         let half = encoded.len() / 2;
         server.write_all(&encoded[..half]).await.unwrap();
         server.flush().await.unwrap();

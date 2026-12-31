@@ -1,26 +1,49 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::fmt;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
-use tokio::io::AsyncWriteExt;
+use anyhow::{bail, Result};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::config::validate_http_header_value;
 use crate::providers::fortinet::xml::{parse_vpn_xml, VpnXmlConfig};
 pub use crate::providers::http_util::percent_encode_form;
 use crate::providers::http_util::{
-    build_cookie_header, send_http_logout_request, send_http_request, HttpEndpoint,
+    build_cookie_header, merge_cookies, send_http_logout_request, send_http_request,
+    send_http_upgrade_request, HttpEndpoint,
 };
-use crate::providers::tls::{connect_tunnel_tls_addr_marked, TlsVerifyMode};
 
-const USER_AGENT: &str = "Mozilla/5.0 SV1";
+pub const USER_AGENT: &str = "Mozilla/5.0 SV1";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Credentials {
     pub username: String,
     pub password: String,
     pub realm: Option<String>,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("realm", &self.realm)
+            .finish()
+    }
+}
+
+impl Zeroize for Credentials {
+    fn zeroize(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +55,7 @@ pub struct OtpChallenge {
     pub magic: String,
     pub tokeninfo: String,
     pub chal_msg: String,
+    pub cookie_jar: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,20 +64,24 @@ pub enum LoginOutcome {
     Challenge(OtpChallenge),
 }
 
-pub fn build_login_step1_body(creds: &Credentials) -> String {
+pub fn build_login_step1_body(creds: &Credentials) -> Zeroizing<String> {
     let realm = creds.realm.as_deref().unwrap_or("");
-    format!(
+    Zeroizing::new(format!(
         "ajax=1&username={}&realm={}&credential={}",
         percent_encode_form(&creds.username),
         percent_encode_form(realm),
         percent_encode_form(&creds.password),
-    )
+    ))
 }
 
-pub fn build_login_step2_body(creds: &Credentials, chal: &OtpChallenge, code: &str) -> String {
+pub fn build_login_step2_body(
+    creds: &Credentials,
+    chal: &OtpChallenge,
+    code: &str,
+) -> Zeroizing<String> {
     let realm = creds.realm.as_deref().unwrap_or("");
     // Keep `magic` as the final parameter for FortiGate push/token workflows
-    format!(
+    Zeroizing::new(format!(
         "ajax=1&username={}&realm={}&reqid={}&polid={}&grp={}&portal={}&peer=&code={}&code2=&magic={}",
         percent_encode_form(&creds.username),
         percent_encode_form(realm),
@@ -63,20 +91,83 @@ pub fn build_login_step2_body(creds: &Credentials, chal: &OtpChallenge, code: &s
         percent_encode_form(&chal.portal),
         percent_encode_form(code.trim()),
         percent_encode_form(&chal.magic),
+    ))
+}
+
+fn is_known_logincheck_key(k: &str) -> bool {
+    matches!(
+        k,
+        "ret"
+            | "reqid"
+            | "polid"
+            | "grp"
+            | "portal"
+            | "magic"
+            | "tokeninfo"
+            | "chal_msg"
+            | "msg"
+            | "err"
+            | "redir"
+            | "status"
+            | "err_code"
+            | "peer"
+            | "realm"
+            | "url"
+            | "error"
+            | "reason"
+            | "saml"
+            | "sid"
+            | "fgt_auth"
+            | "redir_url"
+            | "groups"
     )
 }
 
-/// Parses FortiGate `/remote/logincheck` key=value pairs (`ret=...,reqid=...,magic=...`).
+fn is_free_text_logincheck_key(k: &str) -> bool {
+    matches!(k, "msg" | "chal_msg" | "err" | "error" | "reason")
+}
+
+/// Parses FortiGate `/remote/logincheck` key=value pairs (`ret=...,reqid=...,magic=...`),
+/// preserving commas and embedded `=` text inside free-text fields like `msg` and `chal_msg`.
 pub fn parse_logincheck_fields(body: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, String> = HashMap::new();
     for line in body.lines() {
+        let mut current_key: Option<String> = None;
         for part in line.split(',') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                map.insert(k.trim().to_string(), v.trim().to_string());
+            let starts_new_field = if let Some((k_raw, v_raw)) = trimmed.split_once('=') {
+                let k = k_raw.trim();
+                let valid_ident = !k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                let accept = valid_ident
+                    && match current_key.as_deref() {
+                        None => true,
+                        Some(prev) if is_free_text_logincheck_key(prev) => {
+                            is_known_logincheck_key(k)
+                        }
+                        Some(_) => is_known_logincheck_key(k),
+                    };
+                if accept {
+                    Some((k.to_string(), v_raw.trim().to_string()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((k, v)) = starts_new_field {
+                current_key = Some(k.clone());
+                map.insert(k, v);
+            } else if let Some(ref key) = current_key {
+                if let Some(existing) = map.get_mut(key) {
+                    existing.push_str(", ");
+                    existing.push_str(trimmed);
+                }
             }
         }
     }
@@ -86,7 +177,7 @@ pub fn parse_logincheck_fields(body: &str) -> HashMap<String, String> {
 fn extract_svpn_cookie(cookies: &[(String, String)]) -> Option<String> {
     let mut found = None;
     for (k, v) in cookies {
-        if k == "SVPNCOOKIE" && !v.is_empty() && v != "\"\"" && v != "null" {
+        if k == "SVPNCOOKIE" && !v.is_empty() && v != "\"\"" && v != "null" && v != "deleted" {
             found = Some(v.clone());
         }
     }
@@ -134,29 +225,14 @@ fn format_fortigate_http_error(stage: &str, status: u16, body: &[u8]) -> String 
     }
 }
 
-pub async fn login_step1(
-    tls_mode: &TlsVerifyMode,
-    resolved_addr: SocketAddr,
-    host: &str,
-    host_header: &str,
-    creds: &Credentials,
-    bypass_mark: Option<u32>,
-) -> Result<LoginOutcome> {
-    let ep = HttpEndpoint {
-        tls_mode,
-        resolved_addr,
-        host,
-        host_header,
-        bypass_mark,
-        user_agent: USER_AGENT,
-    };
+pub async fn login_step1(ep: &HttpEndpoint<'_>, creds: &Credentials) -> Result<LoginOutcome> {
     let login_path = match creds.realm.as_deref().filter(|r| !r.is_empty()) {
         Some(r) => format!("/remote/login?realm={}", percent_encode_form(r)),
         None => "/remote/login".to_string(),
     };
     let mut cookie_jar = Vec::new();
     if let Ok(pre_resp) = send_http_request(
-        &ep,
+        ep,
         "GET",
         &login_path,
         None,
@@ -167,13 +243,13 @@ pub async fn login_step1(
     )
     .await
     {
-        cookie_jar.extend(pre_resp.set_cookies());
+        merge_cookies(&mut cookie_jar, pre_resp.set_cookies());
     }
 
     let cookie_hdr = build_cookie_header(&cookie_jar);
     let body = build_login_step1_body(creds);
     let resp = send_http_request(
-        &ep,
+        ep,
         "POST",
         "/remote/logincheck",
         Some(&cookie_hdr),
@@ -193,8 +269,10 @@ pub async fn login_step1(
 
     let resp_cookies = resp.set_cookies();
     if let Some(svpn) = extract_svpn_cookie(&resp_cookies) {
+        validate_http_header_value(&svpn, "FortiGate SVPNCOOKIE")?;
         return Ok(LoginOutcome::Authenticated(svpn));
     }
+    merge_cookies(&mut cookie_jar, resp_cookies);
 
     let text = String::from_utf8_lossy(&resp.body);
     let fields = parse_logincheck_fields(&text);
@@ -214,6 +292,7 @@ pub async fn login_step1(
             magic: fields.get("magic").cloned().unwrap_or_default(),
             tokeninfo: fields.get("tokeninfo").cloned().unwrap_or_default(),
             chal_msg: fields.get("chal_msg").cloned().unwrap_or_default(),
+            cookie_jar,
         }));
     }
 
@@ -225,31 +304,24 @@ pub async fn login_step1(
     bail!("FortiGate authentication rejected (ret={ret}): {err_detail}");
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn login_step2_otp(
-    tls_mode: &TlsVerifyMode,
-    resolved_addr: SocketAddr,
-    host: &str,
-    host_header: &str,
+    ep: &HttpEndpoint<'_>,
     creds: &Credentials,
     chal: &OtpChallenge,
     code: &str,
-    bypass_mark: Option<u32>,
 ) -> Result<String> {
-    let ep = HttpEndpoint {
-        tls_mode,
-        resolved_addr,
-        host,
-        host_header,
-        bypass_mark,
-        user_agent: USER_AGENT,
+    let cookie_hdr = build_cookie_header(&chal.cookie_jar);
+    let cookie_opt = if cookie_hdr.is_empty() {
+        None
+    } else {
+        Some(cookie_hdr.as_str())
     };
     let body = build_login_step2_body(creds, chal, code);
     let resp = send_http_request(
-        &ep,
+        ep,
         "POST",
         "/remote/logincheck",
-        None,
+        cookie_opt,
         Some("application/x-www-form-urlencoded"),
         &[],
         Some(&body),
@@ -266,6 +338,7 @@ pub async fn login_step2_otp(
 
     let resp_cookies = resp.set_cookies();
     if let Some(svpn) = extract_svpn_cookie(&resp_cookies) {
+        validate_http_header_value(&svpn, "FortiGate SVPNCOOKIE")?;
         return Ok(svpn);
     }
 
@@ -280,25 +353,10 @@ pub async fn login_step2_otp(
     bail!("FortiGate 2FA failed (ret={ret}): {err_detail}");
 }
 
-pub async fn fetch_vpn_xml(
-    tls_mode: &TlsVerifyMode,
-    resolved_addr: SocketAddr,
-    host: &str,
-    host_header: &str,
-    cookie: &str,
-    bypass_mark: Option<u32>,
-) -> Result<VpnXmlConfig> {
-    let ep = HttpEndpoint {
-        tls_mode,
-        resolved_addr,
-        host,
-        host_header,
-        bypass_mark,
-        user_agent: USER_AGENT,
-    };
-    let cookie_hdr = format!("SVPNCOOKIE={cookie}");
+pub async fn fetch_vpn_xml(ep: &HttpEndpoint<'_>, cookie: &str) -> Result<VpnXmlConfig> {
+    let cookie_hdr = Zeroizing::new(format!("SVPNCOOKIE={cookie}"));
     let resp = send_http_request(
-        &ep,
+        ep,
         "GET",
         "/remote/fortisslvpn_xml",
         Some(&cookie_hdr),
@@ -328,51 +386,29 @@ pub async fn fetch_vpn_xml(
 }
 
 pub async fn open_tunnel_stream(
-    tls_mode: &TlsVerifyMode,
-    resolved_addr: SocketAddr,
-    host: &str,
-    host_header: &str,
+    ep: &HttpEndpoint<'_>,
     cookie: &str,
-    bypass_mark: Option<u32>,
 ) -> Result<TlsStream<TcpStream>> {
-    let mut stream =
-        connect_tunnel_tls_addr_marked(resolved_addr, host, tls_mode, bypass_mark).await?;
-    let req = format!(
-        "GET /remote/sslvpn-tunnel HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         User-Agent: {USER_AGENT}\r\n\
-         Accept: */*\r\n\
-         Pragma: no-cache\r\n\
-         Cache-Control: no-store, no-cache, must-revalidate\r\n\
-         Cookie: SVPNCOOKIE={cookie}\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .context("failed sending /remote/sslvpn-tunnel upgrade request")?;
-    stream.flush().await.ok();
-    Ok(stream)
+    validate_http_header_value(cookie, "FortiGate SVPNCOOKIE")?;
+    let cookie_hdr = Zeroizing::new(format!("SVPNCOOKIE={cookie}"));
+    send_http_upgrade_request(
+        ep,
+        "GET",
+        "/remote/sslvpn-tunnel",
+        Some(&cookie_hdr),
+        &[
+            ("Accept", "*/*"),
+            ("Pragma", "no-cache"),
+            ("Cache-Control", "no-store, no-cache, must-revalidate"),
+        ],
+    )
+    .await
 }
 
-pub async fn logout(
-    tls_mode: &TlsVerifyMode,
-    resolved_addr: SocketAddr,
-    host: &str,
-    host_header: &str,
-    cookie: &str,
-    bypass_mark: Option<u32>,
-) -> Result<()> {
-    let ep = HttpEndpoint {
-        tls_mode,
-        resolved_addr,
-        host,
-        host_header,
-        bypass_mark,
-        user_agent: USER_AGENT,
-    };
-    let cookie_hdr = format!("SVPNCOOKIE={cookie}");
+pub async fn logout(ep: &HttpEndpoint<'_>, cookie: &str) -> Result<()> {
+    let cookie_hdr = Zeroizing::new(format!("SVPNCOOKIE={cookie}"));
     let _ = send_http_logout_request(
-        &ep,
+        ep,
         "GET",
         "/remote/logout",
         Some(&cookie_hdr),
@@ -389,30 +425,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_percent_encode_form_special_chars() {
-        assert_eq!(
-            percent_encode_form("p@ss&w+o=r%d 1!"),
-            "p%40ss%26w%2Bo%3Dr%25d+1%21"
-        );
-    }
-
-    #[test]
-    fn test_parse_logincheck_2fa_response() {
-        let body = "ret=3,reqid=123456789,polid=1-3-0000abcd,grp=VPN_Default,portal=users,magic=3-0000abcd,tokeninfo=alice@corp.com,chal_msg=Enter OTP";
+    fn test_parse_logincheck_2fa_and_commas_in_messages() {
+        let body = "ret=3,reqid=123456789,polid=1-3-0000abcd,grp=VPN_Default,portal=users,chal_msg=Enter OTP, or approve push (foo=bar),magic=3-0000abcd,tokeninfo=alice@corp.com";
         let fields = parse_logincheck_fields(body);
         assert_eq!(fields.get("ret").unwrap(), "3");
         assert_eq!(fields.get("reqid").unwrap(), "123456789");
+        assert_eq!(
+            fields.get("chal_msg").unwrap(),
+            "Enter OTP, or approve push (foo=bar)"
+        );
+        assert!(!fields.contains_key("foo"));
         assert_eq!(fields.get("magic").unwrap(), "3-0000abcd");
         assert_eq!(fields.get("tokeninfo").unwrap(), "alice@corp.com");
     }
 
     #[test]
-    fn test_step2_body_has_magic_last() {
+    fn test_step2_body_has_magic_last_and_creds_redacted() {
         let creds = Credentials {
             username: "alice".into(),
             password: "secret".into(),
             realm: Some("emp".into()),
         };
+        let dbg = format!("{creds:?}");
+        assert!(!dbg.contains("secret"));
+        assert!(dbg.contains("[REDACTED]"));
+
         let chal = OtpChallenge {
             reqid: "123".into(),
             polid: "p1".into(),
@@ -421,6 +458,7 @@ mod tests {
             magic: "mag-999".into(),
             tokeninfo: "".into(),
             chal_msg: "".into(),
+            cookie_jar: vec![],
         };
         let body = build_login_step2_body(&creds, &chal, "654321");
         assert!(body.ends_with("&magic=mag-999"));
@@ -428,9 +466,10 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_svpn_cookie_ignores_empty() {
+    fn test_extract_svpn_cookie_ignores_empty_and_deleted() {
         let cookies = vec![
             ("SVPNCOOKIE".into(), "".into()),
+            ("SVPNCOOKIE".into(), "deleted".into()),
             ("OTHER".into(), "foo".into()),
             ("SVPNCOOKIE".into(), "abc123token".into()),
         ];
@@ -438,6 +477,9 @@ mod tests {
             extract_svpn_cookie(&cookies).as_deref(),
             Some("abc123token")
         );
+
+        let only_deleted = vec![("SVPNCOOKIE".into(), "deleted".into())];
+        assert_eq!(extract_svpn_cookie(&only_deleted), None);
     }
 
     #[test]

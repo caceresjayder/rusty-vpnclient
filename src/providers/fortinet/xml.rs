@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use crate::providers::http_util::decode_xml_general_ref;
 pub use crate::providers::{netmask_to_prefix, SplitTunnelRoute};
 
 #[derive(Debug, Clone, Default)]
@@ -19,13 +20,14 @@ pub struct VpnXmlConfig {
 
 pub fn parse_vpn_xml(xml: &str) -> Result<VpnXmlConfig> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(false);
 
     let mut cfg = VpnXmlConfig::default();
     let mut in_ipv4 = false;
     let mut in_split_tunnel = false;
     let mut in_route = false;
     let mut current_tag: Option<String> = None;
+    let mut text_buf = String::new();
     let mut pending_dest: Option<String> = None;
     let mut pending_mask: Option<String> = None;
 
@@ -45,6 +47,7 @@ pub fn parse_vpn_xml(xml: &str) -> Result<VpnXmlConfig> {
                     _ => {}
                 }
                 handle_element_attrs(e, in_ipv4, in_split_tunnel, &mut cfg)?;
+                text_buf.clear();
                 current_tag = Some(name);
             }
             Ok(Event::Empty(ref e)) => {
@@ -52,20 +55,28 @@ pub fn parse_vpn_xml(xml: &str) -> Result<VpnXmlConfig> {
             }
             Ok(Event::Text(ref e)) => {
                 if in_route {
-                    let text = e
-                        .xml10_content()
-                        .context("invalid XML text")?
-                        .trim()
-                        .to_string();
-                    match current_tag.as_deref() {
-                        Some("dest") => pending_dest = Some(text),
-                        Some("mask") => pending_mask = Some(text),
-                        _ => {}
-                    }
+                    let text = e.xml10_content().context("invalid XML text")?;
+                    text_buf.push_str(&text);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if in_route {
+                    text_buf.push_str(&decode_xml_general_ref(e));
                 }
             }
             Ok(Event::End(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if in_route {
+                    let trimmed = text_buf.trim().to_string();
+                    if !trimmed.is_empty() {
+                        match current_tag.as_deref() {
+                            Some("dest") => pending_dest = Some(trimmed),
+                            Some("mask") => pending_mask = Some(trimmed),
+                            _ => {}
+                        }
+                    }
+                }
+                text_buf.clear();
                 match name.as_str() {
                     "ipv4" => in_ipv4 = false,
                     "split-tunnel-info" => in_split_tunnel = false,

@@ -2,26 +2,33 @@ pub mod framing;
 pub mod http;
 pub mod xml;
 
+use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::watch;
 use tokio_rustls::client::TlsStream;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::config::validate_http_header_value;
 use crate::ipc::DaemonMetrics;
 use crate::net::tun::TunDevice;
-use crate::providers::fortinet::http::{Credentials, LoginOutcome, OtpChallenge};
+use crate::providers::fortinet::http::{Credentials, LoginOutcome, OtpChallenge, USER_AGENT};
 use crate::providers::fortinet::xml::VpnXmlConfig;
-use crate::providers::ppp::{PppConfig, PppEngine, PppOutcome};
+use crate::providers::http_util::HttpEndpoint;
+use crate::providers::ppp::{negotiate_ppp, PppConfig, PppEngine, PppFrameIo, PppOutcome};
+use crate::providers::stream_tunnel::{
+    run_stream_tunnel, FrameAction, PacketIo, RxBuffer, StreamTunnelHandler,
+};
 use crate::providers::tls::{self, TlsVerifyMode};
-use crate::providers::{wait_disconnect, AbortOnDrop, TunnelConfig};
+use crate::providers::TunnelConfig;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FortiConnectOptions {
     pub host: String,
     pub port: u16,
@@ -35,6 +42,40 @@ pub struct FortiConnectOptions {
     pub bypass_mark: Option<u32>,
     pub fallback_addr: Option<SocketAddr>,
     pub prefer_fallback_addr: bool,
+}
+
+impl fmt::Debug for FortiConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FortiConnectOptions")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("host_header", &self.host_header)
+            .field("tls_mode", &self.tls_mode)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("realm", &self.realm)
+            .field("pre_cookie", &self.pre_cookie.as_ref().map(|_| "[REDACTED]"))
+            .field("requested_mtu", &self.requested_mtu)
+            .field("bypass_mark", &self.bypass_mark)
+            .field("fallback_addr", &self.fallback_addr)
+            .field("prefer_fallback_addr", &self.prefer_fallback_addr)
+            .finish()
+    }
+}
+
+impl Zeroize for FortiConnectOptions {
+    fn zeroize(&mut self) {
+        self.password.zeroize();
+        if let Some(ref mut c) = self.pre_cookie {
+            c.zeroize();
+        }
+    }
+}
+
+impl Drop for FortiConnectOptions {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 pub struct FortiSession {
@@ -51,142 +92,193 @@ pub struct FortiSession {
     pub ppp: PppEngine,
 }
 
+impl Zeroize for FortiSession {
+    fn zeroize(&mut self) {
+        self.cookie.zeroize();
+    }
+}
+
+impl Drop for FortiSession {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+struct FortiPppTransport<'a, S>(&'a mut S);
+
+impl<S: AsyncRead + AsyncWrite + Unpin> PppFrameIo for FortiPppTransport<'_, S> {
+    async fn read_frame<'a>(&'a mut self, buf: &'a mut Vec<u8>) -> Result<()> {
+        framing::read_frame(self.0, buf).await?;
+        Ok(())
+    }
+
+    async fn write_frame<'a>(&'a mut self, frame: &'a [u8]) -> Result<()> {
+        framing::write_frame(self.0, frame).await?;
+        Ok(())
+    }
+}
+
+struct FortiStreamHandler<'a> {
+    ppp: &'a mut PppEngine,
+    scratch: Vec<u8>,
+    frame_buf: Vec<u8>,
+}
+
+impl StreamTunnelHandler for FortiStreamHandler<'_> {
+    fn label(&self) -> &'static str {
+        "FortiGate"
+    }
+
+    fn encode_tx_ip(&mut self, ip_pkt: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        PppEngine::encode_ip_packet_into(ip_pkt, &mut self.scratch);
+        framing::encode_frame_into(&self.scratch, out)?;
+        Ok(true)
+    }
+
+    fn try_decode_rx(
+        &mut self,
+        rx_buf: &mut RxBuffer,
+        rx_pkt: &mut Vec<u8>,
+        ctrl_out: &mut Vec<u8>,
+    ) -> Result<Option<FrameAction>> {
+        let Some(consumed) = framing::try_decode_frame(rx_buf.unread(), &mut self.frame_buf)?
+        else {
+            return Ok(None);
+        };
+        rx_buf.consume(consumed);
+
+        // Fast path for IPv4 packets once PPP is Up (no PPP state mutation or Vec alloc).
+        if self.ppp.try_copy_ip_fast(&self.frame_buf, rx_pkt) {
+            return Ok(Some(FrameAction::IpPacket));
+        }
+
+        match self.ppp.handle_frame(&self.frame_buf) {
+            Ok(PppOutcome::IpPacket(pkt)) => {
+                rx_pkt.clear();
+                rx_pkt.extend_from_slice(&pkt);
+                Ok(Some(FrameAction::IpPacket))
+            }
+            Ok(PppOutcome::Send(frames)) | Ok(PppOutcome::Up { frames, .. }) => {
+                for f in frames {
+                    framing::encode_frame_into(&f, ctrl_out)?;
+                }
+                Ok(Some(FrameAction::Control))
+            }
+            Ok(PppOutcome::Terminate { frames }) => {
+                for f in frames {
+                    let _ = framing::encode_frame_into(&f, ctrl_out);
+                }
+                Ok(Some(FrameAction::Terminate(
+                    "Gateway sent PPP Terminate-Request".to_string(),
+                )))
+            }
+            Ok(PppOutcome::None) => Ok(Some(FrameAction::Control)),
+            Err(e) => {
+                warn!("PPP frame error: {e}");
+                Ok(Some(FrameAction::Control))
+            }
+        }
+    }
+
+    fn on_keepalive_tick(&mut self, ctrl_out: &mut Vec<u8>) -> Result<()> {
+        if self.ppp.outstanding_echoes() >= 3 {
+            bail!("LCP keepalive timed out (3 missed replies)");
+        }
+        let echo_frame = self.ppp.build_echo_request();
+        framing::encode_frame_into(&echo_frame, ctrl_out)?;
+        Ok(())
+    }
+
+    fn encode_disconnect(&mut self, ctrl_out: &mut Vec<u8>) {
+        let term = self.ppp.build_terminate_request();
+        let _ = framing::encode_frame_into(&term, ctrl_out);
+    }
+}
+
 impl FortiSession {
-    pub async fn connect<F, Fut>(opts: FortiConnectOptions, mut otp_provider: F) -> Result<Self>
+    pub async fn connect<F, Fut>(
+        mut opts: FortiConnectOptions,
+        mut otp_provider: F,
+    ) -> Result<Self>
     where
         F: FnMut(OtpChallenge) -> Fut,
         Fut: std::future::Future<Output = Result<String>>,
     {
+        let host = std::mem::take(&mut opts.host);
+        let host_header = std::mem::take(&mut opts.host_header);
+        let username = std::mem::take(&mut opts.username);
+        let password = Zeroizing::new(std::mem::take(&mut opts.password));
+        let realm = opts.realm.take();
+        let pre_cookie = opts.pre_cookie.take().map(Zeroizing::new);
+        let port = opts.port;
+        let requested_mtu = opts.requested_mtu;
+        let tls_mode = opts.tls_mode.clone();
+        let bypass_mark = opts.bypass_mark;
+        let fallback_addr = opts.fallback_addr;
+        let prefer_fallback_addr = opts.prefer_fallback_addr;
+
         let resolved_addr = tls::resolve_gateway_with_fallback(
-            &opts.host,
-            opts.port,
-            opts.bypass_mark,
-            opts.fallback_addr,
-            opts.prefer_fallback_addr,
+            &host,
+            port,
+            bypass_mark,
+            fallback_addr,
+            prefer_fallback_addr,
         )
         .await?;
-        info!(
-            "Resolved FortiGate gateway {}:{} -> {resolved_addr}",
-            opts.host, opts.port
-        );
+        info!("Resolved FortiGate gateway {host}:{port} -> {resolved_addr}");
 
-        let cookie = if let Some(c) = opts.pre_cookie.clone().filter(|s| !s.is_empty()) {
+        let ep = HttpEndpoint {
+            tls_mode: &tls_mode,
+            resolved_addr,
+            host: &host,
+            host_header: &host_header,
+            bypass_mark,
+            user_agent: USER_AGENT,
+        };
+
+        let cookie: Zeroizing<String> = if let Some(c) = pre_cookie.filter(|s| !s.is_empty()) {
+            validate_http_header_value(&c, "FortiGate SVPNCOOKIE")?;
             c
         } else {
             let creds = Credentials {
-                username: opts.username.clone(),
-                password: opts.password.clone(),
-                realm: opts.realm.clone(),
+                username,
+                password: password.to_string(),
+                realm,
             };
-            match http::login_step1(
-                &opts.tls_mode,
-                resolved_addr,
-                &opts.host,
-                &opts.host_header,
-                &creds,
-                opts.bypass_mark,
-            )
-            .await
-            .context("FortiGate login step 1 failed")?
+            match http::login_step1(&ep, &creds)
+                .await
+                .context("FortiGate login step 1 failed")?
             {
-                LoginOutcome::Authenticated(cookie) => cookie,
+                LoginOutcome::Authenticated(cookie) => Zeroizing::new(cookie),
                 LoginOutcome::Challenge(chal) => {
-                    let code = otp_provider(chal.clone()).await?;
-                    http::login_step2_otp(
-                        &opts.tls_mode,
-                        resolved_addr,
-                        &opts.host,
-                        &opts.host_header,
-                        &creds,
-                        &chal,
-                        &code,
-                        opts.bypass_mark,
-                    )
-                    .await
-                    .context("FortiGate 2FA verification failed")?
+                    let code = Zeroizing::new(otp_provider(chal.clone()).await?);
+                    let tok = http::login_step2_otp(&ep, &creds, &chal, &code)
+                        .await
+                        .context("FortiGate 2FA verification failed")?;
+                    Zeroizing::new(tok)
                 }
             }
         };
 
-        let xml = http::fetch_vpn_xml(
-            &opts.tls_mode,
-            resolved_addr,
-            &opts.host,
-            &opts.host_header,
-            &cookie,
-            opts.bypass_mark,
-        )
-        .await
-        .context("Failed to fetch /remote/fortisslvpn_xml")?;
+        let xml = http::fetch_vpn_xml(&ep, &cookie)
+            .await
+            .context("Failed to fetch /remote/fortisslvpn_xml")?;
 
-        let mut stream = http::open_tunnel_stream(
-            &opts.tls_mode,
-            resolved_addr,
-            &opts.host,
-            &opts.host_header,
-            &cookie,
-            opts.bypass_mark,
-        )
-        .await
-        .context("Failed to open /remote/sslvpn-tunnel stream")?;
+        let mut stream = http::open_tunnel_stream(&ep, &cookie)
+            .await
+            .context("Failed to open /remote/sslvpn-tunnel stream")?;
 
         let ppp_cfg = PppConfig {
-            mru: opts.requested_mtu,
+            mru: requested_mtu,
             initial_ip: xml.assigned_ip,
             initial_dns1: xml.dns_servers.first().copied(),
             initial_dns2: xml.dns_servers.get(1).copied(),
         };
         let mut ppp = PppEngine::new(ppp_cfg);
 
-        for frame in ppp.start() {
-            framing::write_frame(&mut stream, &frame)
-                .await
-                .context("Failed to write initial LCP frame")?;
-        }
-
-        let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let mut retransmit_interval = tokio::time::interval(Duration::from_secs(3));
-        retransmit_interval.tick().await;
-
-        let mut read_buf = Vec::with_capacity(4096);
-        let params = loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(handshake_deadline) => {
-                    anyhow::bail!("PPP handshake timed out after 30s");
-                }
-                _ = retransmit_interval.tick() => {
-                    let frames = ppp.next_retransmit_frames()?;
-                    for frame in frames {
-                        framing::write_frame(&mut stream, &frame).await?;
-                    }
-                }
-                res = framing::read_frame(&mut stream, &mut read_buf) => {
-                    res.context("Failed reading PPP frame during negotiation")?;
-                    match ppp.handle_frame(&read_buf)? {
-                        PppOutcome::Send(frames) => {
-                            for frame in frames {
-                                framing::write_frame(&mut stream, &frame).await?;
-                            }
-                            if let Some(params) = ppp.params().cloned() {
-                                break params;
-                            }
-                        }
-                        PppOutcome::Up { frames, params } => {
-                            for frame in frames {
-                                framing::write_frame(&mut stream, &frame).await?;
-                            }
-                            break params;
-                        }
-                        PppOutcome::Terminate { frames } => {
-                            for frame in frames {
-                                let _ = framing::write_frame(&mut stream, &frame).await;
-                            }
-                            anyhow::bail!("Gateway terminated PPP session during negotiation");
-                        }
-                        PppOutcome::IpPacket(_) | PppOutcome::None => {}
-                    }
-                }
-            }
+        let params = {
+            let mut transport = FortiPppTransport(&mut stream);
+            negotiate_ppp(&mut transport, &mut ppp, "FortiGate", Duration::from_secs(30)).await?
         };
 
         let (dns_servers, dns_suffix, dns_domains) =
@@ -195,7 +287,7 @@ impl FortiSession {
         let tunnel_config = TunnelConfig {
             local_ip: params.local_ip,
             peer_ip: params.peer_ip,
-            mtu: params.mtu.min(opts.requested_mtu),
+            mtu: params.mtu.min(requested_mtu),
             dns_servers,
             dns_suffix,
             dns_domains,
@@ -204,13 +296,13 @@ impl FortiSession {
         };
 
         Ok(Self {
-            host: opts.host,
-            port: opts.port,
+            host,
+            port,
             resolved_addr,
-            host_header: opts.host_header,
-            tls_mode: opts.tls_mode,
-            bypass_mark: opts.bypass_mark,
-            cookie,
+            host_header,
+            tls_mode,
+            bypass_mark,
+            cookie: cookie.to_string(),
             xml,
             tunnel_config,
             stream,
@@ -219,218 +311,75 @@ impl FortiSession {
     }
 
     pub async fn logout(&self) {
-        let _ = http::logout(
-            &self.tls_mode,
-            self.resolved_addr,
-            &self.host,
-            &self.host_header,
-            &self.cookie,
-            self.bypass_mark,
-        )
-        .await;
+        let ep = HttpEndpoint {
+            tls_mode: &self.tls_mode,
+            resolved_addr: self.resolved_addr,
+            host: &self.host,
+            host_header: &self.host_header,
+            bypass_mark: self.bypass_mark,
+            user_agent: USER_AGENT,
+        };
+        let _ = http::logout(&ep, &self.cookie).await;
     }
 
-    pub async fn pump(
-        self,
+    pub async fn pump_io<S, T>(
+        stream: &mut S,
+        ppp: &mut PppEngine,
+        tun_mtu: u16,
+        tun: Arc<T>,
+        metrics: Arc<DaemonMetrics>,
+        disconnect_rx: &mut watch::Receiver<bool>,
+    ) -> String
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        T: PacketIo,
+    {
+        let mut handler = FortiStreamHandler {
+            ppp,
+            scratch: Vec::with_capacity(usize::from(tun_mtu) + 16),
+            frame_buf: Vec::with_capacity(usize::from(tun_mtu) + 32),
+        };
+        run_stream_tunnel(
+            stream,
+            tun,
+            metrics,
+            disconnect_rx,
+            tun_mtu,
+            Vec::new(),
+            Duration::from_secs(10),
+            &mut handler,
+        )
+        .await
+    }
+
+    pub async fn pump_session(
+        &mut self,
         tun: Arc<TunDevice>,
         metrics: Arc<DaemonMetrics>,
         disconnect_rx: &mut watch::Receiver<bool>,
     ) -> String {
-        let tls_mode = self.tls_mode.clone();
-        let host = self.host.clone();
-        let resolved_addr = self.resolved_addr;
-        let host_header = self.host_header.clone();
-        let cookie = self.cookie.clone();
-        let bypass_mark = self.bypass_mark;
-        let tun_mtu = self.tunnel_config.mtu;
-
-        let (mut tls_rx, mut tls_tx) = tokio::io::split(self.stream);
-        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(1024);
-        let ppp = Arc::new(Mutex::new(self.ppp));
-        let (drop_tx, mut drop_rx) = mpsc::unbounded_channel::<String>();
-
-        let drop_w = drop_tx.clone();
-        let _writer_task = AbortOnDrop(tokio::spawn(async move {
-            let mut ctrl_closed = false;
-            let mut data_closed = false;
-            loop {
-                let frame = tokio::select! {
-                    biased;
-                    c = ctrl_rx.recv(), if !ctrl_closed => match c {
-                        Some(f) => f,
-                        None => { ctrl_closed = true; continue; }
-                    },
-                    d = data_rx.recv(), if !data_closed => match d {
-                        Some(f) => f,
-                        None => { data_closed = true; continue; }
-                    },
-                    else => break,
-                };
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    framing::write_frame(&mut tls_tx, &frame),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        let _ = drop_w.send(format!("TLS tunnel write error: {e}"));
-                        break;
-                    }
-                    Err(_) => {
-                        let _ = drop_w.send("TLS tunnel write timed out after 10s".to_string());
-                        break;
-                    }
-                }
-            }
-        }));
-
-        let tun_w = Arc::clone(&tun);
-        let ppp_r = Arc::clone(&ppp);
-        let ctrl_tx_r = ctrl_tx.clone();
-        let metrics_r = Arc::clone(&metrics);
-        let drop_r = drop_tx.clone();
-        let _tls_reader_task = AbortOnDrop(tokio::spawn(async move {
-            let mut buf = Vec::with_capacity(4096);
-            loop {
-                match framing::read_frame(&mut tls_rx, &mut buf).await {
-                    Ok(()) => {
-                        let outcome = {
-                            let mut guard = ppp_r.lock().await;
-                            guard.handle_frame(&buf)
-                        };
-                        match outcome {
-                            Ok(PppOutcome::IpPacket(pkt)) => {
-                                if pkt.first().map(|b| b >> 4) == Some(4) {
-                                    if let Err(e) = tun_w.write_packet(&pkt).await {
-                                        warn!("TUN write failed: {e}");
-                                    } else {
-                                        metrics_r.rx_packets.fetch_add(1, Ordering::Relaxed);
-                                        metrics_r
-                                            .rx_bytes
-                                            .fetch_add(pkt.len() as u64, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                            Ok(PppOutcome::Send(frames)) | Ok(PppOutcome::Up { frames, .. }) => {
-                                for f in frames {
-                                    if ctrl_tx_r.send(f).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Ok(PppOutcome::Terminate { frames }) => {
-                                for f in frames {
-                                    let _ = ctrl_tx_r.send(f).await;
-                                }
-                                let _ =
-                                    drop_r.send("Gateway sent PPP Terminate-Request".to_string());
-                                break;
-                            }
-                            Ok(PppOutcome::None) => {}
-                            Err(e) => {
-                                warn!("PPP frame error: {e}");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = drop_r.send(format!("TLS tunnel closed: {e}"));
-                        break;
-                    }
-                }
-            }
-        }));
-
-        let tun_r = Arc::clone(&tun);
-        let data_tx_tun = data_tx.clone();
-        let metrics_t = Arc::clone(&metrics);
-        let drop_t = drop_tx.clone();
-        let _tun_reader_task = AbortOnDrop(tokio::spawn(async move {
-            let buf_len = usize::from(tun_mtu).saturating_add(128).max(4096);
-            let mut buf = vec![0u8; buf_len];
-            loop {
-                match tun_r.read_packet(&mut buf).await {
-                    Ok(n) if n > 0 => {
-                        if buf[0] >> 4 != 4 {
-                            continue;
-                        }
-                        let frame = PppEngine::encode_ip_packet(&buf[..n]);
-                        metrics_t.tx_packets.fetch_add(1, Ordering::Relaxed);
-                        metrics_t.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        match data_tx_tun.try_send(frame) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                    }
-                    Ok(_) => continue,
-                    Err(e) => {
-                        debug!("TUN read ended: {e}");
-                        let _ = drop_t.send(format!("TUN read error: {e}"));
-                        break;
-                    }
-                }
-            }
-        }));
-
-        let ppp_k = Arc::clone(&ppp);
-        let ctrl_tx_k = ctrl_tx.clone();
-        let drop_k = drop_tx.clone();
-        let _keepalive_task = AbortOnDrop(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(10));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let (missed, echo_frame) = {
-                    let mut guard = ppp_k.lock().await;
-                    let missed = guard.outstanding_echoes();
-                    let frame = guard.build_echo_request();
-                    (missed, frame)
-                };
-                if missed >= 3 {
-                    let _ = drop_k.send("LCP keepalive timed out (3 missed replies)".to_string());
-                    break;
-                }
-                match ctrl_tx_k.try_send(echo_frame) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        let _ =
-                            drop_k.send("FortiGate keepalive control queue saturated".to_string());
-                        break;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
-                }
-            }
-        }));
-
-        let reason = tokio::select! {
-            _ = wait_disconnect(disconnect_rx) => {
-                let term = ppp.lock().await.build_terminate_request();
-                let _ = tokio::time::timeout(Duration::from_millis(300), ctrl_tx.send(term)).await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let _ = http::logout(
-                    &tls_mode,
-                    resolved_addr,
-                    &host,
-                    &host_header,
-                    &cookie,
-                    bypass_mark,
-                )
-                .await;
-                "disconnected by user".to_string()
-            }
-            msg = drop_rx.recv() => {
-                msg.unwrap_or_else(|| "tunnel stream ended".to_string())
-            }
-        };
-
-        drop(ctrl_tx);
-        drop(data_tx);
-        if reason != "disconnected by user" {
-            warn!("FortiGate VPN session interrupted: {reason}");
+        let reason = Self::pump_io(
+            &mut self.stream,
+            &mut self.ppp,
+            self.tunnel_config.mtu,
+            tun,
+            metrics,
+            disconnect_rx,
+        )
+        .await;
+        if reason == "disconnected by user" {
+            self.logout().await;
         }
         reason
+    }
+
+    pub async fn pump(
+        mut self,
+        tun: Arc<TunDevice>,
+        metrics: Arc<DaemonMetrics>,
+        disconnect_rx: &mut watch::Receiver<bool>,
+    ) -> String {
+        self.pump_session(tun, metrics, disconnect_rx).await
     }
 }
 
