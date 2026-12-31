@@ -1,9 +1,10 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use rand::RngCore;
@@ -88,37 +89,296 @@ fn parent_dir_for_atomic(path: &Path) -> &Path {
     }
 }
 
-fn open_parent_dir_nofollow(parent: &Path) -> Result<File> {
-    if parent != Path::new("/") && parent.to_string_lossy().ends_with('/') {
+fn reject_trailing_slash(parent: &Path) -> Result<()> {
+    if parent != Path::new("/") && parent.as_os_str().as_bytes().ends_with(b"/") {
         bail!(
             "refusing parent directory path '{}' with trailing slash",
             parent.display()
         );
     }
-    let dir = OpenOptions::new()
+    Ok(())
+}
+
+fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    if path != Path::new("/") && path.as_os_str().as_bytes().ends_with(b"/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "parent directory path must not end with a trailing slash",
+        ));
+    }
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(parent)
-        .with_context(|| {
+        .open(path)
+}
+
+fn is_symlink_open_err(err: &io::Error, path: &Path) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+        && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn open_canonical_anchor_dir(anchor: &Path) -> Result<File> {
+    let meta = fs::symlink_metadata(anchor).with_context(|| {
+        format!(
+            "failed inspecting home directory anchor {}",
+            anchor.display()
+        )
+    })?;
+    if !meta.file_type().is_symlink() {
+        return open_dir_nofollow(anchor).with_context(|| {
+            format!(
+                "failed opening parent directory {} without following symlinks",
+                anchor.display()
+            )
+        });
+    }
+    let canon = fs::canonicalize(anchor).with_context(|| {
+        format!(
+            "failed resolving home directory anchor {}",
+            anchor.display()
+        )
+    })?;
+    open_dir_nofollow(&canon).with_context(|| {
+        format!(
+            "failed opening resolved home directory anchor {} without following symlinks",
+            canon.display()
+        )
+    })
+}
+
+fn fstat_raw_fd(fd: libc::c_int) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+fn ensure_parent_dir_nofollow_with_home(
+    parent: &Path,
+    owner: Option<(u32, u32)>,
+    trusted_home: Option<&Path>,
+) -> Result<File> {
+    reject_trailing_slash(parent)?;
+
+    if parent
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "refusing parent directory path '{}' containing '..'",
+            parent.display()
+        );
+    }
+
+    if parent == Path::new(".") {
+        return open_dir_nofollow(parent).with_context(|| {
             format!(
                 "failed opening parent directory {} without following symlinks",
                 parent.display()
             )
+        });
+    }
+    if parent == Path::new("/") {
+        return open_dir_nofollow(parent).context("failed opening root directory '/'");
+    }
+
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    // Allow symlink resolution only on the trusted resolved home directory anchor, while
+    // enforcing strict O_NOFOLLOW on every child component beneath it.
+    let (mut cur, rel_components): (File, Vec<&std::ffi::OsStr>) = if let Some(home) = trusted_home
+        .filter(|h| !h.as_os_str().is_empty() && *h != Path::new("/") && parent.starts_with(h))
+    {
+        reject_trailing_slash(home)?;
+        match open_dir_nofollow(home) {
+            Ok(fd) => {
+                let rel = parent.strip_prefix(home).unwrap_or(Path::new(""));
+                let parts = rel
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(p) => Some(p),
+                        _ => None,
+                    })
+                    .collect();
+                (fd, parts)
+            }
+            Err(e) if is_symlink_open_err(&e, home) => {
+                let fd = open_canonical_anchor_dir(home)?;
+                let rel = parent.strip_prefix(home).unwrap_or(Path::new(""));
+                let parts = rel
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(p) => Some(p),
+                        _ => None,
+                    })
+                    .collect();
+                (fd, parts)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut comps = parent.components().peekable();
+                let start = match comps.peek() {
+                    Some(Component::RootDir) => {
+                        comps.next();
+                        open_dir_nofollow(Path::new("/"))
+                            .context("failed opening root directory '/'")?
+                    }
+                    _ => open_dir_nofollow(Path::new("."))
+                        .context("failed opening current directory '.'")?,
+                };
+                let parts = comps
+                    .filter_map(|c| match c {
+                        Component::Normal(p) => Some(p),
+                        _ => None,
+                    })
+                    .collect();
+                (start, parts)
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed opening parent directory {} without following symlinks",
+                        home.display()
+                    )
+                });
+            }
+        }
+    } else {
+        let mut comps = parent.components().peekable();
+        let start = match comps.peek() {
+            Some(Component::RootDir) => {
+                comps.next();
+                open_dir_nofollow(Path::new("/")).context("failed opening root directory '/'")?
+            }
+            _ => open_dir_nofollow(Path::new("."))
+                .context("failed opening current directory '.'")?,
+        };
+        let parts = comps
+            .filter_map(|c| match c {
+                Component::Normal(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        (start, parts)
+    };
+
+    for part in rel_components {
+        let c_part = CString::new(part.as_bytes()).with_context(|| {
+            format!(
+                "directory component '{}' in {} contains NUL byte",
+                part.to_string_lossy(),
+                parent.display()
+            )
         })?;
-    Ok(dir)
+        let existing_fd = unsafe { libc::openat(cur.as_raw_fd(), c_part.as_ptr(), open_flags) };
+        if existing_fd >= 0 {
+            cur = unsafe { File::from_raw_fd(existing_fd) };
+            continue;
+        }
+        let open_err = io::Error::last_os_error();
+        if open_err.kind() != io::ErrorKind::NotFound {
+            return Err(open_err).with_context(|| {
+                format!(
+                    "failed opening parent directory {} (component '{}') without following symlinks",
+                    parent.display(),
+                    part.to_string_lossy()
+                )
+            });
+        }
+
+        let mk_rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_part.as_ptr(), 0o700) };
+        let created = if mk_rc == 0 {
+            true
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                false
+            } else {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed creating directory component '{}' in {}",
+                        part.to_string_lossy(),
+                        parent.display()
+                    )
+                });
+            }
+        };
+
+        let next_fd = unsafe { libc::openat(cur.as_raw_fd(), c_part.as_ptr(), open_flags) };
+        if next_fd < 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed opening parent directory {} (component '{}') without following symlinks",
+                    parent.display(),
+                    part.to_string_lossy()
+                )
+            });
+        }
+        let next = unsafe { File::from_raw_fd(next_fd) };
+        if created {
+            next.set_permissions(fs::Permissions::from_mode(0o700))
+                .with_context(|| {
+                    format!(
+                        "failed enforcing 0700 permissions on directory component '{}' in {}",
+                        part.to_string_lossy(),
+                        parent.display()
+                    )
+                })?;
+            if is_root {
+                if let Some((uid, gid)) = owner {
+                    let st = fstat_raw_fd(next.as_raw_fd()).with_context(|| {
+                        format!(
+                            "fstat failed on newly created directory component '{}' in {}",
+                            part.to_string_lossy(),
+                            parent.display()
+                        )
+                    })?;
+                    if st.st_uid != 0 {
+                        bail!(
+                            "refusing fchown on concurrently replaced directory component '{}' in {}",
+                            part.to_string_lossy(),
+                            parent.display()
+                        );
+                    }
+                    let rc = unsafe { libc::fchown(next.as_raw_fd(), uid, gid) };
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error()).with_context(|| {
+                            format!(
+                                "failed setting ownership {uid}:{gid} on directory component '{}' in {}",
+                                part.to_string_lossy(),
+                                parent.display()
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        cur = next;
+    }
+
+    Ok(cur)
 }
 
 /// Atomically writes `bytes` to `path` with `0600` permissions using an `O_DIRECTORY|O_NOFOLLOW`
-/// pinned parent fd, `openat(..., O_CREAT|O_EXCL|O_NOFOLLOW)`, a CSPRNG temporary filename suffix,
-/// checked `fchown` on the open fd, `sync_all()` on both file and parent directory, `renameat`,
-/// and automatic cleanup via `unlinkat` on failure. Supports bare filenames (`parent == ""`).
+/// component-by-component parent walk (`mkdirat` mode `0700` for missing dirs, checked `fchown`
+/// when running as root), `openat(..., O_CREAT|O_EXCL|O_NOFOLLOW)`, a CSPRNG temporary filename
+/// suffix, checked `fchown` on the open fd, `sync_all()` on both file and parent directory,
+/// `renameat`, and automatic cleanup via `unlinkat` on failure. Supports bare filenames (`parent == ""`).
 pub fn write_private_atomic(path: &Path, bytes: &[u8], owner: Option<(u32, u32)>) -> Result<()> {
+    let (_, _, home) = invoking_user_identity();
+    write_private_atomic_with_home(path, bytes, owner, home.as_deref())
+}
+
+fn write_private_atomic_with_home(
+    path: &Path,
+    bytes: &[u8],
+    owner: Option<(u32, u32)>,
+    trusted_home: Option<&Path>,
+) -> Result<()> {
     let parent = parent_dir_for_atomic(path);
-    if parent != Path::new(".") && parent.symlink_metadata().is_err() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed creating directory {}", parent.display()))?;
-    }
-    let parent_dir = open_parent_dir_nofollow(parent)?;
+    let parent_dir = ensure_parent_dir_nofollow_with_home(parent, owner, trusted_home)?;
     let dir_fd = parent_dir.as_raw_fd();
 
     let file_name = path
@@ -470,6 +730,112 @@ mod tests {
             "unexpected error: {msg}"
         );
         assert!(!real_dir.join("config.toml").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_private_atomic_creates_nested_parents_mode_0700() {
+        let dir = unique_temp_dir("nested-create");
+        let nested = dir.join("a/b/c");
+        let target = nested.join("config.toml");
+
+        write_private_atomic(&target, b"nested", None).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "nested");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for rel in ["a", "a/b", "a/b/c"] {
+            assert_eq!(
+                fs::metadata(dir.join(rel)).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "expected 0700 on {rel}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_private_atomic_rejects_symlinked_intermediate_and_traversal() {
+        let dir = unique_temp_dir("symlink-inter");
+        let real_dir = dir.join("real");
+        let link_dir = dir.join("link");
+        fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let err = write_private_atomic(&link_dir.join("missing/sub/config.toml"), b"secret", None)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("without following symlinks")
+                || msg.contains("ELOOP")
+                || msg.contains("Too many levels"),
+            "unexpected error: {msg}"
+        );
+        assert!(!real_dir.join("missing").exists());
+
+        // Reject '..' and trailing slash on parent
+        let err_dotdot =
+            write_private_atomic(&dir.join("sub/../config.toml"), b"secret", None).unwrap_err();
+        assert!(format!("{err_dotdot:#}").contains(".."));
+
+        let err_slash = ensure_parent_dir_nofollow_with_home(
+            Path::new(&format!("{}/", real_dir.display())),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(format!("{err_slash:#}").contains("trailing slash"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_private_atomic_allows_symlinked_home_anchor_only() {
+        let dir = unique_temp_dir("symlink-home");
+        let real_home = dir.join("real-home");
+        let home_link = dir.join("home-link");
+        fs::create_dir_all(&real_home).unwrap();
+        std::os::unix::fs::symlink(&real_home, &home_link).unwrap();
+
+        // Legitimate symlinked $HOME with normal child directories succeeds.
+        let target = home_link.join(".config/rusty-vpnclient/config.toml");
+        write_private_atomic_with_home(&target, b"ok", None, Some(&home_link)).unwrap();
+        assert_eq!(
+            fs::read_to_string(real_home.join(".config/rusty-vpnclient/config.toml")).unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            fs::metadata(real_home.join(".config/rusty-vpnclient"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Symlinked child beneath the symlinked $HOME is still strictly rejected.
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let bad_child = real_home.join(".evil");
+        std::os::unix::fs::symlink(&outside, &bad_child).unwrap();
+        let err = write_private_atomic_with_home(
+            &home_link.join(".evil/nested/config.toml"),
+            b"bad",
+            None,
+            Some(&home_link),
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("without following symlinks")
+                || msg.contains("ELOOP")
+                || msg.contains("Too many levels"),
+            "unexpected error: {msg}"
+        );
+        assert!(!outside.join("nested").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

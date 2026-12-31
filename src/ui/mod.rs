@@ -234,8 +234,7 @@ impl eframe::App for RustyVpnClientApp {
                         }
                         ConnectionUiState::Connecting { .. } => {
                             if ui.button("Cancel").clicked() {
-                                self.controller.send(UiCommand::CancelOtp);
-                                self.conn_state = ConnectionUiState::Disconnected;
+                                self.cancel_connecting();
                             }
                         }
                         ConnectionUiState::Disconnected => {

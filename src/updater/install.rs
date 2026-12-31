@@ -16,10 +16,16 @@ use crate::ui::desktop::{
     install_desktop_entry_for, install_tray_autostart_for, restart_user_tray_session,
     stop_user_tray_session, stop_user_ui_sessions,
 };
-use crate::updater::http::MAX_DOWNLOAD_BYTES;
-use crate::updater::manifest::validate_expected_sha256;
-use crate::updater::semver::{ensure_not_downgrade, SemVer};
-use crate::updater::{ApplyReport, ArchTarget, CURRENT_VERSION, ElevationMethod, InstallMethod, StagedUpdate};
+use crate::updater::http::{MAX_API_BYTES, MAX_DOWNLOAD_BYTES};
+use crate::updater::manifest::{
+    decode_ed25519_pubkey, parse_sha256sums, validate_expected_sha256, verify_ed25519_signature,
+    verify_with_gh_attestation, GhVerifyOutcome, RELEASE_PUBKEY_ENV,
+};
+use crate::updater::semver::{ensure_not_downgrade, validate_tag_name, SemVer};
+use crate::updater::{
+    ApplyReport, ArchTarget, ElevationMethod, InstallMethod, StagedUpdate, CURRENT_VERSION,
+    GITHUB_REPO, MAX_SIG_BYTES,
+};
 
 pub const DPKG_QUERY_BIN: &str = "/usr/bin/dpkg-query";
 pub const DPKG_DEB_BIN: &str = "/usr/bin/dpkg-deb";
@@ -35,6 +41,134 @@ const COPY_BUF_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct ApplyOptions {
     pub allow_downgrade: bool,
+    pub allow_unsigned: bool,
+    pub release_tag: Option<String>,
+    pub asset_name: Option<String>,
+    pub checksums_path: Option<PathBuf>,
+    pub signature_path: Option<PathBuf>,
+    pub attestation_bundle_path: Option<PathBuf>,
+    pub ed25519_pubkey: Option<String>,
+}
+
+fn read_staged_file_capped(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    let (file, _) = open_staged_regular_file(path, max_bytes as u64)
+        .with_context(|| format!("failed opening {label} {}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading {label} {}", path.display()))?;
+    if buf.len() > max_bytes {
+        bail!(
+            "{label} {} exceeded maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    Ok(buf)
+}
+
+fn validate_asset_basename(name: &str) -> Result<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        bail!("invalid release asset name '{name}'");
+    }
+    Ok(trimmed)
+}
+
+/// Cryptographically re-verifies a root-owned copy of a staged update so privileged installs
+/// do not blindly trust an unprivileged caller's `--expected-sha256`.
+pub(crate) fn verify_root_staged_integrity(
+    root_copy_path: &Path,
+    actual_sha256: &str,
+    options: &ApplyOptions,
+) -> Result<()> {
+    let actual_norm = validate_expected_sha256(actual_sha256)?;
+    let configured_pubkey = match options.ed25519_pubkey.as_deref().or(RELEASE_PUBKEY_ENV) {
+        Some(raw) if !raw.trim().is_empty() => Some(decode_ed25519_pubkey(raw)?),
+        _ => None,
+    };
+
+    if let Some(ref pubkey) = configured_pubkey {
+        let checksums_path = options.checksums_path.as_deref().context(
+            "refusing privileged update: Ed25519 release public key is configured, but --checksums-file is missing",
+        )?;
+        let signature_path = options.signature_path.as_deref().context(
+            "refusing privileged update: Ed25519 release public key is configured, but --signature-file is missing",
+        )?;
+        let asset_name = options
+            .asset_name
+            .as_deref()
+            .context(
+                "refusing privileged update: Ed25519 release public key is configured, but --asset-name is missing",
+            )
+            .and_then(validate_asset_basename)?;
+
+        let sums_bytes = read_staged_file_capped(checksums_path, MAX_API_BYTES, "SHA256SUMS.txt")?;
+        let sig_bytes =
+            read_staged_file_capped(signature_path, MAX_SIG_BYTES, "SHA256SUMS.txt.sig")?;
+        verify_ed25519_signature(&sums_bytes, &sig_bytes, pubkey)?;
+
+        let sums_text =
+            String::from_utf8(sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+        let signed_digest = parse_sha256sums(&sums_text, asset_name)?.with_context(|| {
+            format!("checksum for '{asset_name}' was not found in signed SHA256SUMS.txt")
+        })?;
+        if signed_digest != actual_norm {
+            bail!(
+                "refusing privileged update: signed SHA256SUMS.txt digest for '{asset_name}' ({signed_digest}) does not match staged artifact ({actual_norm})"
+            );
+        }
+        return Ok(());
+    }
+
+    if let (Some(bundle_path), Some(raw_tag)) = (
+        options.attestation_bundle_path.as_deref(),
+        options.release_tag.as_deref(),
+    ) {
+        let tag = validate_tag_name(raw_tag)?;
+        let bundle_bytes =
+            read_staged_file_capped(bundle_path, MAX_API_BYTES, "attestation bundle")?;
+        let bundle_json = String::from_utf8(bundle_bytes)
+            .context("attestation bundle JSON is not valid UTF-8")?;
+        let att_stage = TempDirGuard::create_private("rusty-vpnclient-root-att")?;
+        let source_ref = format!("refs/tags/{tag}");
+        match verify_with_gh_attestation(
+            root_copy_path,
+            Some(&bundle_json),
+            GITHUB_REPO,
+            &source_ref,
+            &att_stage.path,
+        ) {
+            GhVerifyOutcome::Verified => return Ok(()),
+            GhVerifyOutcome::Unsupported => {
+                bail!("refusing privileged update: trusted gh CLI lacks 'attestation verify' subcommand")
+            }
+            GhVerifyOutcome::NotFound => {
+                bail!("refusing privileged update: trusted gh binary (/usr/bin/gh or /usr/local/bin/gh) not found")
+            }
+            GhVerifyOutcome::Failed(reason) => {
+                bail!("refusing privileged update: gh attestation verify failed: {reason}")
+            }
+        }
+    }
+
+    if options.allow_unsigned {
+        warn!(
+            "proceeding with UNSIGNED privileged update of {} (sha256: {}) due to explicit --allow-unsigned",
+            root_copy_path.display(),
+            actual_norm
+        );
+        return Ok(());
+    }
+
+    bail!(
+        "refusing privileged update without cryptographic verification material (expected Ed25519 signature over SHA256SUMS.txt or verified Sigstore attestation bundle with --release-tag; pass --allow-unsigned only to explicitly opt out)"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -776,6 +910,7 @@ pub fn apply_staged_update_with_options(
                     staged_path.display()
                 );
             }
+            verify_root_staged_integrity(&root_bin_copy, &actual, options)?;
 
             let backup_path = backup_existing_binary(binary_path)?;
 
@@ -928,6 +1063,7 @@ pub fn apply_staged_update_with_options(
                     staged_path.display()
                 );
             }
+            verify_root_staged_integrity(&root_deb_copy, &actual, options)?;
 
             // Validate .deb metadata while still in private 0700/0600 root stage
             validate_deb_file(&root_deb_copy, options.allow_downgrade)?;
@@ -1031,13 +1167,16 @@ pub fn apply_staged_with_privilege(
     target_uid: u32,
     target_gid: u32,
 ) -> Result<ApplyReport> {
-    apply_staged_with_privilege_options(
-        staged,
-        elevation,
-        target_uid,
-        target_gid,
-        &ApplyOptions::default(),
-    )
+    let opts = ApplyOptions {
+        allow_unsigned: staged.allow_unsigned,
+        release_tag: Some(staged.tag.clone()),
+        asset_name: Some(staged.asset_name.clone()),
+        checksums_path: Some(staged.checksums_path.clone()),
+        signature_path: staged.signature_path.clone(),
+        attestation_bundle_path: staged.attestation_bundle_path.clone(),
+        ..Default::default()
+    };
+    apply_staged_with_privilege_options(staged, elevation, target_uid, target_gid, &opts)
 }
 
 pub fn apply_staged_with_privilege_options(
@@ -1047,6 +1186,31 @@ pub fn apply_staged_with_privilege_options(
     target_gid: u32,
     options: &ApplyOptions,
 ) -> Result<ApplyReport> {
+    let effective_opts = ApplyOptions {
+        allow_downgrade: options.allow_downgrade,
+        allow_unsigned: options.allow_unsigned || staged.allow_unsigned,
+        release_tag: options
+            .release_tag
+            .clone()
+            .or_else(|| Some(staged.tag.clone())),
+        asset_name: options
+            .asset_name
+            .clone()
+            .or_else(|| Some(staged.asset_name.clone())),
+        checksums_path: options
+            .checksums_path
+            .clone()
+            .or_else(|| Some(staged.checksums_path.clone())),
+        signature_path: options
+            .signature_path
+            .clone()
+            .or_else(|| staged.signature_path.clone()),
+        attestation_bundle_path: options
+            .attestation_bundle_path
+            .clone()
+            .or_else(|| staged.attestation_bundle_path.clone()),
+        ed25519_pubkey: options.ed25519_pubkey.clone(),
+    };
     let euid = unsafe { libc::geteuid() };
     if !staged.install_method.needs_root() || euid == 0 || elevation == ElevationMethod::Direct {
         return apply_staged_update_with_options(
@@ -1055,7 +1219,7 @@ pub fn apply_staged_with_privilege_options(
             &staged.install_method,
             target_uid,
             target_gid,
-            options,
+            &effective_opts,
         );
     }
 
@@ -1066,22 +1230,44 @@ pub fn apply_staged_with_privilege_options(
     let target_bin = staged.install_method.binary_path().to_string_lossy();
     let uid_str = target_uid.to_string();
 
-    let staged_path_str = staged.staged_path.to_string_lossy();
     let mut helper_args = vec![
-        "self-update",
-        "--apply-staged",
-        staged_path_str.as_ref(),
-        "--expected-sha256",
-        &staged.sha256,
-        "--install-method",
-        slug,
-        "--target-bin",
-        target_bin.as_ref(),
-        "--user",
-        &uid_str,
+        "self-update".to_string(),
+        "--apply-staged".to_string(),
+        staged.staged_path.to_string_lossy().into_owned(),
+        "--expected-sha256".to_string(),
+        staged.sha256.clone(),
+        "--install-method".to_string(),
+        slug.to_string(),
+        "--target-bin".to_string(),
+        target_bin.into_owned(),
+        "--user".to_string(),
+        uid_str,
     ];
-    if options.allow_downgrade {
-        helper_args.push("--allow-downgrade");
+    if let Some(ref tag) = effective_opts.release_tag {
+        helper_args.push("--release-tag".to_string());
+        helper_args.push(tag.clone());
+    }
+    if let Some(ref asset) = effective_opts.asset_name {
+        helper_args.push("--asset-name".to_string());
+        helper_args.push(asset.clone());
+    }
+    if let Some(ref sums) = effective_opts.checksums_path {
+        helper_args.push("--checksums-file".to_string());
+        helper_args.push(sums.to_string_lossy().into_owned());
+    }
+    if let Some(ref sig) = effective_opts.signature_path {
+        helper_args.push("--signature-file".to_string());
+        helper_args.push(sig.to_string_lossy().into_owned());
+    }
+    if let Some(ref bundle) = effective_opts.attestation_bundle_path {
+        helper_args.push("--attestation-bundle".to_string());
+        helper_args.push(bundle.to_string_lossy().into_owned());
+    }
+    if effective_opts.allow_unsigned {
+        helper_args.push("--allow-unsigned".to_string());
+    }
+    if effective_opts.allow_downgrade {
+        helper_args.push("--allow-downgrade".to_string());
     }
 
     match elevation {
@@ -1089,7 +1275,7 @@ pub fn apply_staged_with_privilege_options(
             // Preserve inherited stdin/stderr for sudo password prompts while capturing stdout
             let child = Command::new(SUDO_BIN)
                 .arg(&current_exe)
-                .args(helper_args)
+                .args(&helper_args)
                 .stdin(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .stdout(Stdio::piped())
@@ -1115,7 +1301,7 @@ pub fn apply_staged_with_privilege_options(
         ElevationMethod::Pkexec => {
             let out = Command::new(PKEXEC_BIN)
                 .arg(&current_exe)
-                .args(helper_args)
+                .args(&helper_args)
                 .output()
                 .context(
                     "failed running `/usr/bin/pkexec rusty-vpnclient self-update --apply-staged`",
@@ -1209,5 +1395,85 @@ mod tests {
         let dest = td.path.join("bin");
         let err = rollback_binary(Some(&missing_bak), &dest).unwrap_err();
         assert!(format!("{err:#}").contains("failed rolling back"));
+    }
+
+    #[test]
+    fn test_verify_root_staged_integrity_cases() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        let td = TempDirGuard::create_private("rusty-vpnclient-root-verify").unwrap();
+        let artifact_path = td.path.join("rusty-vpnclient");
+        let artifact_bytes = b"\x7fELF-signed-payload";
+        fs::write(&artifact_path, artifact_bytes).unwrap();
+        let real_digest = hex::encode(Sha256::digest(artifact_bytes));
+        let forged_digest = "ab".repeat(32);
+        let asset_name = "rusty-vpnclient-x86_64-unknown-linux-gnu";
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey_hex = hex::encode(kp.public_key().as_ref());
+
+        let sums_body = format!("{real_digest}  {asset_name}\n");
+        let sig = kp.sign(sums_body.as_bytes());
+        let sums_path = td.path.join("SHA256SUMS.txt");
+        let sig_path = td.path.join("SHA256SUMS.txt.sig");
+        fs::write(&sums_path, sums_body.as_bytes()).unwrap();
+        fs::write(&sig_path, sig.as_ref()).unwrap();
+
+        // (a) Forged --expected-sha256 with valid signed SHA256SUMS.txt is rejected.
+        let forged_opts = ApplyOptions {
+            release_tag: Some("v9.9.9".to_string()),
+            asset_name: Some(asset_name.to_string()),
+            checksums_path: Some(sums_path.clone()),
+            signature_path: Some(sig_path.clone()),
+            ed25519_pubkey: Some(pubkey_hex.clone()),
+            ..Default::default()
+        };
+        let err_forged =
+            verify_root_staged_integrity(&artifact_path, &forged_digest, &forged_opts).unwrap_err();
+        assert!(
+            format!("{err_forged:#}").contains("does not match staged artifact"),
+            "unexpected error: {err_forged:#}"
+        );
+
+        // (b) Valid signed SHA256SUMS.txt + .sig passes.
+        verify_root_staged_integrity(&artifact_path, &real_digest, &forged_opts).unwrap();
+
+        // (c) Missing verification material fails closed when allow_unsigned == false.
+        let err_missing =
+            verify_root_staged_integrity(&artifact_path, &real_digest, &ApplyOptions::default())
+                .unwrap_err();
+        assert!(
+            format!("{err_missing:#}").contains("without cryptographic verification material"),
+            "unexpected error: {err_missing:#}"
+        );
+
+        // (d) Explicit allow_unsigned == true succeeds when no pubkey/bundle is present.
+        let unsigned_opts = ApplyOptions {
+            allow_unsigned: true,
+            ..Default::default()
+        };
+        verify_root_staged_integrity(&artifact_path, &real_digest, &unsigned_opts).unwrap();
+
+        // (e) Missing .sig when pubkey is configured fails closed even if allow_unsigned == true.
+        let missing_sig_opts = ApplyOptions {
+            allow_unsigned: true,
+            release_tag: Some("v9.9.9".to_string()),
+            asset_name: Some(asset_name.to_string()),
+            checksums_path: Some(sums_path),
+            signature_path: None,
+            ed25519_pubkey: Some(pubkey_hex),
+            ..Default::default()
+        };
+        let err_missing_sig =
+            verify_root_staged_integrity(&artifact_path, &real_digest, &missing_sig_opts)
+                .unwrap_err();
+        assert!(
+            format!("{err_missing_sig:#}").contains("--signature-file is missing"),
+            "unexpected error: {err_missing_sig:#}"
+        );
     }
 }

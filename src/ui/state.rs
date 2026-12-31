@@ -1040,6 +1040,15 @@ impl RustyVpnClientApp {
         });
     }
 
+    pub(crate) fn cancel_connecting(&mut self) {
+        self.controller.send(UiCommand::CancelOtp);
+        self.conn_state = ConnectionUiState::Disconnected;
+        if let Some(mut modal) = self.otp_modal.take() {
+            modal.code.zeroize();
+        }
+        self.otp_handled_for_phase = false;
+    }
+
     pub(crate) fn active_socket_path(&self) -> PathBuf {
         let s = if self.draft.socket_path.trim().is_empty() {
             DEFAULT_SOCKET_PATH
@@ -1286,5 +1295,28 @@ mod tests {
         app.drain_events();
         assert!(matches!(app.conn_state, ConnectionUiState::Disconnected));
         assert!(app.otp_modal.is_none());
+    }
+
+    #[test]
+    fn test_cancel_connecting_clears_otp_modal_and_phase_flag() {
+        let (mut app, _tx, mut cmd_rx) = test_app();
+        app.conn_state = ConnectionUiState::Connecting {
+            gateway: "vpn.example.com:443".into(),
+        };
+        app.otp_modal = Some(OtpModalState {
+            prompt: "Enter OTP".into(),
+            tokeninfo: "alice".into(),
+            code: "654321".into(),
+            focused_once: true,
+        });
+        app.otp_handled_for_phase = true;
+
+        app.cancel_connecting();
+
+        assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::CancelOtp)));
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(matches!(app.conn_state, ConnectionUiState::Disconnected));
+        assert!(app.otp_modal.is_none());
+        assert!(!app.otp_handled_for_phase);
     }
 }

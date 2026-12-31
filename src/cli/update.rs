@@ -72,6 +72,13 @@ pub async fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
             gid,
             &ApplyOptions {
                 allow_downgrade: args.allow_downgrade,
+                allow_unsigned: args.allow_unsigned,
+                release_tag: args.release_tag.clone(),
+                asset_name: args.asset_name.clone(),
+                checksums_path: args.checksums_file.clone(),
+                signature_path: args.signature_file.clone(),
+                attestation_bundle_path: args.attestation_bundle.clone(),
+                ed25519_pubkey: None,
             },
         )?;
         println!(
@@ -194,6 +201,8 @@ pub async fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
 
     let apply_opts = ApplyOptions {
         allow_downgrade: args.allow_downgrade,
+        allow_unsigned: args.allow_unsigned,
+        ..Default::default()
     };
     let report = apply_staged_with_privilege_options(&staged, elevation, uid, gid, &apply_opts)?;
     println!(

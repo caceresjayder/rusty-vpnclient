@@ -41,7 +41,26 @@ pub const GITHUB_API_BASE: &str = "https://api.github.com";
 pub const GITHUB_WEB_BASE: &str = "https://github.com";
 
 const RELEASE_NOTES_MAX_CHARS: usize = 4096;
-const MAX_SIG_BYTES: usize = 4096;
+pub(crate) const MAX_SIG_BYTES: usize = 4096;
+
+fn write_private_stage_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = dir.join(name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .with_context(|| format!("failed creating verification artifact {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("failed writing verification artifact {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed syncing verification artifact {}", path.display()))?;
+    Ok(path)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchTarget {
@@ -230,6 +249,11 @@ pub struct StagedUpdate {
     pub sha256: String,
     pub tag: String,
     pub version: String,
+    pub asset_name: String,
+    pub checksums_path: PathBuf,
+    pub signature_path: Option<PathBuf>,
+    pub attestation_bundle_path: Option<PathBuf>,
+    pub allow_unsigned: bool,
     pub install_method: InstallMethod,
     pub verification: ReleaseVerification,
 }
@@ -490,6 +514,7 @@ async fn stage_update_with_policy_and_options(
     };
 
     let mut ed25519_verified = false;
+    let mut verified_sig_bytes: Option<Vec<u8>> = None;
     let ed25519_note = String::from("no release Ed25519 public key configured");
     if let Some(ref pubkey) = configured_pubkey {
         let sig_url = format!("{base_dl}/SHA256SUMS.txt.sig");
@@ -512,11 +537,22 @@ async fn stage_update_with_policy_and_options(
             );
         }
         verify_ed25519_signature(&sums_resp.body, &sig_resp.body, pubkey)?;
+        verified_sig_bytes = Some(sig_resp.body);
         ed25519_verified = true;
     }
 
-    // 3. Stage artifact into a private 0700 directory (streaming SHA-256 during download)
+    // 3. Stage artifact and verification material into a private 0700 directory
     let temp_dir = TempDirGuard::create_private("rusty-vpnclient-update")?;
+    let checksums_path =
+        write_private_stage_file(&temp_dir.path, "SHA256SUMS.txt", &sums_resp.body)?;
+    let signature_path = match verified_sig_bytes.as_deref() {
+        Some(sig) => Some(write_private_stage_file(
+            &temp_dir.path,
+            "SHA256SUMS.txt.sig",
+            sig,
+        )?),
+        None => None,
+    };
     let staged_path = temp_dir.path.join(&asset_name);
     let asset_url = format!("{base_dl}/{asset_name}");
 
@@ -551,6 +587,7 @@ async fn stage_update_with_policy_and_options(
 
     // 4. Require cryptographically verified Ed25519 signature OR `gh attestation verify`
     //    (never accept unverified GitHub Attestations API JSON on its own).
+    let mut attestation_bundle_path: Option<PathBuf> = None;
     let verification = if ed25519_verified {
         ReleaseVerification::Ed25519Signature
     } else {
@@ -596,6 +633,11 @@ async fn stage_update_with_policy_and_options(
                                     &temp_dir.path,
                                 ) {
                                     GhVerifyOutcome::Verified => {
+                                        attestation_bundle_path = Some(write_private_stage_file(
+                                            &temp_dir.path,
+                                            "attestation.bundle.json",
+                                            bundle_json.as_bytes(),
+                                        )?);
                                         verified = Some(ReleaseVerification::GhAttestation);
                                         break;
                                     }
@@ -691,6 +733,11 @@ async fn stage_update_with_policy_and_options(
         sha256: expected_sha256,
         tag,
         version,
+        asset_name,
+        checksums_path,
+        signature_path,
+        attestation_bundle_path,
+        allow_unsigned: verification == ReleaseVerification::UnsignedAllowed,
         install_method,
         verification,
     })

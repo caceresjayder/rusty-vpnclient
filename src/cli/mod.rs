@@ -110,7 +110,7 @@ pub enum Commands {
     CheckUpdate(CheckUpdateArgs),
 
     /// Download, verify, and install an update from GitHub Releases
-    SelfUpdate(SelfUpdateArgs),
+    SelfUpdate(Box<SelfUpdateArgs>),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -469,6 +469,26 @@ pub struct SelfUpdateArgs {
     /// Internal: target desktop UID/username
     #[arg(long, hide = true)]
     pub user: Option<String>,
+
+    /// Internal: release tag for root cryptographic re-verification
+    #[arg(long, hide = true)]
+    pub release_tag: Option<String>,
+
+    /// Internal: release asset filename inside SHA256SUMS.txt
+    #[arg(long, hide = true)]
+    pub asset_name: Option<String>,
+
+    /// Internal: path to staged SHA256SUMS.txt manifest
+    #[arg(long, hide = true)]
+    pub checksums_file: Option<PathBuf>,
+
+    /// Internal: path to detached Ed25519 signature (SHA256SUMS.txt.sig)
+    #[arg(long, hide = true)]
+    pub signature_file: Option<PathBuf>,
+
+    /// Internal: path to Sigstore build-provenance attestation bundle JSON
+    #[arg(long, hide = true)]
+    pub attestation_bundle: Option<PathBuf>,
 }
 
 pub fn resolve_target_user(user_arg: Option<&str>) -> Result<(u32, u32)> {

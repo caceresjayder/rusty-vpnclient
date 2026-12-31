@@ -150,6 +150,203 @@ verify_provenance() {
     err "refusing unverified download: trusted GitHub CLI (/usr/bin/gh or /usr/local/bin/gh with 'attestation verify') is required to verify build provenance (set RUSTY_VPNCLIENT_ALLOW_UNSIGNED=1 to explicitly opt out)"
 }
 
+validate_allowed_https_url() {
+    _v_url="$1"
+    if [ -z "$_v_url" ]; then
+        return 1
+    fi
+    if ! LC_ALL=C printf '%s\n' "$_v_url" | LC_ALL=C awk '
+        NR > 1 { exit 1 }
+        /[[:space:]\\]/ { exit 1 }
+        {
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c < " " || c == "\177") exit 1
+            }
+        }
+    '; then
+        return 1
+    fi
+    case "$_v_url" in
+        https://*) _v_rest="${_v_url#https://}" ;;
+        *) return 1 ;;
+    esac
+    _v_auth="${_v_rest%%/*}"
+    _v_auth="${_v_auth%%\?*}"
+    _v_auth="${_v_auth%%\#*}"
+    case "$_v_auth" in
+        ""|*@*) return 1 ;;
+    esac
+    case "$_v_auth" in
+        *:*)
+            _v_host="${_v_auth%%:*}"
+            _v_port="${_v_auth#*:}"
+            if [ "$_v_port" != "443" ]; then
+                return 1
+            fi
+            ;;
+        *)
+            _v_host="$_v_auth"
+            ;;
+    esac
+    _v_host_lc="$(LC_ALL=C printf '%s' "$_v_host" | LC_ALL=C awk '{ print tolower($0) }')"
+    case "$_v_host_lc" in
+        github.com|api.github.com|objects.githubusercontent.com|release-assets.githubusercontent.com)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+resolve_redirect_url() {
+    _r_cur="$1"
+    _r_loc="$2"
+    if [ -z "$_r_loc" ]; then
+        return 1
+    fi
+    if ! validate_allowed_https_url "$_r_cur"; then
+        return 1
+    fi
+    if ! LC_ALL=C printf '%s\n' "$_r_loc" | LC_ALL=C awk '
+        NR > 1 { exit 1 }
+        /[[:space:]\\]/ { exit 1 }
+        {
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c < " " || c == "\177") exit 1
+            }
+        }
+    '; then
+        return 1
+    fi
+    case "$_r_loc" in
+        //*)
+            return 1
+            ;;
+        /*)
+            _r_rest="${_r_cur#https://}"
+            _r_auth="${_r_rest%%/*}"
+            _r_auth="${_r_auth%%\?*}"
+            _r_auth="${_r_auth%%\#*}"
+            _r_next="https://${_r_auth}${_r_loc}"
+            ;;
+        https://*)
+            _r_next="$_r_loc"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    if ! validate_allowed_https_url "$_r_next"; then
+        return 1
+    fi
+    printf '%s\n' "$_r_next"
+}
+
+extract_location_header() {
+    awk '
+        { sub(/\r$/, "", $0) }
+        tolower($0) ~ /^location:[[:space:]]*/ {
+            sub(/^[^:]*:[[:space:]]*/, "", $0)
+            sub(/[[:space:]]+$/, "", $0)
+            val = $0
+        }
+        END { print val }
+    ' "$1"
+}
+
+download_allowed_https() {
+    _d_url="$1"
+    _d_out="$2"
+    _d_hdr="${_d_out}.headers"
+    _d_hop=0
+    while :; do
+        if ! validate_allowed_https_url "$_d_url"; then
+            rm -f "$_d_hdr" "$_d_out"
+            err "refusing disallowed download URL: ${_d_url}"
+        fi
+        : > "$_d_hdr"
+        _d_code="$(curl --proto '=https' --tlsv1.2 --max-redirs 0 -fsS -D "$_d_hdr" -o "$_d_out" -w '%{http_code}' "$_d_url")" || {
+            rm -f "$_d_hdr" "$_d_out"
+            err "failed downloading ${_d_url}"
+        }
+        case "$_d_code" in
+            200|201|204|206)
+                rm -f "$_d_hdr"
+                return 0
+                ;;
+            301|302|303|307|308)
+                if [ "$_d_hop" -ge 5 ]; then
+                    rm -f "$_d_hdr" "$_d_out"
+                    err "too many redirects while downloading ${1}"
+                fi
+                _d_loc="$(extract_location_header "$_d_hdr")"
+                rm -f "$_d_hdr" "$_d_out"
+                _d_next="$(resolve_redirect_url "$_d_url" "$_d_loc")" || {
+                    err "refusing disallowed redirect target from ${_d_url}: ${_d_loc}"
+                }
+                _d_url="$_d_next"
+                _d_hop=$((_d_hop + 1))
+                ;;
+            *)
+                rm -f "$_d_hdr" "$_d_out"
+                err "unexpected HTTP status ${_d_code} downloading ${_d_url}"
+                ;;
+        esac
+    done
+}
+
+resolve_latest_tag() {
+    _t_repo="$1"
+    _t_hdr="$2"
+    _t_url="https://github.com/${_t_repo}/releases/latest"
+    _t_prefix="https://github.com/${_t_repo}/releases/tag/"
+    _t_hop=0
+    while :; do
+        if ! validate_allowed_https_url "$_t_url"; then
+            rm -f "$_t_hdr"
+            err "refusing disallowed latest-release URL: ${_t_url}"
+        fi
+        case "$_t_url" in
+            "${_t_prefix}"*)
+                _t_tag="${_t_url#"$_t_prefix"}"
+                _t_tag="${_t_tag%%\?*}"
+                _t_tag="${_t_tag%%\#*}"
+                rm -f "$_t_hdr"
+                validate_version "$_t_tag"
+                printf '%s\n' "$_t_tag"
+                return 0
+                ;;
+        esac
+        : > "$_t_hdr"
+        _t_code="$(curl --proto '=https' --tlsv1.2 --max-redirs 0 -fsS -D "$_t_hdr" -o /dev/null -w '%{http_code}' "$_t_url")" || {
+            rm -f "$_t_hdr"
+            err "failed resolving latest release from ${_t_url}"
+        }
+        case "$_t_code" in
+            301|302|303|307|308)
+                if [ "$_t_hop" -ge 5 ]; then
+                    rm -f "$_t_hdr"
+                    err "too many redirects while resolving latest release for ${_t_repo}"
+                fi
+                _t_loc="$(extract_location_header "$_t_hdr")"
+                rm -f "$_t_hdr"
+                _t_next="$(resolve_redirect_url "$_t_url" "$_t_loc")" || {
+                    err "unexpected or disallowed latest release redirect from ${_t_url}: ${_t_loc}"
+                }
+                _t_url="$_t_next"
+                _t_hop=$((_t_hop + 1))
+                ;;
+            *)
+                rm -f "$_t_hdr"
+                err "unexpected HTTP status ${_t_code} resolving latest release at ${_t_url}"
+                ;;
+        esac
+    done
+}
+
 check_archive_safe() {
     archive_path="$1"
     if ! tar -tzf "$archive_path" | awk '
@@ -203,19 +400,16 @@ case "$ARCH" in
         ;;
 esac
 
+if [ "$(id -u)" -eq 0 ]; then
+    TMPDIR="$(mktemp -d /tmp/rusty-vpnclient-install.XXXXXX)"
+else
+    TMPDIR="$(mktemp -d)"
+fi
+trap 'rm -rf "$TMPDIR"' EXIT INT TERM HUP
+chmod 0700 "$TMPDIR"
+
 if [ "$VERSION" = "latest" ]; then
-    LATEST_URL="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
-    EXPECTED_PREFIX="https://github.com/${REPO}/releases/tag/"
-    case "$LATEST_URL" in
-        "${EXPECTED_PREFIX}"*)
-            TAG="${LATEST_URL#"$EXPECTED_PREFIX"}"
-            TAG="${TAG%%\?*}"
-            TAG="${TAG%%\#*}"
-            ;;
-        *)
-            err "unexpected latest release redirect URL: ${LATEST_URL}"
-            ;;
-    esac
+    TAG="$(resolve_latest_tag "$REPO" "${TMPDIR}/latest.headers")"
     validate_version "$TAG"
     BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 else
@@ -227,17 +421,10 @@ else
 fi
 
 TARBALL="rusty-vpnclient-${TARGET}.tar.gz"
-if [ "$(id -u)" -eq 0 ]; then
-    TMPDIR="$(mktemp -d /tmp/rusty-vpnclient-install.XXXXXX)"
-else
-    TMPDIR="$(mktemp -d)"
-fi
-trap 'rm -rf "$TMPDIR"' EXIT INT TERM HUP
-chmod 0700 "$TMPDIR"
 
 log "Downloading ${TARBALL} (${TAG}) from ${REPO}..."
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE_URL}/${TARBALL}" -o "${TMPDIR}/${TARBALL}"
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
+download_allowed_https "${BASE_URL}/${TARBALL}" "${TMPDIR}/${TARBALL}"
+download_allowed_https "${BASE_URL}/SHA256SUMS.txt" "${TMPDIR}/SHA256SUMS.txt"
 
 verify_sha256 "${TMPDIR}/SHA256SUMS.txt" "$TARBALL" "${TMPDIR}/${TARBALL}"
 verify_provenance "${TMPDIR}/${TARBALL}" "$TAG"
