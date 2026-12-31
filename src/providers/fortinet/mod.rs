@@ -18,6 +18,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::config::validate_http_header_value;
 use crate::ipc::DaemonMetrics;
 use crate::net::tun::TunDevice;
+use crate::providers::fortinet::framing::FortiBufferedReader;
 use crate::providers::fortinet::http::{Credentials, LoginOutcome, OtpChallenge, USER_AGENT};
 use crate::providers::fortinet::xml::VpnXmlConfig;
 use crate::providers::http_util::HttpEndpoint;
@@ -90,11 +91,13 @@ pub struct FortiSession {
     pub tunnel_config: TunnelConfig,
     pub stream: TlsStream<TcpStream>,
     pub ppp: PppEngine,
+    pub initial_rx: Vec<u8>,
 }
 
 impl Zeroize for FortiSession {
     fn zeroize(&mut self) {
         self.cookie.zeroize();
+        self.initial_rx.zeroize();
     }
 }
 
@@ -104,16 +107,19 @@ impl Drop for FortiSession {
     }
 }
 
-struct FortiPppTransport<'a, S>(&'a mut S);
+struct FortiPppTransport<R, W> {
+    reader: FortiBufferedReader<R>,
+    writer: W,
+}
 
-impl<S: AsyncRead + AsyncWrite + Unpin> PppFrameIo for FortiPppTransport<'_, S> {
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> PppFrameIo for FortiPppTransport<R, W> {
     async fn read_frame<'a>(&'a mut self, buf: &'a mut Vec<u8>) -> Result<()> {
-        framing::read_frame(self.0, buf).await?;
+        self.reader.read_frame(buf).await?;
         Ok(())
     }
 
     async fn write_frame<'a>(&'a mut self, frame: &'a [u8]) -> Result<()> {
-        framing::write_frame(self.0, frame).await?;
+        framing::write_frame(&mut self.writer, frame).await?;
         Ok(())
     }
 }
@@ -276,9 +282,17 @@ impl FortiSession {
         };
         let mut ppp = PppEngine::new(ppp_cfg);
 
-        let params = {
-            let mut transport = FortiPppTransport(&mut stream);
-            negotiate_ppp(&mut transport, &mut ppp, "FortiGate", Duration::from_secs(30)).await?
+        let (params, initial_rx) = {
+            let (rx, tx) = tokio::io::split(&mut stream);
+            let mut transport = FortiPppTransport {
+                reader: FortiBufferedReader::with_initial(rx, Vec::new()),
+                writer: tx,
+            };
+            let params =
+                negotiate_ppp(&mut transport, &mut ppp, "FortiGate", Duration::from_secs(30))
+                    .await?;
+            let (_, rem) = transport.reader.into_parts();
+            (params, rem)
         };
 
         let (dns_servers, dns_suffix, dns_domains) =
@@ -307,6 +321,7 @@ impl FortiSession {
             tunnel_config,
             stream,
             ppp,
+            initial_rx,
         })
     }
 
@@ -326,6 +341,7 @@ impl FortiSession {
         stream: &mut S,
         ppp: &mut PppEngine,
         tun_mtu: u16,
+        initial_rx: Vec<u8>,
         tun: Arc<T>,
         metrics: Arc<DaemonMetrics>,
         disconnect_rx: &mut watch::Receiver<bool>,
@@ -345,7 +361,7 @@ impl FortiSession {
             metrics,
             disconnect_rx,
             tun_mtu,
-            Vec::new(),
+            initial_rx,
             Duration::from_secs(10),
             &mut handler,
         )
@@ -358,10 +374,12 @@ impl FortiSession {
         metrics: Arc<DaemonMetrics>,
         disconnect_rx: &mut watch::Receiver<bool>,
     ) -> String {
+        let initial_rx = std::mem::take(&mut self.initial_rx);
         let reason = Self::pump_io(
             &mut self.stream,
             &mut self.ppp,
             self.tunnel_config.mtu,
+            initial_rx,
             tun,
             metrics,
             disconnect_rx,

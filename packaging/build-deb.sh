@@ -108,21 +108,21 @@ UNIT_PATH="/etc/systemd/system/rusty-vpnclient.service"
 
 if [ "${1:-}" = "configure" ]; then
     if command -v update-desktop-database >/dev/null 2>&1; then
-        update-desktop-database -q /usr/share/applications
+        update-desktop-database -q /usr/share/applications || true
     fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-        gtk-update-icon-cache -q -t /usr/share/icons/hicolor
+        gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
     fi
 
-    if [ "${RUSTY_VPNCLIENT_UPDATED_BY_UPDATER:-0}" = "1" ]; then
+    if [ "${RUSTY_VPNCLIENT_UPDATED_BY_UPDATER:-0}" = "1" ] && [ -f "$UNIT_PATH" ]; then
         exit 0
     fi
 
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         if [ -f "$UNIT_PATH" ]; then
             # Preserve existing daemon unit's --allowed-uid/--allowed-gid configuration on upgrade.
-            systemctl daemon-reload
-            systemctl try-restart rusty-vpnclient.service
+            systemctl daemon-reload || true
+            systemctl try-restart rusty-vpnclient.service || true
         else
             TARGET_USER="${SUDO_USER:-${PKEXEC_UID:-}}"
             if [ -n "$TARGET_USER" ]; then
@@ -161,11 +161,16 @@ cat > "$STAGE/DEBIAN/postrm" <<'EOF'
 set -eu
 
 case "${1:-}" in
-    remove|purge)
+    remove)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    purge)
         rm -f /etc/systemd/system/rusty-vpnclient.service
         rm -f /etc/polkit-1/rules.d/50-rusty-vpnclient.rules
         if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-            systemctl daemon-reload
+            systemctl daemon-reload || true
         fi
         ;;
 esac

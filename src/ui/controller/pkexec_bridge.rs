@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use eframe::egui;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 use zeroize::Zeroize;
 
@@ -16,8 +16,12 @@ use crate::daemon::{UiBridgeEvent, UiBridgeInbound};
 use crate::ipc::StatusInfo;
 use crate::secret::SecretString;
 use crate::ui::apps::current_exe_sanitized;
-use crate::ui::common::validate_ipc_socket_path;
+use crate::ui::common::{resolve_system_bin, validate_ipc_socket_path};
 use crate::ui::controller::{emit, ControllerState, UiEvent};
+
+const MAX_BRIDGE_LINE_BYTES: usize = 64 * 1024;
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(3);
+const PKEXEC_CANDIDATES: &[&str] = &["/usr/bin/pkexec", "/bin/pkexec"];
 
 pub struct ActiveBridge {
     pub id: u64,
@@ -32,51 +36,120 @@ pub(crate) struct ResolvedCredentials {
 }
 
 fn find_pkexec() -> &'static str {
-    if Path::new("/usr/bin/pkexec").exists() {
-        "/usr/bin/pkexec"
-    } else {
-        "pkexec"
+    resolve_system_bin(PKEXEC_CANDIDATES)
+}
+
+async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() && !truncated {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let take = pos.min(max_bytes.saturating_sub(buf.len()));
+                buf.extend_from_slice(&available[..take]);
+                if take < pos {
+                    truncated = true;
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        if !truncated {
+            let take = available.len().min(max_bytes.saturating_sub(buf.len()));
+            buf.extend_from_slice(&available[..take]);
+            if take < available.len() {
+                truncated = true;
+            }
+        }
+        let len = available.len();
+        reader.consume(len);
     }
+    if !truncated && buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some((String::from_utf8_lossy(&buf).into_owned(), truncated)))
+}
+
+async fn reap_child_with_timeout(
+    mut child: Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => Ok(Some(status)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            // Detach reaping so we neither hang on an unkillable setuid pkexec nor leave a zombie.
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            Ok(None)
+        }
+    }
+}
+
+async fn terminate_and_reap_child(
+    mut child: Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    // On setuid-root pkexec, non-root kill fails with EPERM; ignore EPERM and wait with a bound.
+    let _ = child.start_kill();
+    reap_child_with_timeout(child, timeout).await
+}
+
+fn format_truncated_log(line: &str) -> String {
+    let preview: String = line.chars().take(256).collect();
+    format!("[truncated >{MAX_BRIDGE_LINE_BYTES}B] {preview}")
 }
 
 pub fn format_host_arg(host: &str, port: u16) -> String {
     let trimmed = host.trim();
-    if trimmed.contains(':') && !trimmed.starts_with('[') {
+    if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{port}")
+        }
+    } else if trimmed.parse::<std::net::Ipv6Addr>().is_ok() || trimmed.matches(':').count() > 1 {
         format!("[{trimmed}]:{port}")
-    } else if (trimmed.starts_with('[') && !trimmed.contains("]:")) || !trimmed.contains(':') {
-        format!("{trimmed}:{port}")
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !h.is_empty() && p.parse::<u16>().is_ok() {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{port}")
+        }
     } else {
-        trimmed.to_string()
+        format!("{trimmed}:{port}")
     }
 }
 
-/// Builds the full argument vector for `pkexec <exe> up --ui-bridge ...`.
+/// Builds the full argument vector for `pkexec <exe> up --ui-bridge ...`, using `--flag=<val>`
+/// for value-taking options to prevent leading-`-` confusion.
 pub fn build_pkexec_up_args(exe: &Path, profile: &ProfileConfig) -> Vec<String> {
     let host = profile.host.as_deref().unwrap_or("").trim();
     let mut args = vec![
         exe.to_string_lossy().into_owned(),
         "up".into(),
         "--ui-bridge".into(),
-        "--provider".into(),
-        profile.provider.cli_slug().into(),
-        "--host".into(),
-        format_host_arg(host, profile.port),
-        "--iface".into(),
-        profile.iface.clone(),
-        "--cgroup".into(),
-        profile.cgroup.clone(),
-        "--table".into(),
-        profile.table.to_string(),
-        "--fwmark".into(),
-        format!("0x{:x}", profile.fwmark),
-        "--rule-prio".into(),
-        profile.rule_prio.to_string(),
-        "--dns-capture".into(),
-        profile.dns_capture.to_string(),
-        "--mtu".into(),
-        profile.mtu.to_string(),
-        "--socket".into(),
-        profile.socket_path.clone(),
+        format!("--provider={}", profile.provider.cli_slug()),
+        format!("--host={}", format_host_arg(host, profile.port)),
+        format!("--iface={}", profile.iface),
+        format!("--cgroup={}", profile.cgroup),
+        format!("--table={}", profile.table),
+        format!("--fwmark=0x{:x}", profile.fwmark),
+        format!("--rule-prio={}", profile.rule_prio),
+        format!("--dns-capture={}", profile.dns_capture),
+        format!("--mtu={}", profile.mtu),
+        format!("--socket={}", profile.socket_path),
     ];
 
     if profile.provider == VpnProvider::WireGuard {
@@ -86,8 +159,7 @@ pub fn build_pkexec_up_args(exe: &Path, profile: &ProfileConfig) -> Vec<String> 
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            args.push("--wg-address".into());
-            args.push(addr.trim().into());
+            args.push(format!("--wg-address={}", addr.trim()));
         }
         if let Some(pk) = profile
             .wireguard
@@ -95,37 +167,30 @@ pub fn build_pkexec_up_args(exe: &Path, profile: &ProfileConfig) -> Vec<String> 
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            args.push("--wg-peer-public-key".into());
-            args.push(pk.trim().into());
+            args.push(format!("--wg-peer-public-key={}", pk.trim()));
         }
         for dns in &profile.wireguard.dns_servers {
-            args.push("--wg-dns".into());
-            args.push(dns.trim().into());
+            args.push(format!("--wg-dns={}", dns.trim()));
         }
         for aip in &profile.wireguard.allowed_ips {
-            args.push("--wg-allowed-ip".into());
-            args.push(aip.trim().into());
+            args.push(format!("--wg-allowed-ip={}", aip.trim()));
         }
         if let Some(ka) = profile.wireguard.persistent_keepalive {
-            args.push("--wg-keepalive".into());
-            args.push(ka.to_string());
+            args.push(format!("--wg-keepalive={ka}"));
         }
     } else {
         if let Some(user) = profile.username.as_deref().filter(|s| !s.trim().is_empty()) {
-            args.push("--username".into());
-            args.push(user.trim().into());
+            args.push(format!("--username={}", user.trim()));
         }
         if let Some(realm) = profile.realm.as_deref().filter(|s| !s.trim().is_empty()) {
-            args.push("--realm".into());
-            args.push(realm.trim().into());
+            args.push(format!("--realm={}", realm.trim()));
         }
         if let Some(fp) = profile
             .trusted_cert
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         {
-            args.push("--trusted-cert".into());
-            args.push(fp.trim().into());
+            args.push(format!("--trusted-cert={}", fp.trim()));
         }
         if profile.insecure {
             args.push("--insecure".into());
@@ -139,12 +204,10 @@ pub fn build_pkexec_up_args(exe: &Path, profile: &ProfileConfig) -> Vec<String> 
         args.push("--all-traffic".into());
     }
     for route in &profile.extra_routes {
-        args.push("--route".into());
-        args.push(route.clone());
+        args.push(format!("--route={route}"));
     }
     for cidr in &profile.mapped_cidrs {
-        args.push("--map-cidr".into());
-        args.push(cidr.clone());
+        args.push(format!("--map-cidr={cidr}"));
     }
     if profile.allow_ipv6 {
         args.push("--allow-ipv6".into());
@@ -175,13 +238,9 @@ async fn clear_bridge_if_matching(state: &ControllerState, session_id: u64) {
 }
 
 async fn clear_bridge_stdin_if_matching(state: &ControllerState, session_id: u64) {
-    let mut guard = state.active_bridge.lock().await;
-    if let Some(ref mut bridge) = *guard {
-        if bridge.id == session_id {
-            bridge.stdin = None;
-            bridge.cancel_tx = None;
-        }
-    }
+    // Once Connected, CancelOtp can no longer cancel the elevated tunnel, so clear the bridge
+    // handle entirely without bumping bridge_gen (future Disconnected events still flow).
+    clear_bridge_if_matching(state, session_id).await;
 }
 
 pub(crate) async fn submit_otp_to_bridge(
@@ -219,9 +278,13 @@ pub(crate) async fn submit_otp_to_bridge(
 pub(crate) async fn cancel_active_bridge(state: &ControllerState) -> bool {
     let taken = {
         let mut guard = state.active_bridge.lock().await;
-        if guard.is_some() {
-            state.bridge_gen.fetch_add(1, Ordering::SeqCst);
+        let has_live_handle = guard
+            .as_ref()
+            .is_some_and(|b| b.stdin.is_some() || b.cancel_tx.is_some());
+        if !has_live_handle {
+            return false;
         }
+        state.bridge_gen.fetch_add(1, Ordering::SeqCst);
         guard.take()
     };
     let Some(mut bridge) = taken else {
@@ -290,24 +353,23 @@ pub(crate) async fn connect_via_pkexec(
     let mut stdin = match child.stdin.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = terminate_and_reap_child(child, CHILD_REAP_TIMEOUT).await;
             anyhow::bail!("failed capturing child stdin");
         }
     };
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            drop(stdin);
+            let _ = terminate_and_reap_child(child, CHILD_REAP_TIMEOUT).await;
             anyhow::bail!("failed capturing child stdout");
         }
     };
     let stderr = match child.stderr.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            drop(stdin);
+            let _ = terminate_and_reap_child(child, CHILD_REAP_TIMEOUT).await;
             anyhow::bail!("failed capturing child stderr");
         }
     };
@@ -333,8 +395,8 @@ pub(crate) async fn connect_via_pkexec(
             s
         }
         Err(e) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            drop(stdin);
+            let _ = terminate_and_reap_child(child, CHILD_REAP_TIMEOUT).await;
             return Err(e).context("failed serializing credentials for UI bridge");
         }
     };
@@ -351,8 +413,7 @@ pub(crate) async fn connect_via_pkexec(
     line.zeroize();
     if let Err(e) = write_res {
         drop(stdin);
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        let _ = terminate_and_reap_child(child, CHILD_REAP_TIMEOUT).await;
         return Err(e);
     }
 
@@ -368,11 +429,19 @@ pub(crate) async fn connect_via_pkexec(
         let ctx_s = ctx.clone();
         let st_err = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if is_current_session(&st_err, session_id) {
-                    emit(&ev, &ctx_s, UiEvent::LogLine(line));
+            let mut reader = BufReader::new(stderr);
+            while let Ok(Some((line, truncated))) =
+                read_line_capped(&mut reader, MAX_BRIDGE_LINE_BYTES).await
+            {
+                if !is_current_session(&st_err, session_id) {
+                    break;
                 }
+                let out = if truncated {
+                    format_truncated_log(&line)
+                } else {
+                    line
+                };
+                emit(&ev, &ctx_s, UiEvent::LogLine(out));
             }
         })
     };
@@ -386,7 +455,7 @@ pub(crate) async fn connect_via_pkexec(
     let ctx_out = ctx;
 
     tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout).lines();
+        let mut reader = BufReader::new(stdout);
         let mut saw_connected = false;
         let mut saw_terminal_error = false;
         let mut cancelled = false;
@@ -397,11 +466,15 @@ pub(crate) async fn connect_via_pkexec(
                     cancelled = true;
                     break;
                 }
-                line_res = reader.next_line() => {
-                    let Ok(Some(line)) = line_res else {
+                line_res = read_line_capped(&mut reader, MAX_BRIDGE_LINE_BYTES) => {
+                    let Ok(Some((line, truncated))) = line_res else {
                         break;
                     };
                     if !is_current_session(&st_out, session_id) {
+                        break;
+                    }
+                    if truncated {
+                        emit(&ev_out, &ctx_out, UiEvent::LogLine(format_truncated_log(&line)));
                         continue;
                     }
                     let Ok(event) = serde_json::from_str::<UiBridgeEvent>(&line) else {
@@ -489,6 +562,14 @@ pub(crate) async fn connect_via_pkexec(
                             emit(
                                 &ev_out,
                                 &ctx_out,
+                                UiEvent::StatusUpdated {
+                                    status: None,
+                                    procs: Vec::new(),
+                                },
+                            );
+                            emit(
+                                &ev_out,
+                                &ctx_out,
                                 UiEvent::Notice {
                                     is_error: true,
                                     text: message,
@@ -520,10 +601,11 @@ pub(crate) async fn connect_via_pkexec(
         }
 
         clear_bridge_if_matching(&st_out, session_id).await;
-        if cancelled {
-            let _ = child.kill().await;
-        }
-        let exit_res = child.wait().await;
+        let exit_res = if cancelled || !saw_connected {
+            terminate_and_reap_child(child, CHILD_REAP_TIMEOUT).await
+        } else {
+            reap_child_with_timeout(child, CHILD_REAP_TIMEOUT).await
+        };
 
         let mut err_task = err_handle;
         if tokio::time::timeout(Duration::from_millis(150), &mut err_task)
@@ -534,35 +616,71 @@ pub(crate) async fn connect_via_pkexec(
             let _ = err_task.await;
         }
 
-        if cancelled || !is_current_session(&st_out, session_id) {
-            return;
-        }
-        if let Ok(exit) = exit_res {
-            if !exit.success() && !saw_terminal_error {
-                let msg = if exit.code() == Some(126) || exit.code() == Some(127) {
-                    "Administrator authentication (pkexec) was cancelled or denied.".to_string()
-                } else {
-                    format!("rusty-vpnclient daemon exited ({exit})")
-                };
+        if cancelled {
+            if matches!(exit_res, Ok(None)) {
                 emit(
                     &ev_out,
                     &ctx_out,
                     UiEvent::Notice {
-                        is_error: true,
-                        text: msg,
+                        is_error: false,
+                        text: "Cancellation requested, but the elevated pkexec helper did not exit promptly (detached).".to_string(),
                     },
                 );
             }
-            if saw_connected || !saw_terminal_error {
+            return;
+        }
+        if !is_current_session(&st_out, session_id) {
+            return;
+        }
+        match exit_res {
+            Ok(Some(exit)) => {
+                if !exit.success() && !saw_terminal_error {
+                    let msg = if exit.code() == Some(126) || exit.code() == Some(127) {
+                        "Administrator authentication (pkexec) was cancelled or denied.".to_string()
+                    } else {
+                        format!("rusty-vpnclient daemon exited ({exit})")
+                    };
+                    emit(
+                        &ev_out,
+                        &ctx_out,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: msg,
+                        },
+                    );
+                }
+                if saw_connected || !saw_terminal_error {
+                    emit(
+                        &ev_out,
+                        &ctx_out,
+                        UiEvent::StatusUpdated {
+                            status: None,
+                            procs: Vec::new(),
+                        },
+                    );
+                }
+            }
+            Ok(None) => {
                 emit(
                     &ev_out,
                     &ctx_out,
-                    UiEvent::StatusUpdated {
-                        status: None,
-                        procs: Vec::new(),
+                    UiEvent::Notice {
+                        is_error: false,
+                        text: "pkexec helper did not finish exiting within timeout (detached).".to_string(),
                     },
                 );
+                if saw_connected || !saw_terminal_error {
+                    emit(
+                        &ev_out,
+                        &ctx_out,
+                        UiEvent::StatusUpdated {
+                            status: None,
+                            procs: Vec::new(),
+                        },
+                    );
+                }
             }
+            Err(_) => {}
         }
     });
 
@@ -575,8 +693,7 @@ pub(crate) async fn run_pkexec_install_daemon() -> Result<()> {
     let out = Command::new(find_pkexec())
         .arg(&exe)
         .arg("install")
-        .arg("--user")
-        .arg(uid.to_string())
+        .arg(format!("--user={uid}"))
         .output()
         .await
         .context("failed running `pkexec rusty-vpnclient install`")?;
@@ -595,16 +712,11 @@ pub(crate) async fn run_pkexec_cleanup(profile: &ProfileConfig) -> Result<()> {
     let out = Command::new(find_pkexec())
         .arg(&exe)
         .arg("cleanup")
-        .arg("--iface")
-        .arg(&profile.iface)
-        .arg("--cgroup")
-        .arg(&profile.cgroup)
-        .arg("--table")
-        .arg(profile.table.to_string())
-        .arg("--fwmark")
-        .arg(format!("0x{:x}", profile.fwmark))
-        .arg("--socket")
-        .arg(&profile.socket_path)
+        .arg(format!("--iface={}", profile.iface))
+        .arg(format!("--cgroup={}", profile.cgroup))
+        .arg(format!("--table={}", profile.table))
+        .arg(format!("--fwmark=0x{:x}", profile.fwmark))
+        .arg(format!("--socket={}", profile.socket_path))
         .output()
         .await
         .context("failed running `pkexec rusty-vpnclient cleanup`")?;
@@ -640,7 +752,8 @@ mod tests {
         assert!(args_on.contains(&"--no-dns-fallback-on-nxdomain".to_string()));
         assert!(args_on.contains(&"--split".to_string()));
         assert!(args_on.contains(&"--allow-ipv6".to_string()));
-        assert!(args_on.contains(&"vpn.corp.com:10443".to_string()));
+        assert!(args_on.contains(&"--host=vpn.corp.com:10443".to_string()));
+        assert!(args_on.contains(&"--username=alice".to_string()));
 
         let prof_off = ProfileConfig {
             host: Some("::1".into()),
@@ -653,6 +766,104 @@ mod tests {
         assert!(args_off.contains(&"--no-bypass-tailscale".to_string()));
         assert!(!args_off.contains(&"--bypass-tailscale".to_string()));
         assert!(args_off.contains(&"--dns-fallback-on-nxdomain".to_string()));
-        assert!(args_off.contains(&"[::1]:443".to_string()));
+        assert!(args_off.contains(&"--host=[::1]:443".to_string()));
+    }
+
+    #[test]
+    fn test_format_host_arg_handles_host_port_and_ipv6() {
+        assert_eq!(format_host_arg("vpn.corp.com", 10443), "vpn.corp.com:10443");
+        assert_eq!(
+            format_host_arg("vpn.corp.com:8443", 10443),
+            "vpn.corp.com:8443"
+        );
+        assert_eq!(format_host_arg("1.2.3.4:8443", 443), "1.2.3.4:8443");
+        assert_eq!(format_host_arg("::1", 443), "[::1]:443");
+        assert_eq!(format_host_arg("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(format_host_arg("fe80::1%eth0", 443), "[fe80::1%eth0]:443");
+        assert_eq!(format_host_arg("[::1]", 443), "[::1]:443");
+        assert_eq!(format_host_arg("[::1]:8443", 443), "[::1]:8443");
+    }
+
+    #[test]
+    fn test_build_pkexec_up_args_uses_equals_for_leading_dash_values() {
+        let exe = Path::new("/usr/local/bin/rusty-vpnclient");
+        let prof = ProfileConfig {
+            host: Some("-evil".into()),
+            port: 443,
+            username: Some("-alice".into()),
+            realm: Some("-corp".into()),
+            ..Default::default()
+        };
+        let args = build_pkexec_up_args(exe, &prof);
+        assert!(args.contains(&"--host=-evil:443".to_string()));
+        assert!(args.contains(&"--username=-alice".to_string()));
+        assert!(args.contains(&"--realm=-corp".to_string()));
+        assert!(!args.contains(&"-evil:443".to_string()));
+        assert!(!args.contains(&"-alice".to_string()));
+        assert!(!args.contains(&"-corp".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_read_line_capped_truncates_and_stays_aligned() {
+        let input = b"short\r\n0123456789ABCDEF\nnext".to_vec();
+        let mut reader = BufReader::with_capacity(4, &input[..]);
+        assert_eq!(
+            read_line_capped(&mut reader, 8).await.unwrap(),
+            Some(("short".to_string(), false))
+        );
+        assert_eq!(
+            read_line_capped(&mut reader, 8).await.unwrap(),
+            Some(("01234567".to_string(), true))
+        );
+        assert_eq!(
+            read_line_capped(&mut reader, 8).await.unwrap(),
+            Some(("next".to_string(), false))
+        );
+        assert_eq!(read_line_capped(&mut reader, 8).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_cancel_active_bridge_noop_after_connected() {
+        use std::sync::atomic::AtomicU64;
+        use tokio::sync::{Mutex, RwLock};
+        use crate::config::{AppConfig, DEFAULT_SOCKET_PATH};
+
+        let state = ControllerState {
+            config_path: RwLock::new(std::path::PathBuf::new()),
+            config: RwLock::new(AppConfig::default()),
+            last_config_mtime: Mutex::new(None),
+            active_socket: RwLock::new(std::path::PathBuf::from(DEFAULT_SOCKET_PATH)),
+            bridge_gen: AtomicU64::new(7),
+            active_bridge: Mutex::new(Some(ActiveBridge {
+                id: 7,
+                stdin: None,
+                cancel_tx: None,
+            })),
+            keyring: Mutex::new(None),
+        };
+        assert!(!cancel_active_bridge(&state).await);
+        assert_eq!(state.bridge_gen.load(Ordering::SeqCst), 7);
+
+        clear_bridge_stdin_if_matching(&state, 7).await;
+        assert!(state.active_bridge.lock().await.is_none());
+        assert!(!cancel_active_bridge(&state).await);
+        assert_eq!(state.bridge_gen.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn test_reap_child_with_timeout_detaches_without_hanging() {
+        let child = Command::new("sleep").arg("10").spawn().unwrap();
+        let pid = child.id();
+        let started = std::time::Instant::now();
+        let res = reap_child_with_timeout(child, Duration::from_millis(80))
+            .await
+            .unwrap();
+        assert!(res.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        if let Some(pid) = pid {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
     }
 }

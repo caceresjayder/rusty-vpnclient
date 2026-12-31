@@ -549,10 +549,12 @@ async fn test_fortigate_e2e_plain_and_2fa_and_ppp_pump() {
 
     let metrics_c = Arc::clone(&metrics);
     let pump_task = tokio::spawn(async move {
+        let initial_rx = std::mem::take(&mut session.initial_rx);
         let reason = FortiSession::pump_io(
             &mut session.stream,
             &mut session.ppp,
             session.tunnel_config.mtu,
+            initial_rx,
             tun,
             metrics_c,
             &mut disc_rx,
@@ -695,4 +697,71 @@ async fn test_fortigate_http_errors_deleted_cookie_and_crlf_pre_cookie() {
     assert!(format!("{crlf_err:#}").contains("CR, LF, or NUL"));
 
     srv_d.abort();
+}
+
+#[tokio::test]
+async fn test_fortigate_pump_io_drains_initial_rx() {
+    use rusty_vpnclient::providers::fortinet::framing::encode_frame;
+    use rusty_vpnclient::providers::ppp::{PppConfig, PppEngine, PppOutcome};
+
+    let mut ppp = PppEngine::new(PppConfig {
+        mru: 1354,
+        initial_ip: Some(Ipv4Addr::new(10, 212, 134, 200)),
+        initial_dns1: None,
+        initial_dns2: None,
+    });
+    let start = ppp.start();
+    let (_, lcp_body) = decode_ppp_frame(&start[0]).unwrap();
+    let _ = ppp
+        .handle_frame(&build_ctrl(PPP_LCP, 1, 10, &[1, 4, 0x05, 0x4a]))
+        .unwrap();
+    let PppOutcome::Send(ipcp_out) = ppp
+        .handle_frame(&build_ctrl(PPP_LCP, 2, lcp_body[1], &lcp_body[4..]))
+        .unwrap()
+    else {
+        panic!("expected IPCP Conf-Req");
+    };
+    let (_, ipcp_body) = decode_ppp_frame(&ipcp_out[0]).unwrap();
+    let _ = ppp
+        .handle_frame(&build_ctrl(PPP_IPCP, 1, 20, &[3, 6, 10, 212, 134, 1]))
+        .unwrap();
+    let _ = ppp
+        .handle_frame(&build_ctrl(PPP_IPCP, 2, ipcp_body[1], &ipcp_body[4..]))
+        .unwrap();
+    assert!(ppp.is_up());
+
+    let pkt = vec![
+        0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 1, 0, 0, 10, 212, 134, 1, 10, 212, 134, 200,
+    ];
+    let initial_rx = encode_frame(&encode_ppp_frame(PPP_IP, &pkt)).unwrap();
+
+    let (mut client, _server) = tokio::io::duplex(4096);
+    let (tun, _to_tun_tx, mut from_tun_rx) = ChannelTun::pair();
+    let metrics = Arc::new(DaemonMetrics::default());
+    let (disc_tx, mut disc_rx) = watch::channel(false);
+
+    let metrics_c = Arc::clone(&metrics);
+    let pump_task = tokio::spawn(async move {
+        FortiSession::pump_io(
+            &mut client,
+            &mut ppp,
+            1354,
+            initial_rx,
+            tun,
+            metrics_c,
+            &mut disc_rx,
+        )
+        .await
+    });
+
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), from_tun_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, pkt);
+    assert_eq!(metrics.rx_packets.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.rx_bytes.load(Ordering::Relaxed), 20);
+
+    disc_tx.send(true).unwrap();
+    assert_eq!(pump_task.await.unwrap(), "disconnected by user");
 }

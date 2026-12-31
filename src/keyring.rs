@@ -278,16 +278,7 @@ impl BackendOps for KeyringBackend {
                 let inner = Keyring::new().await.context(
                     "failed reconnecting to system Secret Service keyring (org.freedesktop.secrets)",
                 )?;
-                if inner
-                    .is_locked()
-                    .await
-                    .context("failed checking system keyring lock state")?
-                {
-                    inner
-                        .unlock()
-                        .await
-                        .context("failed unlocking system keyring")?;
-                }
+                // Defer unlocking until an operation actually requires it (avoid prompting on read-only probes).
                 *self = KeyringBackend::Sandboxed(inner);
             }
             KeyringBackend::Dbus { .. } => {
@@ -730,6 +721,9 @@ impl BackendOp<KeyringBackend> for HasOp<'_> {
                     RetryOutcome::Done(false) => return Ok(RetryOutcome::Done(false)),
                 }
                 let col = collection.as_ref().expect("checked is_some above");
+                if let RetryOutcome::Retry(reason) = ensure_dbus_collection_unlocked(col).await? {
+                    return Ok(RetryOutcome::Retry(reason));
+                }
                 match col.search_items(&self.attrs).await {
                     Ok(items) => Ok(RetryOutcome::Done(!items.is_empty())),
                     Err(e) if is_stale_dbus_error(&e) => Ok(RetryOutcome::Retry(e.to_string())),
@@ -779,6 +773,9 @@ impl BackendOp<KeyringBackend> for DeleteOp<'_> {
                     RetryOutcome::Done(false) => return Ok(RetryOutcome::Done(())),
                 }
                 let col = collection.as_ref().expect("checked is_some above");
+                if let RetryOutcome::Retry(reason) = ensure_dbus_collection_unlocked(col).await? {
+                    return Ok(RetryOutcome::Retry(reason));
+                }
                 let items = match col.search_items(&self.attrs).await {
                     Ok(items) => items,
                     Err(e) if is_stale_dbus_error(&e) => {
@@ -825,16 +822,7 @@ impl SystemKeyring {
             let inner = Keyring::new().await.context(
                 "failed connecting to system Secret Service keyring (org.freedesktop.secrets)",
             )?;
-            if inner
-                .is_locked()
-                .await
-                .context("failed checking system keyring lock state")?
-            {
-                inner
-                    .unlock()
-                    .await
-                    .context("failed unlocking system keyring")?;
-            }
+            // Defer unlocking until an operation requires it so connect() does not prompt eagerly.
             return Ok(Self {
                 backend: AsyncMutex::new(KeyringBackend::Sandboxed(inner)),
             });

@@ -1,7 +1,8 @@
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -32,9 +33,19 @@ pub fn is_daemon_unit_installed() -> bool {
     Path::new(SYSTEMD_UNIT_PATH).exists()
 }
 
+fn resolve_systemctl_path() -> &'static Path {
+    for candidate in ["/usr/bin/systemctl", "/bin/systemctl"] {
+        let p = Path::new(candidate);
+        if p.exists() {
+            return p;
+        }
+    }
+    Path::new("/usr/bin/systemctl")
+}
+
 /// Returns `true` when `rusty-vpnclient.service` is currently reported active by systemd.
 pub fn is_daemon_service_active() -> bool {
-    Command::new("systemctl")
+    Command::new(resolve_systemctl_path())
         .args(["is-active", "--quiet", SYSTEMD_UNIT_NAME])
         .status()
         .map(|s| s.success())
@@ -45,14 +56,20 @@ fn manage_installed_daemon_service(verb: &str, allow_interactive_auth: bool) -> 
     if !is_daemon_unit_installed() {
         bail!("{SYSTEMD_UNIT_NAME} is not installed; run `sudo rusty-vpnclient install`");
     }
-    let mut cmd = Command::new("systemctl");
+    let systemctl = resolve_systemctl_path();
+    let mut cmd = Command::new(systemctl);
     if !allow_interactive_auth {
         cmd.arg("--no-ask-password");
     }
     let out = cmd
         .args([verb, SYSTEMD_UNIT_NAME])
         .output()
-        .with_context(|| format!("failed running `systemctl {verb} {SYSTEMD_UNIT_NAME}`"))?;
+        .with_context(|| {
+            format!(
+                "failed running `{} {verb} {SYSTEMD_UNIT_NAME}`",
+                systemctl.display()
+            )
+        })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let detail = stderr.trim();
@@ -126,7 +143,7 @@ pub struct FullInstallReport {
 /// Stops `rusty-vpnclient.service` (if installed) and terminates any running standalone
 /// `rusty-vpnclient daemon` / `rusty-vpnclient up` processes before binary replacement or uninstall.
 pub fn stop_running_daemon() -> usize {
-    let _ = Command::new("systemctl")
+    let _ = Command::new(resolve_systemctl_path())
         .args(["stop", SYSTEMD_UNIT_NAME])
         .output();
     let pids = find_rusty_pids(None, is_daemon_cmdline);
@@ -150,8 +167,13 @@ fn validate_unit_path(path: &Path, label: &str) -> Result<String> {
     if s.ends_with('/') {
         bail!("{label} '{s}' must not end with '/'");
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) || s.contains("..") {
-        bail!("{label} '{s}' must not contain '..'");
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || s.split('/').any(|seg| seg == "." || seg == "..")
+        || s.contains("..")
+    {
+        bail!("{label} '{s}' must not contain '.' or '..' path segments");
     }
     for ch in s.chars() {
         if ch == '\0'
@@ -159,7 +181,7 @@ fn validate_unit_path(path: &Path, label: &str) -> Result<String> {
             || ch == '\n'
             || ch.is_whitespace()
             || ch.is_control()
-            || matches!(ch, '"' | '\'' | '\\' | '%')
+            || matches!(ch, '"' | '\'' | '\\' | '%' | '$')
         {
             bail!("{label} '{s}' contains forbidden character");
         }
@@ -169,8 +191,34 @@ fn validate_unit_path(path: &Path, label: &str) -> Result<String> {
 
 fn validate_rw_socket_parent(parent: &Path) -> Result<()> {
     const FORBIDDEN_EXACT: &[&str] = &[
-        "/", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/proc", "/sys", "/dev",
-        "/var", "/var/run", "/run", "/run/user", "/home", "/root", "/tmp",
+        "/",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/var",
+        "/var/run",
+        "/var/run/user",
+        "/var/log",
+        "/var/lib",
+        "/var/cache",
+        "/var/spool",
+        "/run",
+        "/run/user",
+        "/run/systemd",
+        "/run/dbus",
+        "/var/run/systemd",
+        "/var/run/dbus",
+        "/opt",
+        "/home",
+        "/root",
+        "/tmp",
     ];
     if FORBIDDEN_EXACT.iter().any(|p| parent == Path::new(p)) {
         bail!(
@@ -179,7 +227,24 @@ fn validate_rw_socket_parent(parent: &Path) -> Result<()> {
         );
     }
     const FORBIDDEN_PREFIXES: &[&str] = &[
-        "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/proc", "/sys", "/dev",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/var/log",
+        "/var/lib",
+        "/var/cache",
+        "/var/spool",
+        "/run/systemd",
+        "/run/dbus",
+        "/var/run/systemd",
+        "/var/run/dbus",
     ];
     if FORBIDDEN_PREFIXES
         .iter()
@@ -187,6 +252,31 @@ fn validate_rw_socket_parent(parent: &Path) -> Result<()> {
     {
         bail!(
             "refusing to widen systemd ReadWritePaths= under protected system path '{}'",
+            parent.display()
+        );
+    }
+    let comps: Vec<Component<'_>> = parent.components().collect();
+    if comps.len() == 3
+        && matches!(comps[0], Component::RootDir)
+        && comps[1] == Component::Normal(OsStr::new("home"))
+    {
+        bail!(
+            "refusing to widen systemd ReadWritePaths= to user home directory '{}'",
+            parent.display()
+        );
+    }
+    if (comps.len() == 4
+        && matches!(comps[0], Component::RootDir)
+        && comps[1] == Component::Normal(OsStr::new("run"))
+        && comps[2] == Component::Normal(OsStr::new("user")))
+        || (comps.len() == 5
+            && matches!(comps[0], Component::RootDir)
+            && comps[1] == Component::Normal(OsStr::new("var"))
+            && comps[2] == Component::Normal(OsStr::new("run"))
+            && comps[3] == Component::Normal(OsStr::new("user")))
+    {
+        bail!(
+            "refusing to widen systemd ReadWritePaths= to user runtime directory '{}'",
             parent.display()
         );
     }
@@ -265,20 +355,36 @@ pub fn render_systemd_unit(
 }
 
 fn run_systemctl(args: &[&str]) -> Result<()> {
-    let out = Command::new("systemctl")
+    let systemctl = resolve_systemctl_path();
+    let out = Command::new(systemctl)
         .args(args)
         .output()
-        .with_context(|| format!("failed running `systemctl {}`", args.join(" ")))?;
+        .with_context(|| {
+            format!(
+                "failed running `{} {}`",
+                systemctl.display(),
+                args.join(" ")
+            )
+        })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
-            "`systemctl {}` failed ({}): {}",
+            "`{} {}` failed ({}): {}",
+            systemctl.display(),
             args.join(" "),
             out.status,
             stderr.trim()
         );
     }
     Ok(())
+}
+
+fn rollback_pre_restore_actions(enable_attempted: bool) -> &'static [&'static [&'static str]] {
+    if enable_attempted {
+        &[&["stop", SYSTEMD_UNIT_NAME], &["disable", SYSTEMD_UNIT_NAME]]
+    } else {
+        &[]
+    }
 }
 
 fn random_suffix() -> String {
@@ -404,19 +510,43 @@ fn stage_binary_copy_secure(src: &Path, dst: &Path) -> Result<()> {
 struct FileBackup {
     target: PathBuf,
     backup: Option<PathBuf>,
+    symlink_target: Option<PathBuf>,
     existed: bool,
     mode: u32,
 }
 
 impl FileBackup {
-    fn capture(target: &Path, mode: u32) -> Result<Self> {
-        if !target.exists() {
+    fn capture(target: &Path, default_mode: u32) -> Result<Self> {
+        let meta = match fs::symlink_metadata(target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    target: target.to_path_buf(),
+                    backup: None,
+                    symlink_target: None,
+                    existed: false,
+                    mode: default_mode,
+                });
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed inspecting {} for backup", target.display())
+                });
+            }
+        };
+        if meta.file_type().is_symlink() {
+            let link_dest = fs::read_link(target)
+                .with_context(|| format!("failed reading symlink target {}", target.display()))?;
             return Ok(Self {
                 target: target.to_path_buf(),
                 backup: None,
-                existed: false,
-                mode,
+                symlink_target: Some(link_dest),
+                existed: true,
+                mode: default_mode,
             });
+        }
+        if !meta.file_type().is_file() {
+            bail!("refusing to back up non-regular path {}", target.display());
         }
         let parent = target
             .parent()
@@ -432,32 +562,49 @@ impl FileBackup {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(target)
             .with_context(|| format!("failed opening {} for backup", target.display()))?;
+        let preserved_mode = src
+            .metadata()
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or_else(|_| meta.permissions().mode() & 0o7777);
         let mut dst = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(mode)
+            .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&backup_path)
             .with_context(|| format!("failed creating backup {}", backup_path.display()))?;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let copy_res = (|| -> Result<()> {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n])?;
             }
-            dst.write_all(&buf[..n])?;
+            dst.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            drop(dst);
+            let _ = fs::remove_file(&backup_path);
+            return Err(e);
         }
-        dst.sync_all()?;
         Ok(Self {
             target: target.to_path_buf(),
             backup: Some(backup_path),
+            symlink_target: None,
             existed: true,
-            mode,
+            mode: preserved_mode,
         })
     }
 
     fn restore(&mut self) {
-        if let Some(bak) = self.backup.take() {
+        if let Some(ref link_dest) = self.symlink_target {
+            let _ = fs::remove_file(&self.target);
+            let _ = symlink(link_dest, &self.target);
+            fsync_parent_dir(&self.target);
+        } else if let Some(bak) = self.backup.take() {
             let _ = fs::set_permissions(&bak, fs::Permissions::from_mode(self.mode));
             let _ = fs::rename(&bak, &self.target);
             fsync_parent_dir(&self.target);
@@ -545,11 +692,18 @@ pub fn install_daemon(
     let mut unit_backup = FileBackup::capture(Path::new(SYSTEMD_UNIT_PATH), 0o644)?;
     let mut polkit_backup = FileBackup::capture(Path::new(POLKIT_RULE_PATH), 0o644)?;
 
-    let rollback = |bin_b: &mut FileBackup, unit_b: &mut FileBackup, pk_b: &mut FileBackup| {
+    let rollback = |bin_b: &mut FileBackup,
+                    unit_b: &mut FileBackup,
+                    pk_b: &mut FileBackup,
+                    enable_attempted: bool| {
+        let systemctl = resolve_systemctl_path();
+        for args in rollback_pre_restore_actions(enable_attempted) {
+            let _ = Command::new(systemctl).args(*args).output();
+        }
         unit_b.restore();
         pk_b.restore();
         bin_b.restore();
-        let _ = Command::new("systemctl").args(["daemon-reload"]).output();
+        let _ = Command::new(systemctl).args(["daemon-reload"]).output();
     };
 
     stop_running_daemon();
@@ -562,14 +716,14 @@ pub fn install_daemon(
 
         if target_canon.as_ref() != Some(&current_canon) {
             if let Err(e) = stage_binary_copy_secure(&current_canon, target_bin) {
-                rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup);
+                rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup, false);
                 return Err(e);
             }
         }
     }
 
     if !target_bin.exists() {
-        rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup);
+        rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup, false);
         bail!("target binary {} does not exist", target_bin.display());
     }
 
@@ -578,7 +732,7 @@ pub fn install_daemon(
         unit_content.as_bytes(),
         0o644,
     ) {
-        rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup);
+        rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup, false);
         return Err(e);
     }
 
@@ -603,11 +757,11 @@ pub fn install_daemon(
     }
 
     if let Err(e) = run_systemctl(&["daemon-reload"]) {
-        rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup);
+        rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup, false);
         return Err(e);
     }
     if let Err(e) = run_systemctl(&["enable", "--now", SYSTEMD_UNIT_NAME]) {
-        rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup);
+        rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup, true);
         return Err(e);
     }
 
@@ -623,7 +777,7 @@ pub fn install_daemon(
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup);
+    rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup, true);
     bail!(
         "systemd started {SYSTEMD_UNIT_NAME}, but daemon failed IPC Ping readiness check on {} within 5s (rolled back; check `journalctl -u {SYSTEMD_UNIT_NAME}`)",
         sock.display()
@@ -635,7 +789,7 @@ pub fn uninstall_daemon() -> Result<()> {
         bail!("`rusty-vpnclient uninstall-daemon` requires root privileges (use `sudo rusty-vpnclient uninstall-daemon`)");
     }
 
-    let _ = Command::new("systemctl")
+    let _ = Command::new(resolve_systemctl_path())
         .args(["disable", "--now", SYSTEMD_UNIT_NAME])
         .output();
     stop_running_daemon();
@@ -786,6 +940,27 @@ mod tests {
         .unwrap();
         assert!(custom_unit.contains("ProtectHome=read-only"));
         assert!(custom_unit.contains("ReadWritePaths=/var/run/custom-vpn\n"));
+
+        let user_runtime_unit = render_systemd_unit(
+            Path::new("/usr/local/bin/rusty-vpnclient"),
+            1000,
+            1000,
+            "/run/user/1000/rusty-vpnclient/control.sock",
+        )
+        .unwrap();
+        assert!(user_runtime_unit.contains("ProtectHome=read-only"));
+        assert!(user_runtime_unit.contains("ReadWritePaths=/run/user/1000/rusty-vpnclient\n"));
+
+        let user_home_sub_unit = render_systemd_unit(
+            Path::new("/usr/local/bin/rusty-vpnclient"),
+            1000,
+            1000,
+            "/home/alice/.local/run/rusty-vpnclient/control.sock",
+        )
+        .unwrap();
+        assert!(
+            user_home_sub_unit.contains("ReadWritePaths=/home/alice/.local/run/rusty-vpnclient\n")
+        );
     }
 
     #[test]
@@ -799,6 +974,9 @@ mod tests {
             "/usr/bin/bad'quote",
             "/usr/bin/bad\\slash",
             "/usr/bin/bad%spec",
+            "/usr/bin/$HOME/bin",
+            "/usr/bin/./bin",
+            "/.",
             "/usr/bin/../sbin/bin",
         ] {
             assert!(
@@ -822,13 +1000,28 @@ mod tests {
             "/run/bad'/control.sock",
             "/run/bad\\/control.sock",
             "/run/bad%/control.sock",
+            "/run/$X/control.sock",
+            "/run/./rusty-vpnclient/control.sock",
             "/run/../etc/control.sock",
             "/etc/control.sock",
             "/etc/sub/control.sock",
             "/usr/local/control.sock",
             "/var/control.sock",
+            "/var/log/control.sock",
+            "/var/log/vpn/control.sock",
+            "/var/lib/vpn/control.sock",
+            "/var/cache/vpn/control.sock",
+            "/var/spool/vpn/control.sock",
             "/run/control.sock",
+            "/run/systemd/vpn/control.sock",
+            "/run/dbus/vpn/control.sock",
+            "/var/run/systemd/vpn/control.sock",
+            "/var/run/dbus/vpn/control.sock",
+            "/opt/control.sock",
             "/home/control.sock",
+            "/home/alice/control.sock",
+            "/run/user/1000/control.sock",
+            "/var/run/user/1000/control.sock",
             "/tmp/control.sock",
         ] {
             assert!(
@@ -842,6 +1035,66 @@ mod tests {
                 "expected error for socket_path {bad_sock:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_file_backup_preserves_mode_and_dangling_symlink() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-vpnclient-backup-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Regular file: preserve custom mode (0o640) and contents on rollback.
+        let file = dir.join("unit.service");
+        fs::write(&file, b"original-unit").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut bak = FileBackup::capture(&file, 0o644).unwrap();
+        assert_eq!(bak.mode, 0o640);
+        fs::write(&file, b"replaced-unit").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        bak.restore();
+        assert_eq!(fs::read(&file).unwrap(), b"original-unit");
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+
+        // Dangling symlink: preserve symlink and target on rollback instead of deleting.
+        let dangling = dir.join("dangling.link");
+        let missing_target = Path::new("/nonexistent/rusty-vpnclient-target");
+        symlink(missing_target, &dangling).unwrap();
+        let mut sym_bak = FileBackup::capture(&dangling, 0o644).unwrap();
+        assert!(sym_bak.existed);
+        fs::remove_file(&dangling).unwrap();
+        fs::write(&dangling, b"overwritten").unwrap();
+        sym_bak.restore();
+        assert!(fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&dangling).unwrap(), missing_target);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_systemctl_path_and_rollback_actions() {
+        let p = resolve_systemctl_path();
+        assert!(p.is_absolute());
+        assert!(
+            p == Path::new("/usr/bin/systemctl") || p == Path::new("/bin/systemctl"),
+            "unexpected systemctl path: {}",
+            p.display()
+        );
+        assert!(rollback_pre_restore_actions(false).is_empty());
+        let expected: &[&[&str]] = &[
+            &["stop", SYSTEMD_UNIT_NAME],
+            &["disable", SYSTEMD_UNIT_NAME],
+        ];
+        assert_eq!(rollback_pre_restore_actions(true), expected);
     }
 
     #[test]

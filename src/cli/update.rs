@@ -3,7 +3,7 @@ use std::io::{IsTerminal, Write};
 use anyhow::{bail, Context, Result};
 
 use rusty_vpnclient::updater::{
-    apply_staged_update_with_options, apply_staged_with_privilege, check_for_updates,
+    apply_staged_update_with_options, apply_staged_with_privilege_options, check_for_updates,
     check_for_updates_with, default_target_user_ids, detect_install_method,
     stage_update_with_options, validate_tag_name, ApplyOptions, ArchTarget, ElevationMethod,
     InstallMethod, SemVer, StageOptions, UpdaterEndpoints, CURRENT_VERSION,
@@ -192,29 +192,10 @@ pub async fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
     };
     let (uid, gid) = default_target_user_ids();
 
-    if elevation != ElevationMethod::Direct
-        && args.allow_downgrade
-        && matches!(staged.install_method, InstallMethod::DebianPackage { .. })
-    {
-        bail!(
-            "privileged .deb downgrade requires running directly as root: re-run with `sudo rusty-vpnclient self-update --version {target_tag} --allow-downgrade`"
-        );
-    }
-
-    let report = if elevation == ElevationMethod::Direct {
-        apply_staged_update_with_options(
-            &staged.staged_path,
-            &staged.sha256,
-            &staged.install_method,
-            uid,
-            gid,
-            &ApplyOptions {
-                allow_downgrade: args.allow_downgrade,
-            },
-        )?
-    } else {
-        apply_staged_with_privilege(&staged, elevation, uid, gid)?
+    let apply_opts = ApplyOptions {
+        allow_downgrade: args.allow_downgrade,
     };
+    let report = apply_staged_with_privilege_options(&staged, elevation, uid, gid, &apply_opts)?;
     println!(
         "Updated rusty-vpnclient to v{} ({})! daemon restarted: {}, tray restarted: {}.",
         staged.version,

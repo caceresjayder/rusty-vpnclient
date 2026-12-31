@@ -105,6 +105,13 @@ impl NetGuard {
         self.effective_mtu
     }
 
+    fn record_effective_mtu(&mut self, mtu: u16) {
+        self.effective_mtu = mtu;
+        if let Some(ref mut rp) = self.last_routing_params {
+            rp.mtu = mtu;
+        }
+    }
+
     fn compute_effective_mtu(params: &NetSetupParams, configured_mtu: u16) -> u16 {
         let Some(gw_ip) = params.gateway_ip else {
             return configured_mtu;
@@ -375,10 +382,18 @@ impl NetGuard {
             dns_servers: effective_upstreams.clone(),
         };
 
-        let rp_apply = new_routing_params.clone();
-        tokio::task::spawn_blocking(move || setup_routing_with_gateway(&rp_apply, gateway_ip))
-            .await
-            .context("update_tunnel routing task panicked")??;
+        let prev_routing = self
+            .last_routing_params
+            .clone()
+            .map(|rp| (rp, self.params.gateway_ip));
+        apply_routing_with_rollback(
+            new_routing_params.clone(),
+            gateway_ip,
+            prev_routing,
+            setup_routing_with_gateway,
+            setup_routing_with_gateway,
+        )
+        .await?;
 
         let prev_dns_state = if let Some(ref dns_handle) = self.dns_handle {
             let prev_cfg = (*dns_handle.current_config().await).clone();
@@ -548,7 +563,7 @@ impl NetGuard {
                     self.params.iface, self.effective_mtu
                 );
             } else {
-                self.effective_mtu = candidate_mtu;
+                self.record_effective_mtu(candidate_mtu);
                 changed = true;
             }
         }
@@ -695,6 +710,34 @@ pub fn cleanup_stale_network(
     Ok(())
 }
 
+async fn apply_routing_with_rollback<FA, FR>(
+    new_rp: RoutingParams,
+    new_gw: Option<IpAddr>,
+    prev_routing: Option<(RoutingParams, Option<IpAddr>)>,
+    apply_fn: FA,
+    rollback_fn: FR,
+) -> Result<()>
+where
+    FA: FnOnce(&RoutingParams, Option<IpAddr>) -> Result<()> + Send + 'static,
+    FR: FnOnce(&RoutingParams, Option<IpAddr>) -> Result<()> + Send + 'static,
+{
+    let res = tokio::task::spawn_blocking(move || apply_fn(&new_rp, new_gw))
+        .await
+        .context("update_tunnel routing task panicked")?;
+    if let Err(e) = res {
+        if let Some((prev_rp, prev_gw)) = prev_routing {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(rb_err) = rollback_fn(&prev_rp, prev_gw) {
+                    warn!("failed rolling back routing after update_tunnel error: {rb_err:#}");
+                }
+            })
+            .await;
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn format_dns_list(ips: &[Ipv4Addr]) -> String {
     if ips.is_empty() {
         "none (fallback 1.1.1.1, 8.8.8.8)".to_string()
@@ -703,5 +746,136 @@ pub fn format_dns_list(ips: &[Ipv4Addr]) -> String {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    fn sample_routing_params(mtu: u16) -> RoutingParams {
+        RoutingParams {
+            iface: "rvpn0".into(),
+            local_ip: Ipv4Addr::new(10, 99, 0, 2),
+            peer_ip: Ipv4Addr::new(10, 99, 0, 1),
+            mtu,
+            table_id: 200,
+            fwmark: 0x5650,
+            rule_prio: 100,
+            split_tunnel: false,
+            split_routes: Vec::new(),
+            extra_routes: Vec::new(),
+            mapped_cidrs: Vec::new(),
+            dns_servers: vec![Ipv4Addr::new(10, 99, 0, 53)],
+        }
+    }
+
+    fn sample_setup_params() -> NetSetupParams {
+        NetSetupParams {
+            iface: "rvpn0".into(),
+            cgroup: "rusty-vpnclient".into(),
+            table_id: 200,
+            fwmark: 0x5650,
+            rule_prio: 100,
+            dns_capture: DnsCaptureMode::Resolv,
+            dns_fallback_on_nxdomain: false,
+            bypass_tailscale: false,
+            route_all_host: false,
+            split_tunnel: false,
+            extra_routes: Vec::new(),
+            mapped_cidrs: Vec::new(),
+            gateway_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))),
+            gateway_port: 443,
+            gateway_is_udp: false,
+            allow_ipv6: false,
+            fallback_cgroup: None,
+            fallback_uid: 1000,
+        }
+    }
+
+    #[test]
+    fn test_is_in_cgnat_boundaries() {
+        assert!(!is_in_cgnat(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(is_in_cgnat(Ipv4Addr::new(100, 64, 0, 0)));
+        assert!(is_in_cgnat(Ipv4Addr::new(100, 100, 100, 100)));
+        assert!(is_in_cgnat(Ipv4Addr::new(100, 127, 255, 255)));
+        assert!(!is_in_cgnat(Ipv4Addr::new(100, 128, 0, 0)));
+        assert!(!is_in_cgnat(Ipv4Addr::new(10, 0, 0, 1)));
+    }
+
+    #[tokio::test]
+    async fn test_record_effective_mtu_and_update_tunnel_routing_rollback() {
+        let mut guard = NetGuard {
+            params: sample_setup_params(),
+            dns_handle: None,
+            dns_port: 53531,
+            cgroup_ino: 1,
+            configured_mtu: 1420,
+            effective_mtu: 1420,
+            local_ip: Ipv4Addr::new(10, 99, 0, 2),
+            last_local_lans: Vec::new(),
+            last_captured_dns: Vec::new(),
+            last_tailscale_active: false,
+            last_routing_params: Some(sample_routing_params(1420)),
+            resolved_configured: false,
+            torn_down: true, // Prevent Drop from touching host network state.
+        };
+
+        guard.record_effective_mtu(1220);
+        assert_eq!(guard.effective_mtu(), 1220);
+        assert_eq!(guard.last_routing_params.as_ref().unwrap().mtu, 1220);
+
+        let rolled_back = Arc::new(Mutex::new(None));
+        let rb_cap = Arc::clone(&rolled_back);
+        let prev = guard
+            .last_routing_params
+            .clone()
+            .map(|rp| (rp, guard.params.gateway_ip));
+        let next_gw = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)));
+        let err = apply_routing_with_rollback(
+            sample_routing_params(1380),
+            next_gw,
+            prev,
+            |_, _| bail!("simulated rule add failure"),
+            move |rp, gw| {
+                *rb_cap.lock().unwrap() = Some((rp.mtu, gw));
+                Ok(())
+            },
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(
+            *rolled_back.lock().unwrap(),
+            Some((1220, guard.params.gateway_ip))
+        );
+
+        let rb_called = Arc::new(Mutex::new(false));
+        let rb_flag = Arc::clone(&rb_called);
+        let ok = apply_routing_with_rollback(
+            sample_routing_params(1380),
+            next_gw,
+            guard
+                .last_routing_params
+                .clone()
+                .map(|rp| (rp, guard.params.gateway_ip)),
+            |_, _| Ok(()),
+            move |_, _| {
+                *rb_flag.lock().unwrap() = true;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(ok.is_ok());
+        assert!(!*rb_called.lock().unwrap());
+    }
+
+    #[test]
+    fn test_cleanup_stale_network_rejects_invalid_inputs() {
+        assert!(cleanup_stale_network("../bad", "rusty-vpnclient", 200, 0x5650, 1000).is_err());
+        assert!(cleanup_stale_network("rvpn0", "../bad", 200, 0x5650, 1000).is_err());
+        assert!(cleanup_stale_network("rvpn0", "rusty-vpnclient", 0, 0x5650, 1000).is_err());
+        assert!(cleanup_stale_network("rvpn0", "rusty-vpnclient", 200, 0, 1000).is_err());
     }
 }

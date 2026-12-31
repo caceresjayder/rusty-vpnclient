@@ -394,14 +394,20 @@ fn copy_fd_and_atomic_replace_binary(src: &mut File, dest: &Path) -> Result<()> 
 }
 
 fn backup_existing_binary(binary_path: &Path) -> Result<Option<PathBuf>> {
-    let Ok((mut src, _)) = open_staged_regular_file(binary_path, MAX_DOWNLOAD_BYTES as u64) else {
-        if binary_path.exists() || binary_path.symlink_metadata().is_ok() {
-            bail!(
-                "existing target binary {} is not a regular file",
-                binary_path.display()
-            );
+    let mut src = match open_staged_regular_file(binary_path, MAX_DOWNLOAD_BYTES as u64) {
+        Ok((file, _)) => file,
+        Err(e) => {
+            if matches!(binary_path.symlink_metadata(), Err(ref meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(e).with_context(|| {
+                format!(
+                    "failed opening existing target binary {} for backup",
+                    binary_path.display()
+                )
+            });
         }
-        return Ok(None);
     };
 
     let (backup_path, mut backup_file) = create_unique_sibling_file(binary_path, "bak", 0o755)?;
@@ -415,7 +421,6 @@ fn backup_existing_binary(binary_path: &Path) -> Result<Option<PathBuf>> {
             backup_file.write_all(&buf[..n])?;
         }
         backup_file.sync_all()?;
-        backup_file.set_permissions(fs::Permissions::from_mode(0o755))?;
         Ok(())
     })();
     drop(backup_file);
@@ -538,21 +543,104 @@ fn wait_for_daemon_socket(socket_path: &Path) -> bool {
     false
 }
 
-fn restart_daemon_best_effort() -> bool {
+fn parse_systemd_socket_path(unit_text: &str) -> Option<PathBuf> {
+    for raw_line in unit_text.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("ExecStart=") {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            for (idx, tok) in tokens.iter().enumerate() {
+                if let Some(val) = tok.strip_prefix("--socket=") {
+                    let clean = val.trim_matches('"');
+                    if !clean.is_empty() {
+                        return Some(PathBuf::from(clean));
+                    }
+                } else if *tok == "--socket" {
+                    if let Some(next) = tokens.get(idx + 1) {
+                        let clean = next.trim_matches('"');
+                        if !clean.is_empty() {
+                            return Some(PathBuf::from(clean));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn configured_daemon_socket_path() -> PathBuf {
+    fs::read_to_string(SYSTEMD_UNIT_PATH)
+        .ok()
+        .and_then(|txt| parse_systemd_socket_path(&txt))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH))
+}
+
+fn restart_daemon_best_effort(socket_path: &Path) -> bool {
     if !Path::new(SYSTEMD_UNIT_PATH).exists() {
         return false;
     }
-    let _ = Command::new(SYSTEMCTL_BIN).arg("daemon-reload").output();
+    let reload_ok = Command::new(SYSTEMCTL_BIN)
+        .arg("daemon-reload")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !reload_ok {
+        return false;
+    }
     if let Ok(o) = Command::new(SYSTEMCTL_BIN)
         .args(["restart", SYSTEMD_UNIT_NAME])
         .output()
     {
         if o.status.success() {
-            let _ = wait_for_daemon_socket(Path::new(DEFAULT_SOCKET_PATH));
-            return true;
+            return wait_for_daemon_socket(socket_path);
         }
     }
     false
+}
+
+fn rollback_binary(backup_path: Option<&Path>, binary_path: &Path) -> Result<()> {
+    let Some(bp) = backup_path else {
+        return Ok(());
+    };
+    fs::rename(bp, binary_path).with_context(|| {
+        format!(
+            "failed rolling back {} from backup {}",
+            binary_path.display(),
+            bp.display()
+        )
+    })?;
+    if let Some(parent) = binary_path.parent() {
+        fsync_dir(parent);
+    }
+    Ok(())
+}
+
+fn build_deb_install_command(apt_available: bool, deb_path: &Path, allow_downgrade: bool) -> Command {
+    let mut cmd = if apt_available {
+        let mut c = Command::new(APT_GET_BIN);
+        c.env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("DEBIAN_FRONTEND", "noninteractive")
+            .env(UPDATED_BY_UPDATER_ENV, "1")
+            .env("LC_ALL", "C.UTF-8")
+            .args(["install", "-y"]);
+        if allow_downgrade {
+            c.arg("--allow-downgrades");
+        }
+        c.arg("--").arg(deb_path);
+        c
+    } else {
+        let mut c = Command::new(DPKG_BIN);
+        c.env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env(UPDATED_BY_UPDATER_ENV, "1")
+            .env("LC_ALL", "C.UTF-8")
+            .arg("-i")
+            .arg(deb_path);
+        c
+    };
+    cmd.stdin(Stdio::null());
+    cmd
 }
 
 fn restart_tray_best_effort(binary_path: &Path, target_uid: u32, target_gid: u32) -> bool {
@@ -632,7 +720,10 @@ pub fn apply_staged_update_with_options(
                 stop_user_tray_session(target_uid, target_gid, &home);
                 stop_user_ui_sessions(target_uid);
             }
-            copy_fd_and_atomic_replace_binary(&mut staged_fd, binary_path)?;
+            if let Err(e) = copy_fd_and_atomic_replace_binary(&mut staged_fd, binary_path) {
+                let _ = restart_tray_best_effort(binary_path, target_uid, target_gid);
+                return Err(e);
+            }
             let restarted_tray = user_home_for_uid(target_uid)
                 .map(|home| {
                     refresh_user_launchers_if_present(binary_path, target_uid, target_gid, &home)
@@ -696,12 +787,13 @@ pub fn apply_staged_update_with_options(
                 stop_running_daemon();
             }
 
+            let daemon_socket = configured_daemon_socket_path();
             if let Err(e) = copy_fd_and_atomic_replace_binary(&mut copy_file, binary_path) {
                 if let Some(ref bp) = backup_path {
                     let _ = fs::remove_file(bp);
                 }
                 if *daemon_installed {
-                    let _ = restart_daemon_best_effort();
+                    let _ = restart_daemon_best_effort(&daemon_socket);
                 }
                 let _ = restart_tray_best_effort(binary_path, target_uid, target_gid);
                 return Err(e);
@@ -738,33 +830,29 @@ pub fn apply_staged_update_with_options(
                     }
                     Ok(o) => {
                         let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                        if let Some(ref bp) = backup_path {
-                            let _ = fs::rename(bp, binary_path);
-                            if let Some(parent) = binary_path.parent() {
-                                fsync_dir(parent);
-                            }
-                        }
-                        let daemon_restored = restart_daemon_best_effort();
+                        let rollback_msg = match rollback_binary(backup_path.as_deref(), binary_path) {
+                            Ok(()) => "rolled back previous binary".to_string(),
+                            Err(rb_err) => format!("FAILED to roll back previous binary ({rb_err:#})"),
+                        };
+                        let daemon_restored = restart_daemon_best_effort(&daemon_socket);
                         let tray_restored =
                             restart_tray_best_effort(binary_path, target_uid, target_gid);
                         bail!(
-                            "new binary install failed ({}); rolled back previous binary (daemon restored: {daemon_restored}, tray restored: {tray_restored}): {stderr}",
+                            "new binary install failed ({}); {rollback_msg} (daemon restored: {daemon_restored}, tray restored: {tray_restored}): {stderr}",
                             o.status
                         );
                     }
                     Err(e) => {
-                        if let Some(ref bp) = backup_path {
-                            let _ = fs::rename(bp, binary_path);
-                            if let Some(parent) = binary_path.parent() {
-                                fsync_dir(parent);
-                            }
-                        }
-                        let daemon_restored = restart_daemon_best_effort();
+                        let rollback_msg = match rollback_binary(backup_path.as_deref(), binary_path) {
+                            Ok(()) => "rolled back previous binary".to_string(),
+                            Err(rb_err) => format!("FAILED to roll back previous binary ({rb_err:#})"),
+                        };
+                        let daemon_restored = restart_daemon_best_effort(&daemon_socket);
                         let tray_restored =
                             restart_tray_best_effort(binary_path, target_uid, target_gid);
                         Err(e).with_context(|| {
                             format!(
-                                "rolled back previous binary after execution failure (daemon restored: {daemon_restored}, tray restored: {tray_restored})"
+                                "{rollback_msg} after execution failure (daemon restored: {daemon_restored}, tray restored: {tray_restored})"
                             )
                         })
                     }
@@ -854,8 +942,11 @@ pub fn apply_staged_update_with_options(
             }
             stop_running_daemon();
 
+            let daemon_socket = configured_daemon_socket_path();
             let apt_available = Path::new(APT_GET_BIN).is_file()
                 && Command::new(APT_GET_BIN)
+                    .env_clear()
+                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
                     .arg("--version")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -864,27 +955,24 @@ pub fn apply_staged_update_with_options(
                     .map(|s| s.success())
                     .unwrap_or(false);
 
-            let install_res = if apt_available {
-                Command::new(APT_GET_BIN)
-                    .env("DEBIAN_FRONTEND", "noninteractive")
-                    .env(UPDATED_BY_UPDATER_ENV, "1")
-                    .args(["install", "-y", "--"])
-                    .arg(&root_deb_copy)
-                    .output()
-                    .context("failed executing `/usr/bin/apt-get install` for .deb update")
-            } else {
-                Command::new(DPKG_BIN)
-                    .env(UPDATED_BY_UPDATER_ENV, "1")
-                    .arg("-i")
-                    .arg(&root_deb_copy)
-                    .output()
-                    .context("failed executing `/usr/bin/dpkg -i` for .deb update")
-            };
+            let install_res = build_deb_install_command(
+                apt_available,
+                &root_deb_copy,
+                options.allow_downgrade,
+            )
+            .output()
+            .with_context(|| {
+                if apt_available {
+                    "failed executing `/usr/bin/apt-get install` for .deb update"
+                } else {
+                    "failed executing `/usr/bin/dpkg -i` for .deb update"
+                }
+            });
 
             let install_out = match install_res {
                 Ok(out) => out,
                 Err(e) => {
-                    let _ = restart_daemon_best_effort();
+                    let _ = restart_daemon_best_effort(&daemon_socket);
                     let _ = restart_tray_best_effort(binary_path, target_uid, target_gid);
                     return Err(e);
                 }
@@ -893,7 +981,7 @@ pub fn apply_staged_update_with_options(
             if !install_out.status.success() {
                 let stderr = String::from_utf8_lossy(&install_out.stderr);
                 let stdout = String::from_utf8_lossy(&install_out.stdout);
-                let daemon_restored = restart_daemon_best_effort();
+                let daemon_restored = restart_daemon_best_effort(&daemon_socket);
                 let tray_restored =
                     restart_tray_best_effort(binary_path, target_uid, target_gid);
                 bail!(
@@ -904,7 +992,7 @@ pub fn apply_staged_update_with_options(
                 );
             }
 
-            let restarted_daemon = restart_daemon_best_effort();
+            let restarted_daemon = restart_daemon_best_effort(&daemon_socket);
             let restarted_tray = restart_tray_best_effort(binary_path, target_uid, target_gid);
 
             Ok(ApplyReport {
@@ -943,14 +1031,31 @@ pub fn apply_staged_with_privilege(
     target_uid: u32,
     target_gid: u32,
 ) -> Result<ApplyReport> {
+    apply_staged_with_privilege_options(
+        staged,
+        elevation,
+        target_uid,
+        target_gid,
+        &ApplyOptions::default(),
+    )
+}
+
+pub fn apply_staged_with_privilege_options(
+    staged: &StagedUpdate,
+    elevation: ElevationMethod,
+    target_uid: u32,
+    target_gid: u32,
+    options: &ApplyOptions,
+) -> Result<ApplyReport> {
     let euid = unsafe { libc::geteuid() };
     if !staged.install_method.needs_root() || euid == 0 || elevation == ElevationMethod::Direct {
-        return apply_staged_update(
+        return apply_staged_update_with_options(
             &staged.staged_path,
             &staged.sha256,
             &staged.install_method,
             target_uid,
             target_gid,
+            options,
         );
     }
 
@@ -961,10 +1066,11 @@ pub fn apply_staged_with_privilege(
     let target_bin = staged.install_method.binary_path().to_string_lossy();
     let uid_str = target_uid.to_string();
 
-    let helper_args = [
+    let staged_path_str = staged.staged_path.to_string_lossy();
+    let mut helper_args = vec![
         "self-update",
         "--apply-staged",
-        &staged.staged_path.to_string_lossy(),
+        staged_path_str.as_ref(),
         "--expected-sha256",
         &staged.sha256,
         "--install-method",
@@ -974,6 +1080,9 @@ pub fn apply_staged_with_privilege(
         "--user",
         &uid_str,
     ];
+    if options.allow_downgrade {
+        helper_args.push("--allow-downgrade");
+    }
 
     match elevation {
         ElevationMethod::Sudo => {
@@ -1033,4 +1142,72 @@ pub fn apply_staged_with_privilege(
 pub fn default_target_user_ids() -> (u32, u32) {
     let (uid, gid, _) = invoking_user_identity();
     (uid, gid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_deb_install_command_env_and_allow_downgrades() {
+        let deb = Path::new("/tmp/rusty-vpnclient.deb");
+        let cmd_no = build_deb_install_command(true, deb, false);
+        let args_no: Vec<_> = cmd_no.get_args().collect();
+        assert!(!args_no.iter().any(|a| *a == "--allow-downgrades"));
+        let envs_no: std::collections::HashMap<_, _> = cmd_no.get_envs().collect();
+        assert_eq!(
+            envs_no.get(std::ffi::OsStr::new("PATH")).copied().flatten(),
+            Some(std::ffi::OsStr::new("/usr/sbin:/usr/bin:/sbin:/bin"))
+        );
+        assert!(!envs_no.contains_key(std::ffi::OsStr::new("APT_CONFIG")));
+
+        let cmd_yes = build_deb_install_command(true, deb, true);
+        let args_yes: Vec<_> = cmd_yes.get_args().collect();
+        assert!(args_yes.iter().any(|a| *a == "--allow-downgrades"));
+    }
+
+    #[test]
+    fn test_parse_systemd_socket_path() {
+        let u1 = "ExecStart=/usr/bin/rusty-vpnclient daemon --socket /run/custom/a.sock\n";
+        assert_eq!(
+            parse_systemd_socket_path(u1),
+            Some(PathBuf::from("/run/custom/a.sock"))
+        );
+        let u2 = "ExecStart=/usr/bin/rusty-vpnclient daemon --socket=/run/custom/b.sock\n";
+        assert_eq!(
+            parse_systemd_socket_path(u2),
+            Some(PathBuf::from("/run/custom/b.sock"))
+        );
+        assert_eq!(parse_systemd_socket_path("ExecStart=/usr/bin/x\n"), None);
+    }
+
+    #[test]
+    fn test_backup_existing_binary_reports_real_errors() {
+        let td = TempDirGuard::create_private("rusty-vpnclient-bak-test").unwrap();
+        let missing = td.path.join("does-not-exist");
+        assert_eq!(backup_existing_binary(&missing).unwrap(), None);
+
+        let target = td.path.join("real");
+        let link = td.path.join("link");
+        fs::write(&target, b"\x7fELF").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = backup_existing_binary(&link).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("is not a regular file") && msg.contains("failed opening existing target binary"),
+            "unexpected error: {msg}"
+        );
+
+        let ok = backup_existing_binary(&target).unwrap().unwrap();
+        assert_eq!(fs::read(&ok).unwrap(), b"\x7fELF");
+    }
+
+    #[test]
+    fn test_rollback_binary_error_reporting() {
+        let td = TempDirGuard::create_private("rusty-vpnclient-rb-test").unwrap();
+        let missing_bak = td.path.join("missing.bak");
+        let dest = td.path.join("bin");
+        let err = rollback_binary(Some(&missing_bak), &dest).unwrap_err();
+        assert!(format!("{err:#}").contains("failed rolling back"));
+    }
 }

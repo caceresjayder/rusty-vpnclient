@@ -170,12 +170,31 @@ pub fn remove_socket_if_socket(socket_path: &Path) -> Result<()> {
     unlink_socket_at(&dir_fd, &c_name, socket_path)
 }
 
+fn chown_pinned_fd(fd: &OwnedFd, uid: u32, gid: u32) -> io::Result<()> {
+    // `fchown()` always returns EBADF on O_PATH fds on Linux; `fchownat(..., AT_EMPTY_PATH)`
+    // operates on the pinned inode without re-resolving a path.
+    let rc = unsafe {
+        libc::fchownat(
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            uid,
+            gid,
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Binds the control socket securely:
 /// - Validates `socket_path` via `crate::config::validate_socket_path`
 /// - Never widens permissions of an existing parent directory
 /// - Refuses symlinked parent directories and non-socket existing targets
-/// - Creates the socket atomically with mode `0600` (via `umask(0o177)`)
-/// - Uses `fstatat`/`fchownat` with `AT_SYMLINK_NOFOLLOW` on the opened parent dirfd
+/// - Creates the socket atomically with mode `0600` (via `umask(0o077)` + pinned `chmod`)
+/// - Pins the socket inode via `O_PATH|O_NOFOLLOW` and uses `fchownat(..., AT_EMPTY_PATH)`
 pub fn bind_control_socket(
     socket_path: &Path,
     allowed_uid: u32,
@@ -310,29 +329,12 @@ pub fn bind_control_socket(
     }
 
     if euid == 0 && allowed_uid != 0 {
-        let rc = unsafe {
-            libc::fchown(sock_fd_guard.as_raw_fd(), allowed_uid, allowed_gid)
-        };
-        let rc = if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
-            unsafe {
-                libc::fchownat(
-                    dir_fd.as_raw_fd(),
-                    c_name.as_ptr(),
-                    allowed_uid,
-                    allowed_gid,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            }
-        } else {
-            rc
-        };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
+        if let Err(err) = chown_pinned_fd(&sock_fd_guard, allowed_uid, allowed_gid) {
             drop(listener);
             let _ = unlink_socket_at(&dir_fd, &c_name, socket_path);
             return Err(err).with_context(|| {
                 format!(
-                    "fchownat({}, {}, {}) failed",
+                    "fchownat({}, AT_EMPTY_PATH, {}, {}) failed",
                     socket_path.display(),
                     allowed_uid,
                     allowed_gid
@@ -468,4 +470,58 @@ pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<Ip
             dur.as_secs()
         )
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn test_chown_pinned_fd_uses_empty_path_on_o_path_socket() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-vpnclient-fchownat-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("control.sock");
+        let my_uid = unsafe { libc::getuid() };
+        let my_gid = unsafe { libc::getgid() };
+        let listener = bind_control_socket(&sock_path, my_uid, my_gid).unwrap();
+
+        let dir_fd = open_parent_dir_nofollow(&dir).unwrap();
+        let c_name = CString::new("control.sock").unwrap();
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw_fd >= 0);
+        let op_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(op_fd.as_raw_fd(), &mut st) }, 0);
+        assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFSOCK);
+
+        // `fchown` on O_PATH returns EBADF on Linux; AT_EMPTY_PATH must succeed on the same fd.
+        assert_eq!(
+            unsafe { libc::fchown(op_fd.as_raw_fd(), st.st_uid, st.st_gid) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        chown_pinned_fd(&op_fd, st.st_uid, st.st_gid).unwrap();
+
+        drop(op_fd);
+        drop(listener);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

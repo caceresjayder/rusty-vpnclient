@@ -50,15 +50,52 @@ pub(crate) struct ActiveSession {
     pub(crate) pending_otp: Option<oneshot::Sender<Option<SecretString>>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ManagedTuple {
+    pub(crate) iface: String,
+    pub(crate) cgroup: String,
+    pub(crate) table: u32,
+    pub(crate) fwmark: u32,
+}
+
+pub(crate) struct StoppingSession {
+    handle: JoinHandle<()>,
+    deadline: Instant,
+    aborted: bool,
+}
+
+struct PendingStopGuard<'a> {
+    mgr: &'a ServiceManager,
+    active_wait: Option<StoppingSession>,
+    queued: Vec<StoppingSession>,
+}
+
+impl Drop for PendingStopGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .mgr
+            .stopping_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = self.active_wait.take() {
+            if !entry.handle.is_finished() {
+                guard.push(entry);
+            }
+        }
+        for entry in self.queued.drain(..) {
+            if !entry.handle.is_finished() {
+                guard.push(entry);
+            }
+        }
+    }
+}
+
 pub(crate) struct ManagerState {
     pub(crate) next_session_id: u64,
     pub(crate) active_session: Option<ActiveSession>,
     pub(crate) phase: ConnectionPhase,
     pub(crate) reconnect_count: u32,
-    pub(crate) managed_ifaces: HashSet<String>,
-    pub(crate) managed_tables: HashSet<u32>,
-    pub(crate) managed_cgroups: HashSet<String>,
-    pub(crate) managed_fwmarks: HashSet<u32>,
+    pub(crate) managed_tuples: HashSet<ManagedTuple>,
     pub(crate) tracked_procs: TrackedProcStore,
 }
 
@@ -73,23 +110,19 @@ impl ManagerState {
 
 impl Default for ManagerState {
     fn default() -> Self {
-        let mut managed_ifaces = HashSet::new();
-        managed_ifaces.insert(DEFAULT_IFACE.to_string());
-        let mut managed_tables = HashSet::new();
-        managed_tables.insert(DEFAULT_TABLE);
-        let mut managed_cgroups = HashSet::new();
-        managed_cgroups.insert(DEFAULT_CGROUP.to_string());
-        let mut managed_fwmarks = HashSet::new();
-        managed_fwmarks.insert(DEFAULT_FWMARK);
+        let mut managed_tuples = HashSet::new();
+        managed_tuples.insert(ManagedTuple {
+            iface: DEFAULT_IFACE.to_string(),
+            cgroup: DEFAULT_CGROUP.to_string(),
+            table: DEFAULT_TABLE,
+            fwmark: DEFAULT_FWMARK,
+        });
         Self {
             next_session_id: 1,
             active_session: None,
             phase: ConnectionPhase::Idle,
             reconnect_count: 0,
-            managed_ifaces,
-            managed_tables,
-            managed_cgroups,
-            managed_fwmarks,
+            managed_tuples,
             tracked_procs: TrackedProcStore::default(),
         }
     }
@@ -110,6 +143,7 @@ pub struct ServiceManager {
     pub(crate) tracked_procs_path: Option<PathBuf>,
     pub(crate) lifecycle_lock: Mutex<()>,
     pub(crate) state: Mutex<ManagerState>,
+    pub(crate) stopping_sessions: std::sync::Mutex<Vec<StoppingSession>>,
     logs: Mutex<VecDeque<String>>,
     pub(crate) daemon_shutdown_tx: watch::Sender<bool>,
     pub(crate) shutting_down: AtomicBool,
@@ -130,6 +164,7 @@ impl ServiceManager {
             tracked_procs_path: None,
             lifecycle_lock: Mutex::new(()),
             state: Mutex::new(ManagerState::default()),
+            stopping_sessions: std::sync::Mutex::new(Vec::new()),
             logs: Mutex::new(VecDeque::with_capacity(200)),
             daemon_shutdown_tx,
             shutting_down: AtomicBool::new(false),
@@ -179,13 +214,30 @@ impl ServiceManager {
             .map(|s| (s.cgroup.clone(), s.cgroup_ino))
     }
 
-    pub(crate) async fn register_managed_if_current(
+    pub(crate) async fn is_session_current(&self, session_id: u64) -> bool {
+        self.state
+            .lock()
+            .await
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.session_id == session_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_stopping_sessions(&self) -> bool {
+        let mut guard = self
+            .stopping_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|s| !s.handle.is_finished());
+        !guard.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn register_managed_tuple_if_current(
         &self,
         session_id: u64,
-        cgroup: &str,
-        iface: &str,
-        table: u32,
-        fwmark: u32,
+        tuple: ManagedTuple,
     ) -> bool {
         let mut guard = self.state.lock().await;
         let is_current = guard
@@ -195,10 +247,7 @@ impl ServiceManager {
         if !is_current {
             return false;
         }
-        guard.managed_cgroups.insert(cgroup.to_string());
-        guard.managed_ifaces.insert(iface.to_string());
-        guard.managed_tables.insert(table);
-        guard.managed_fwmarks.insert(fwmark);
+        guard.managed_tuples.insert(tuple);
         true
     }
 
@@ -256,6 +305,49 @@ impl ServiceManager {
         guard.phase = phase;
     }
 
+    pub(crate) async fn drain_stopping_sessions(&self) {
+        let mut pending = PendingStopGuard {
+            mgr: self,
+            active_wait: None,
+            queued: Vec::new(),
+        };
+        {
+            let mut sguard = self
+                .stopping_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.queued.append(&mut *sguard);
+        }
+        while let Some(entry) = pending.queued.pop() {
+            if entry.handle.is_finished() {
+                continue;
+            }
+            pending.active_wait = Some(entry);
+            let Some(entry) = pending.active_wait.as_mut() else {
+                continue;
+            };
+            if !entry.aborted {
+                let rem = entry.deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() || tokio::time::timeout(rem, &mut entry.handle).await.is_err() {
+                    warn!("Active VPN session did not exit within 6s; aborting task cleanly");
+                    entry.handle.abort();
+                    entry.aborted = true;
+                    entry.deadline = Instant::now() + Duration::from_secs(5);
+                } else {
+                    pending.active_wait = None;
+                    continue;
+                }
+            }
+            if entry.aborted {
+                let rem = entry.deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() || tokio::time::timeout(rem, &mut entry.handle).await.is_err() {
+                    warn!("Aborted VPN session task did not finish within 5s; continuing teardown");
+                }
+            }
+            pending.active_wait = None;
+        }
+    }
+
     pub(crate) async fn stop_active_session(&self) {
         let active_cgroup = {
             let guard = self.state.lock().await;
@@ -278,22 +370,21 @@ impl ServiceManager {
                 let _ = tx.send(None);
             }
             let _ = active.disconnect_tx.send(true);
-            if let Some(mut handle) = active.session_task.take() {
-                if tokio::time::timeout(Duration::from_secs(6), &mut handle)
-                    .await
-                    .is_err()
-                {
-                    warn!("Active VPN session did not exit within 6s; aborting task cleanly");
-                    handle.abort();
-                    if tokio::time::timeout(Duration::from_secs(5), &mut handle)
-                        .await
-                        .is_err()
-                    {
-                        warn!("Aborted VPN session task did not finish within 5s; continuing teardown");
-                    }
-                }
+            if let Some(handle) = active.session_task.take() {
+                // Store the handle in `stopping_sessions` synchronously before any `.await` so
+                // aborting the caller (e.g. IPC client drain timeout) never orphans NetGuard teardown.
+                let mut sguard = self
+                    .stopping_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                sguard.push(StoppingSession {
+                    handle,
+                    deadline: Instant::now() + Duration::from_secs(6),
+                    aborted: false,
+                });
             }
         }
+        self.drain_stopping_sessions().await;
     }
 
     pub(crate) async fn status_info(&self) -> std::result::Result<StatusInfo, ConnectionPhase> {
@@ -517,17 +608,19 @@ pub async fn run_service_ipc_loop(
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let allowed_uid = mgr.allowed_uid;
+    let mgr_for_loop = Arc::clone(&mgr);
     run_unix_ipc_loop(
         listener,
         allowed_uid,
         shutdown_rx,
         "service",
         move |req, cred| {
-            let mgr_c = Arc::clone(&mgr);
+            let mgr_c = Arc::clone(&mgr_for_loop);
             async move { dispatch_service_request(req, cred, &mgr_c).await }
         },
     )
     .await;
+    mgr.drain_stopping_sessions().await;
 }
 
 #[cfg(test)]
@@ -680,6 +773,7 @@ mod tests {
                     &mgr_c,
                     1,
                     "p".into(),
+                    "gw:443".into(),
                     "OTP:".into(),
                     String::new(),
                     &mut disc,
@@ -770,5 +864,275 @@ mod tests {
         assert_eq!(reloaded.by_cgroup.get(&cgroup_name).map(Vec::len), Some(1));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_otp_submission_resets_phase_to_connecting() {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let my_uid = unsafe { libc::getuid() };
+        let my_gid = unsafe { libc::getgid() };
+        let mgr = Arc::new(ServiceManager::new(my_uid, my_gid, shutdown_tx, false));
+        let (disc_tx, disc_rx) = watch::channel(false);
+        let notify = Arc::new(Notify::new());
+        {
+            let mut guard = mgr.state.lock().await;
+            guard.active_session = Some(ActiveSession {
+                session_id: 7,
+                reconnect_at: None,
+                cgroup: DEFAULT_CGROUP.to_string(),
+                cgroup_ino: None,
+                auto_reconnect: false,
+                metrics: Arc::new(DaemonMetrics::default()),
+                session_task: None,
+                disconnect_tx: disc_tx,
+                reconnect_now: notify,
+                pending_otp: None,
+            });
+            guard.phase = ConnectionPhase::Connecting {
+                profile_name: "corp".into(),
+                gateway: "gw.test:443".into(),
+            };
+        }
+
+        let wait_task = {
+            let mgr_c = Arc::clone(&mgr);
+            let mut disc = disc_rx;
+            tokio::spawn(async move {
+                session::wait_for_otp_with_timeout(
+                    &mgr_c,
+                    7,
+                    "corp".into(),
+                    "gw.test:443".into(),
+                    "Token:".into(),
+                    String::new(),
+                    &mut disc,
+                    Duration::from_secs(5),
+                )
+                .await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(
+            mgr.state.lock().await.phase,
+            ConnectionPhase::OtpRequired { .. }
+        ));
+
+        let cred = crate::ipc::PeerCred {
+            pid: std::process::id(),
+            uid: my_uid,
+            gid: my_gid,
+        };
+        let resp = dispatch_service_request(
+            IpcRequest::SubmitOtp {
+                code: "654321".into(),
+            },
+            cred,
+            &mgr,
+        )
+        .await;
+        assert!(matches!(resp, IpcResponse::Ok));
+        let code = wait_task.await.unwrap().unwrap();
+        assert_eq!(code.expose_secret(), "654321");
+        assert_eq!(
+            mgr.state.lock().await.phase,
+            ConnectionPhase::Connecting {
+                profile_name: "corp".into(),
+                gateway: "gw.test:443".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_should_retry_without_cookie_suppresses_429_and_lockout() {
+        for blocked in [
+            "FortiGate login returned HTTP 429",
+            "FortiGate 2FA authentication blocked / too many attempts (HTTP 429)",
+            "too many failed login attempts",
+            "rate limit exceeded",
+            "account locked by administrator",
+            "user temporarily blocked",
+            "login lockout active",
+            "authentication blocked",
+        ] {
+            assert!(
+                !session::should_retry_without_cookie(true, true, false, blocked),
+                "expected cookie-expiry retry suppressed for: {blocked}"
+            );
+        }
+        assert!(session::should_retry_without_cookie(
+            true,
+            true,
+            false,
+            "FortiGate login authentication rejected (HTTP 401)"
+        ));
+        assert!(session::should_retry_without_cookie(
+            true,
+            true,
+            false,
+            "F5 login failed: server did not issue MRHSession cookie"
+        ));
+        assert!(!session::should_retry_without_cookie(
+            true,
+            true,
+            true,
+            "FortiGate login authentication rejected (HTTP 401)"
+        ));
+        assert!(!session::should_retry_without_cookie(
+            false,
+            true,
+            false,
+            "FortiGate login authentication rejected (HTTP 401)"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_stop_active_session_preserves_stopping_handle_across_abort() {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let my_uid = unsafe { libc::getuid() };
+        let my_gid = unsafe { libc::getgid() };
+        let mgr = Arc::new(ServiceManager::new(my_uid, my_gid, shutdown_tx, false));
+
+        let release = Arc::new(Notify::new());
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let (disc_tx, _disc_rx) = watch::channel(false);
+        let session_task = {
+            let release_c = Arc::clone(&release);
+            let cleaned_c = Arc::clone(&cleaned_up);
+            tokio::spawn(async move {
+                release_c.notified().await;
+                cleaned_c.store(true, Ordering::Release);
+            })
+        };
+        {
+            let mut guard = mgr.state.lock().await;
+            guard.active_session = Some(ActiveSession {
+                session_id: 99,
+                reconnect_at: None,
+                cgroup: DEFAULT_CGROUP.to_string(),
+                cgroup_ino: None,
+                auto_reconnect: false,
+                metrics: Arc::new(DaemonMetrics::default()),
+                session_task: Some(session_task),
+                disconnect_tx: disc_tx,
+                reconnect_now: Arc::new(Notify::new()),
+                pending_otp: None,
+            });
+        }
+
+        let stop_caller = {
+            let mgr_c = Arc::clone(&mgr);
+            tokio::spawn(async move {
+                mgr_c.stop_active_session().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Simulate IPC shutdown aborting the client task waiting inside stop_active_session().
+        stop_caller.abort();
+        let _ = stop_caller.await;
+
+        assert!(mgr.has_stopping_sessions());
+        assert!(!cleaned_up.load(Ordering::Acquire));
+
+        release.notify_one();
+        mgr.stop_active_session().await;
+        assert!(cleaned_up.load(Ordering::Acquire));
+        assert!(!mgr.has_stopping_sessions());
+    }
+
+    #[tokio::test]
+    async fn test_managed_tuples_block_cross_session_cartesian_cleanup() {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let my_uid = unsafe { libc::getuid() };
+        let my_gid = unsafe { libc::getgid() };
+        if my_uid == 0 {
+            return;
+        }
+        let mgr = Arc::new(ServiceManager::new(my_uid, my_gid, shutdown_tx, false));
+        let (disc_tx, _disc_rx) = watch::channel(false);
+        {
+            let mut guard = mgr.state.lock().await;
+            guard.active_session = Some(ActiveSession {
+                session_id: 1,
+                reconnect_at: None,
+                cgroup: "cg-a".to_string(),
+                cgroup_ino: None,
+                auto_reconnect: false,
+                metrics: Arc::new(DaemonMetrics::default()),
+                session_task: None,
+                disconnect_tx: disc_tx,
+                reconnect_now: Arc::new(Notify::new()),
+                pending_otp: None,
+            });
+        }
+        assert!(!mgr
+            .register_managed_tuple_if_current(
+                999,
+                ManagedTuple {
+                    iface: "rvpn1".into(),
+                    cgroup: "cg-a".into(),
+                    table: 221,
+                    fwmark: 0x1111,
+                }
+            )
+            .await);
+        assert!(mgr
+            .register_managed_tuple_if_current(
+                1,
+                ManagedTuple {
+                    iface: "rvpn1".into(),
+                    cgroup: "cg-a".into(),
+                    table: 221,
+                    fwmark: 0x1111,
+                }
+            )
+            .await);
+        assert!(mgr
+            .register_managed_tuple_if_current(
+                1,
+                ManagedTuple {
+                    iface: "rvpn2".into(),
+                    cgroup: "cg-b".into(),
+                    table: 222,
+                    fwmark: 0x2222,
+                }
+            )
+            .await);
+
+        let cred = crate::ipc::PeerCred {
+            pid: std::process::id(),
+            uid: my_uid,
+            gid: my_gid,
+        };
+        for (iface, cgroup, table, fwmark) in [
+            ("rvpn1", "cg-b", 221, 0x1111),
+            ("rvpn1", "cg-a", 222, 0x1111),
+            ("rvpn1", "cg-a", 221, 0x2222),
+            ("rvpn2", "cg-a", 222, 0x2222),
+            (DEFAULT_IFACE, "cg-a", DEFAULT_TABLE, DEFAULT_FWMARK),
+        ] {
+            let resp = dispatch_service_request(
+                IpcRequest::Cleanup {
+                    iface: iface.into(),
+                    cgroup: cgroup.into(),
+                    table,
+                    fwmark,
+                },
+                cred,
+                &mgr,
+            )
+            .await;
+            match resp {
+                IpcResponse::Error { message } => {
+                    assert!(
+                        message.contains("not managed by rusty-vpnclient"),
+                        "unexpected message for cross-session combo ({iface},{cgroup},{table},0x{fwmark:x}): {message}"
+                    );
+                }
+                other => panic!(
+                    "expected Error for cross-session combo ({iface},{cgroup},{table},0x{fwmark:x}), got {other:?}"
+                ),
+            }
+        }
     }
 }

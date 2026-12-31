@@ -1,5 +1,5 @@
-use std::ffi::CString;
-use std::fs::File;
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command as TokioCommand;
 
-use crate::config::validate_socket_path;
+use crate::config::{invoking_user_identity, validate_socket_path};
 use crate::updater::{
     apply_staged_with_privilege, default_target_user_ids, detect_install_method, stage_update,
     ArchTarget, ElevationMethod, UpdateOutcome, UpdaterEndpoints, CURRENT_VERSION,
@@ -93,8 +93,26 @@ pub fn validate_bare_filename(name: &str) -> Result<CString> {
     cstring_from_bytes(name.as_bytes(), "filename")
 }
 
-/// Opens a directory strictly without following a symlink at its final component.
+fn reject_trailing_slash(path: &Path) -> io::Result<()> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() > 1 && bytes.ends_with(b"/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path must not end with a trailing slash",
+        ));
+    }
+    Ok(())
+}
+
+fn is_invoking_home(path: &Path) -> bool {
+    invoking_user_identity().2.as_deref() == Some(path)
+}
+
+/// Opens a directory strictly without following a symlink at its final component
+/// and rejecting trailing slashes (except `"/"`) because Linux `open("symlink/", O_NOFOLLOW)`
+/// otherwise follows the symlink.
 pub fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+    reject_trailing_slash(path)?;
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
     let fd = unsafe {
@@ -109,12 +127,50 @@ pub fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Opens an existing subdirectory chain below `base` using `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
-/// Returns `Ok(None)` if any intermediate component does not exist (`ENOENT`).
-pub fn open_existing_dir_chain_nofollow(base: &Path, rel: &Path) -> Result<Option<OwnedFd>> {
+fn open_canonical_anchor_dir(anchor: &Path) -> io::Result<OwnedFd> {
+    let meta = fs::symlink_metadata(anchor)?;
+    if !meta.file_type().is_symlink() {
+        return open_dir_nofollow(anchor);
+    }
+    let canon = fs::canonicalize(anchor).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing dangling symlink anchor {}", anchor.display()),
+            )
+        } else {
+            e
+        }
+    })?;
+    open_dir_nofollow(&canon)
+}
+
+fn is_symlink_open_err(err: &io::Error, path: &Path) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+        && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn open_existing_dir_chain_impl(
+    base: &Path,
+    rel: &Path,
+    trust_anchor: bool,
+) -> Result<Option<OwnedFd>> {
+    reject_trailing_slash(base)
+        .with_context(|| format!("refusing trailing slash on directory {}", base.display()))?;
     let mut cur = match open_dir_nofollow(base) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e)
+            if is_symlink_open_err(&e, base)
+                && (trust_anchor || is_invoking_home(base)) =>
+        {
+            open_canonical_anchor_dir(base).with_context(|| {
+                format!(
+                    "failed opening trusted anchor directory {}",
+                    base.display()
+                )
+            })?
+        }
         Err(e) => {
             return Err(e)
                 .with_context(|| format!("failed opening directory {} (O_NOFOLLOW)", base.display()))
@@ -155,6 +211,20 @@ pub fn open_existing_dir_chain_nofollow(base: &Path, rel: &Path) -> Result<Optio
     Ok(Some(cur))
 }
 
+/// Opens an existing subdirectory chain below `base` using `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+/// Returns `Ok(None)` if any intermediate component does not exist (`ENOENT`).
+/// Allows a symlink only when `base` matches the invoking user's `$HOME`.
+pub fn open_existing_dir_chain_nofollow(base: &Path, rel: &Path) -> Result<Option<OwnedFd>> {
+    open_existing_dir_chain_impl(base, rel, false)
+}
+
+/// Opens an existing subdirectory chain below an explicit trusted root anchor (such as `$HOME`),
+/// allowing a symlink only at `anchor` itself while enforcing strict `O_NOFOLLOW` on every child
+/// component below it.
+pub fn open_existing_dir_chain_with_anchor(anchor: &Path, rel: &Path) -> Result<Option<OwnedFd>> {
+    open_existing_dir_chain_impl(anchor, rel, true)
+}
+
 /// Calls `fstat` on an open file descriptor.
 pub fn fstat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -165,46 +235,148 @@ pub fn fstat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-/// Ensures `base/rel` exists without following symlinks at any component inside `base`.
-/// Uses `mkdirat(..., mode)` so newly created directories start with `mode` immediately, and
-/// optionally `fchown`s newly created directories via the opened dirfd when running as root.
-pub fn ensure_dir_chain_nofollow(
+fn step_or_create_dir_nofollow(
+    cur: &OwnedFd,
+    part: &OsStr,
+    display_base: &Path,
+    mode: libc::mode_t,
+    is_root: bool,
+    chown_owner: Option<(u32, u32)>,
+) -> Result<OwnedFd> {
+    let c_part = cstring_from_bytes(part.as_bytes(), "path component")?;
+    let open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(cur.as_raw_fd(), c_part.as_ptr(), open_flags) };
+    if fd >= 0 {
+        return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    let open_err = io::Error::last_os_error();
+    if open_err.kind() != io::ErrorKind::NotFound {
+        return Err(open_err).with_context(|| {
+            format!(
+                "refusing unsafe or inaccessible directory component '{}' under {}",
+                part.to_string_lossy(),
+                display_base.display()
+            )
+        });
+    }
+
+    let mk_rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_part.as_ptr(), mode) };
+    let created = if mk_rc == 0 {
+        true
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            false
+        } else {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed creating directory '{}' under {}",
+                    part.to_string_lossy(),
+                    display_base.display()
+                )
+            });
+        }
+    };
+
+    let next_fd = unsafe { libc::openat(cur.as_raw_fd(), c_part.as_ptr(), open_flags) };
+    if next_fd < 0 {
+        return Err(io::Error::last_os_error()).with_context(|| {
+            format!(
+                "refusing symlink or non-directory '{}' under {}",
+                part.to_string_lossy(),
+                display_base.display()
+            )
+        });
+    }
+    let next = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    if created && is_root {
+        if let Some((uid, gid)) = chown_owner.filter(|(u, _)| *u != 0) {
+            let st = fstat_fd(&next).with_context(|| {
+                format!(
+                    "fstat failed for directory '{}' under {}",
+                    part.to_string_lossy(),
+                    display_base.display()
+                )
+            })?;
+            if st.st_uid != 0 {
+                bail!(
+                    "refusing fchown on concurrently replaced directory '{}' under {}",
+                    part.to_string_lossy(),
+                    display_base.display()
+                );
+            }
+            if unsafe { libc::fchown(next.as_raw_fd(), uid, gid) } != 0 {
+                return Err(io::Error::last_os_error()).with_context(|| {
+                    format!(
+                        "fchown failed for directory '{}' under {}",
+                        part.to_string_lossy(),
+                        display_base.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(next)
+}
+
+fn ensure_base_dir_nofollow(
+    base: &Path,
+    mode: libc::mode_t,
+    is_root: bool,
+    chown_owner: Option<(u32, u32)>,
+) -> Result<OwnedFd> {
+    let mut comps = base.components().peekable();
+    let mut cur = match comps.peek() {
+        Some(Component::RootDir) => {
+            comps.next();
+            open_dir_nofollow(Path::new("/"))
+                .context("failed opening trusted root directory '/'")?
+        }
+        Some(Component::Normal(_)) => open_dir_nofollow(Path::new("."))
+            .context("failed opening current working directory '.'")?,
+        _ => bail!(
+            "refusing non-normal starting component in base directory {}",
+            base.display()
+        ),
+    };
+
+    for comp in comps {
+        let Component::Normal(part) = comp else {
+            bail!(
+                "refusing non-normal path component in base directory {}",
+                base.display()
+            );
+        };
+        cur = step_or_create_dir_nofollow(&cur, part, base, mode, is_root, chown_owner)?;
+    }
+    Ok(cur)
+}
+
+fn ensure_dir_chain_impl(
     base: &Path,
     rel: &Path,
     mode: libc::mode_t,
     chown_owner: Option<(u32, u32)>,
+    trust_anchor: bool,
 ) -> Result<OwnedFd> {
+    reject_trailing_slash(base)
+        .with_context(|| format!("refusing trailing slash on directory {}", base.display()))?;
     let is_root = unsafe { libc::geteuid() } == 0;
     let mut cur = match open_dir_nofollow(base) {
         Ok(fd) => fd,
+        Err(e)
+            if is_symlink_open_err(&e, base)
+                && (trust_anchor || is_invoking_home(base)) =>
+        {
+            open_canonical_anchor_dir(base).with_context(|| {
+                format!(
+                    "failed opening trusted anchor directory {}",
+                    base.display()
+                )
+            })?
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = base.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("failed creating parent {}", parent.display()))?;
-            }
-            let c_base = cstring_from_bytes(base.as_os_str().as_bytes(), "base directory")?;
-            let rc = unsafe { libc::mkdir(c_base.as_ptr(), mode) };
-            let created = if rc == 0 {
-                true
-            } else {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::AlreadyExists {
-                    false
-                } else {
-                    return Err(err).with_context(|| format!("failed creating {}", base.display()));
-                }
-            };
-            let fd = open_dir_nofollow(base)
-                .with_context(|| format!("failed opening {} (O_NOFOLLOW)", base.display()))?;
-            if created && is_root {
-                if let Some((uid, gid)) = chown_owner.filter(|(u, _)| *u != 0) {
-                    if unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) } != 0 {
-                        return Err(io::Error::last_os_error())
-                            .with_context(|| format!("fchown failed for {}", base.display()));
-                    }
-                }
-            }
-            fd
+            ensure_base_dir_nofollow(base, mode, is_root, chown_owner)?
         }
         Err(e) => {
             return Err(e)
@@ -219,59 +391,35 @@ pub fn ensure_dir_chain_nofollow(
                 rel.display()
             );
         };
-        let c_part = cstring_from_bytes(part.as_bytes(), "path component")?;
-        let mk_rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_part.as_ptr(), mode) };
-        let created = if mk_rc == 0 {
-            true
-        } else {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                false
-            } else {
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed creating directory '{}' under {}",
-                        part.to_string_lossy(),
-                        base.display()
-                    )
-                });
-            }
-        };
-
-        let next_fd = unsafe {
-            libc::openat(
-                cur.as_raw_fd(),
-                c_part.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next_fd < 0 {
-            return Err(io::Error::last_os_error()).with_context(|| {
-                format!(
-                    "refusing symlink or non-directory '{}' under {}",
-                    part.to_string_lossy(),
-                    base.display()
-                )
-            });
-        }
-        let next = unsafe { OwnedFd::from_raw_fd(next_fd) };
-        if created && is_root {
-            if let Some((uid, gid)) = chown_owner.filter(|(u, _)| *u != 0) {
-                if unsafe { libc::fchown(next.as_raw_fd(), uid, gid) } != 0 {
-                    return Err(io::Error::last_os_error()).with_context(|| {
-                        format!(
-                            "fchown failed for directory '{}' under {}",
-                            part.to_string_lossy(),
-                            base.display()
-                        )
-                    });
-                }
-            }
-        }
-        cur = next;
+        cur = step_or_create_dir_nofollow(&cur, part, base, mode, is_root, chown_owner)?;
     }
 
     Ok(cur)
+}
+
+/// Ensures `base/rel` exists without following symlinks at any component inside `base` (or when
+/// creating missing parents of `base`, walking from `/` with `mkdirat`/`openat(..., O_NOFOLLOW)`
+/// and `fchown`ing newly created directories via the opened dirfd when running as root).
+/// Allows a symlink only when `base` matches the invoking user's `$HOME`.
+pub fn ensure_dir_chain_nofollow(
+    base: &Path,
+    rel: &Path,
+    mode: libc::mode_t,
+    chown_owner: Option<(u32, u32)>,
+) -> Result<OwnedFd> {
+    ensure_dir_chain_impl(base, rel, mode, chown_owner, false)
+}
+
+/// Ensures `anchor/rel` exists for an explicit trusted root anchor (such as `$HOME`), allowing a
+/// symlink only at `anchor` itself while enforcing strict `O_NOFOLLOW` on every child component
+/// below it and walking from `/` with `mkdirat`/`openat`/`fchown` when `anchor` does not exist.
+pub fn ensure_dir_chain_with_anchor(
+    anchor: &Path,
+    rel: &Path,
+    mode: libc::mode_t,
+    chown_owner: Option<(u32, u32)>,
+) -> Result<OwnedFd> {
+    ensure_dir_chain_impl(anchor, rel, mode, chown_owner, true)
 }
 
 /// Opens a regular file strictly without following symlinks and without blocking on FIFOs,
@@ -584,5 +732,85 @@ pub(crate) mod tests {
         });
         let out = finish_reader_task(Some(task)).await;
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_open_dir_nofollow_rejects_trailing_slash_except_root() {
+        let tmp = TestTempDir::new("trailing-slash");
+        let real = tmp.0.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = tmp.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(open_dir_nofollow(Path::new("/")).is_ok());
+        assert!(open_dir_nofollow(&real).is_ok());
+        assert!(open_dir_nofollow(&link).is_err());
+
+        let real_slash = PathBuf::from(format!("{}/", real.display()));
+        let link_slash = PathBuf::from(format!("{}/", link.display()));
+        assert_eq!(
+            open_dir_nofollow(&real_slash).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_dir_nofollow(&link_slash).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(ensure_dir_chain_nofollow(&link_slash, Path::new("sub"), 0o700, None).is_err());
+        assert!(!real.join("sub").exists());
+    }
+
+    #[test]
+    fn test_ensure_dir_chain_nofollow_walks_parent_and_rejects_symlink_parent() {
+        let tmp = TestTempDir::new("dir-chain-parent");
+        let victim = TestTempDir::new("dir-chain-victim");
+        let sym_parent = tmp.0.join("sym-parent");
+        std::os::unix::fs::symlink(&victim.0, &sym_parent).unwrap();
+
+        // Missing base under symlinked parent must fail without touching victim.
+        let bad_base = sym_parent.join("new-base");
+        assert!(ensure_dir_chain_nofollow(&bad_base, Path::new("leaf"), 0o700, None).is_err());
+        assert!(!victim.0.join("new-base").exists());
+
+        // Missing multi-level base without symlinks succeeds via mkdirat/openat walk.
+        let good_base = tmp.0.join("a/b/c");
+        let fd = ensure_dir_chain_nofollow(&good_base, Path::new("d/e"), 0o700, None).unwrap();
+        assert!(fstat_fd(&fd).is_ok());
+        assert!(good_base.join("d/e").is_dir());
+    }
+
+    #[test]
+    fn test_dir_chain_with_anchor_supports_symlinked_home_only_at_root() {
+        let tmp = TestTempDir::new("dir-chain-anchor");
+        let real_home = tmp.0.join("real-home");
+        std::fs::create_dir(&real_home).unwrap();
+        let sym_home = tmp.0.join("sym-home");
+        std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+
+        // Trailing slash on anchor is still rejected.
+        let sym_home_slash = PathBuf::from(format!("{}/", sym_home.display()));
+        assert!(ensure_dir_chain_with_anchor(&sym_home_slash, Path::new("ok"), 0o700, None).is_err());
+
+        // Symlinked anchor succeeds and opens/creates real child directory.
+        assert!(ensure_dir_chain_with_anchor(&sym_home, Path::new(".local/state"), 0o700, None).is_ok());
+        assert!(real_home.join(".local/state").is_dir());
+        assert!(open_existing_dir_chain_with_anchor(&sym_home, Path::new(".local/state"))
+            .unwrap()
+            .is_some());
+
+        // Symlinked child below symlinked anchor is still refused.
+        let victim = TestTempDir::new("dir-chain-anchor-victim");
+        std::os::unix::fs::symlink(&victim.0, real_home.join(".local/evil")).unwrap();
+        assert!(ensure_dir_chain_with_anchor(&sym_home, Path::new(".local/evil/sub"), 0o700, None).is_err());
+        assert!(open_existing_dir_chain_with_anchor(&sym_home, Path::new(".local/evil")).is_err());
+        assert!(!victim.0.join("sub").exists());
+
+        // Dangling symlink anchor must fail instead of creating the target.
+        let dangling = tmp.0.join("dangling-home");
+        let missing_target = tmp.0.join("should-not-be-created");
+        std::os::unix::fs::symlink(&missing_target, &dangling).unwrap();
+        assert!(ensure_dir_chain_with_anchor(&dangling, Path::new("sub"), 0o700, None).is_err());
+        assert!(open_existing_dir_chain_with_anchor(&dangling, Path::new("sub")).is_err());
+        assert!(!missing_target.exists());
     }
 }

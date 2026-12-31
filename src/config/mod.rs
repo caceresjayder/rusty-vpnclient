@@ -156,9 +156,9 @@ pub struct WireGuardProfileConfig {
     pub allowed_ips: Vec<String>,
     pub dns_servers: Vec<String>,
     pub persistent_keepalive: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub private_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub preshared_key: Option<String>,
 }
 
@@ -270,6 +270,7 @@ pub struct ProfileConfig {
     pub host: Option<String>,
     pub port: u16,
     pub username: Option<String>,
+    #[serde(skip_serializing)]
     pub password: Option<String>,
     pub realm: Option<String>,
     pub trusted_cert: Option<String>,
@@ -497,6 +498,25 @@ mod tests {
 
         let empty_prof = ProfileConfig::default();
         assert!(format!("{empty_prof:?}").contains("password: None"));
+
+        // Direct TOML/JSON serialization must never emit plaintext secrets.
+        let populated = ProfileConfig {
+            password: Some("direct-ser-pw".into()),
+            wireguard: WireGuardProfileConfig {
+                private_key: Some("direct-ser-priv".into()),
+                preshared_key: Some("direct-ser-psk".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let toml_out = toml::to_string(&populated).unwrap();
+        assert!(!toml_out.contains("direct-ser-pw"));
+        assert!(!toml_out.contains("direct-ser-priv"));
+        assert!(!toml_out.contains("direct-ser-psk"));
+        let json_out = serde_json::to_string(&populated).unwrap();
+        assert!(!json_out.contains("direct-ser-pw"));
+        assert!(!json_out.contains("direct-ser-priv"));
+        assert!(!json_out.contains("direct-ser-psk"));
     }
 
     #[test]

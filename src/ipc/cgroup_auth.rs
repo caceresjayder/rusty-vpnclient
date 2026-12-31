@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
@@ -103,14 +104,26 @@ fn read_status_tgid_and_uids_once(pid: u32) -> Result<(u32, PidUids)> {
 }
 
 /// Verifies `pid` using `pidfd_open` + a single `/proc/<pid>/status` read (falling back to
-/// `/proc/<pid>/stat` start-ticks verification if `pidfd_open` is unavailable).
+/// `/proc/<pid>/stat` start-ticks verification if `pidfd_open` is unavailable, e.g. for
+/// non-leader thread TIDs where `tgid`'s start-ticks must be compared against `tgid`).
 fn verify_owned_pid(pid: u32, required_uid: u32) -> Result<Option<VerifiedOwnedPid>> {
-    let pidfd = match open_pidfd(pid) {
+    verify_owned_pid_with(pid, required_uid, open_pidfd)
+}
+
+fn verify_owned_pid_with<F>(
+    pid: u32,
+    required_uid: u32,
+    mut open_fd: F,
+) -> Result<Option<VerifiedOwnedPid>>
+where
+    F: FnMut(u32) -> PidfdOpen,
+{
+    let pidfd = match open_fd(pid) {
         PidfdOpen::Opened(fd) => Some(fd),
         PidfdOpen::Exited => return Ok(None),
         PidfdOpen::Unsupported => None,
     };
-    let start_before = if pidfd.is_none() {
+    let pid_start_before = if pidfd.is_none() {
         Some(read_pid_start_ticks(pid)?)
     } else {
         None
@@ -123,26 +136,72 @@ fn verify_owned_pid(pid: u32, required_uid: u32) -> Result<Option<VerifiedOwnedP
         if !pidfd_is_alive(fd) {
             return Ok(None);
         }
-    } else if let Some(exp) = start_before {
-        if read_pid_start_ticks(tgid).ok() != Some(exp) {
+        return Ok(Some(VerifiedOwnedPid {
+            tgid,
+            start_ticks: None,
+            pidfd,
+        }));
+    }
+
+    let Some(exp_pid_start) = pid_start_before else {
+        return Ok(None);
+    };
+    // Compare `tgid`'s own starttime (never a non-leader thread's starttime against `tgid`),
+    // and confirm `pid` was not reused while resolving `tgid`.
+    let tgid_start_before = if tgid == pid {
+        exp_pid_start
+    } else {
+        let ts = read_pid_start_ticks(tgid)?;
+        let (tgid2, tgid_uids) = read_status_tgid_and_uids_once(tgid)?;
+        if tgid2 != tgid || !tgid_uids.is_strictly_owned_by(required_uid) {
             return Ok(None);
         }
+        if read_pid_start_ticks(pid).ok() != Some(exp_pid_start) {
+            return Ok(None);
+        }
+        ts
+    };
+    if read_pid_start_ticks(tgid).ok() != Some(tgid_start_before) {
+        return Ok(None);
     }
+    let tgid_pidfd = if tgid != pid {
+        match open_fd(tgid) {
+            PidfdOpen::Opened(fd) => {
+                if read_pid_start_ticks(tgid).ok() != Some(tgid_start_before)
+                    || !pidfd_is_alive(&fd)
+                {
+                    return Ok(None);
+                }
+                Some(fd)
+            }
+            PidfdOpen::Exited => return Ok(None),
+            PidfdOpen::Unsupported => None,
+        }
+    } else {
+        None
+    };
     Ok(Some(VerifiedOwnedPid {
         tgid,
-        start_ticks: start_before,
-        pidfd,
+        start_ticks: Some(tgid_start_before),
+        pidfd: tgid_pidfd,
     }))
 }
 
-fn check_cgroup_inode(cgroup: &str, expected_ino: Option<u64>) -> Result<()> {
+fn check_cgroup_inode_value(actual: u64, expected_ino: Option<u64>, cgroup: &str) -> Result<()> {
     if let Some(want_ino) = expected_ino {
-        let actual = cgroup_inode(cgroup)?;
         if actual != want_ino {
             bail!(
                 "VPN cgroup /sys/fs/cgroup/{cgroup} inode changed ({actual} != {want_ino}); reconnect VPN"
             );
         }
+    }
+    Ok(())
+}
+
+fn check_cgroup_inode(cgroup: &str, expected_ino: Option<u64>) -> Result<()> {
+    if expected_ino.is_some() {
+        let actual = cgroup_inode(cgroup)?;
+        check_cgroup_inode_value(actual, expected_ino, cgroup)?;
     }
     Ok(())
 }
@@ -179,9 +238,9 @@ pub fn join_cgroup_checked(
             message: format!("{e:#}"),
         };
     }
-    let target_pid = if cred.uid != 0 {
+    let pinned = if cred.uid != 0 {
         match verify_owned_pid(cred.pid, cred.uid) {
-            Ok(Some(vp)) if vp.is_still_alive() => vp.tgid,
+            Ok(Some(vp)) if vp.is_still_alive() => Some(vp),
             Ok(Some(_)) => {
                 return IpcResponse::Error {
                     message: format!("process {} exited during join", cred.pid),
@@ -202,14 +261,21 @@ pub fn join_cgroup_checked(
             }
         }
     } else {
-        pid_tgid(cred.pid).unwrap_or(cred.pid)
+        None
     };
-    match add_pid(cgroup, target_pid) {
+    let target_pid = pinned
+        .as_ref()
+        .map(|vp| vp.tgid)
+        .unwrap_or_else(|| pid_tgid(cred.pid).unwrap_or(cred.pid));
+    // Hold `pinned` (pidfd) alive across the cgroup.procs write to prevent PID-reuse TOCTOU.
+    let resp = match add_pid(cgroup, target_pid) {
         Ok(()) => IpcResponse::Ok,
         Err(e) => IpcResponse::Error {
             message: format!("{e:#}"),
         },
-    }
+    };
+    drop(pinned);
+    resp
 }
 
 pub fn attach_pid_checked(
@@ -229,9 +295,9 @@ pub fn attach_pid_checked(
         };
     }
 
-    let root_pid = if cred.uid != 0 {
+    let root_pinned = if cred.uid != 0 {
         match verify_owned_pid(pid, cred.uid) {
-            Ok(Some(vp)) if vp.is_still_alive() => vp.tgid,
+            Ok(Some(vp)) if vp.is_still_alive() => Some(vp),
             Ok(Some(_)) | Ok(None) => {
                 return IpcResponse::Error {
                     message: format!(
@@ -247,8 +313,12 @@ pub fn attach_pid_checked(
             }
         }
     } else {
-        pid_tgid(pid).unwrap_or(pid)
+        None
     };
+    let root_pid = root_pinned
+        .as_ref()
+        .map(|vp| vp.tgid)
+        .unwrap_or_else(|| pid_tgid(pid).unwrap_or(pid));
 
     let mut moved = 0usize;
     let mut last_err = None;
@@ -281,8 +351,10 @@ pub fn attach_pid_checked(
                 }
                 Err(e) => last_err = Some(e),
             }
+            drop(target);
         }
     }
+    drop(root_pinned);
 
     if moved == 0 {
         IpcResponse::Error {
@@ -430,6 +502,7 @@ pub fn sanitize_detach_target_for_peer<'a>(
 #[allow(clippy::too_many_arguments)]
 pub fn detach_pid_checked(
     vpn_cgroup: &str,
+    expected_ino: Option<u64>,
     cred: PeerCred,
     pid: u32,
     tree: bool,
@@ -438,36 +511,84 @@ pub fn detach_pid_checked(
     allowed_uid: u32,
     allow_cgroup_ops: bool,
 ) -> IpcResponse {
+    detach_pid_checked_with_pids(
+        vpn_cgroup,
+        expected_ino,
+        cred,
+        pid,
+        tree,
+        target_cgroup,
+        fallback_cgroup,
+        allowed_uid,
+        allow_cgroup_ops,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn detach_pid_checked_with_pids(
+    vpn_cgroup: &str,
+    expected_ino: Option<u64>,
+    cred: PeerCred,
+    pid: u32,
+    tree: bool,
+    target_cgroup: &str,
+    fallback_cgroup: Option<&str>,
+    allowed_uid: u32,
+    allow_cgroup_ops: bool,
+) -> (IpcResponse, Vec<u32>) {
     if !allow_cgroup_ops {
-        return IpcResponse::Ok;
+        return (IpcResponse::Ok, Vec::new());
     }
-    let root_pid = if cred.uid != 0 {
+    if let Err(e) = check_cgroup_inode(vpn_cgroup, expected_ino) {
+        return (
+            IpcResponse::Error {
+                message: format!("{e:#}"),
+            },
+            Vec::new(),
+        );
+    }
+
+    let root_pinned = if cred.uid != 0 {
         match verify_owned_pid(pid, cred.uid) {
-            Ok(Some(vp)) if vp.is_still_alive() => vp.tgid,
+            Ok(Some(vp)) if vp.is_still_alive() => Some(vp),
             Ok(Some(_)) | Ok(None) => {
-                return IpcResponse::Error {
-                    message: format!(
-                        "permission denied: PID {pid} is not solely owned by UID {}",
-                        cred.uid
-                    ),
-                };
+                return (
+                    IpcResponse::Error {
+                        message: format!(
+                            "permission denied: PID {pid} is not solely owned by UID {}",
+                            cred.uid
+                        ),
+                    },
+                    Vec::new(),
+                );
             }
             Err(e) => {
-                return IpcResponse::Error {
-                    message: format!("{e:#}"),
-                };
+                return (
+                    IpcResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                    Vec::new(),
+                );
             }
         }
     } else {
-        pid_tgid(pid).unwrap_or(pid)
+        None
     };
+    let root_pid = root_pinned
+        .as_ref()
+        .map(|vp| vp.tgid)
+        .unwrap_or_else(|| pid_tgid(pid).unwrap_or(pid));
 
     if !is_pid_in_vpn_cgroup(root_pid, vpn_cgroup) {
-        return IpcResponse::Error {
-            message: format!(
-                "permission denied: PID {root_pid} is not inside VPN cgroup '{vpn_cgroup}'"
-            ),
-        };
+        return (
+            IpcResponse::Error {
+                message: format!(
+                    "permission denied: PID {root_pid} is not inside VPN cgroup '{vpn_cgroup}'"
+                ),
+            },
+            Vec::new(),
+        );
     }
 
     let raw_pids = if tree {
@@ -476,29 +597,143 @@ pub fn detach_pid_checked(
         vec![root_pid]
     };
 
-    let pids: Vec<u32> = raw_pids
-        .into_iter()
-        .filter(|&p| {
-            if !is_pid_in_vpn_cgroup(p, vpn_cgroup) {
-                return false;
+    // Keep all VerifiedOwnedPid (pidfd) guards alive across `detach_pids_from` so PIDs cannot be
+    // recycled between ownership/cgroup verification and the cgroup.procs write.
+    let mut seen_tgids = HashSet::new();
+    let mut pinned_targets: Vec<VerifiedOwnedPid> = Vec::new();
+    let mut pids: Vec<u32> = Vec::new();
+    for p in raw_pids {
+        let verified = if cred.uid != 0 {
+            match verify_owned_pid(p, cred.uid) {
+                Ok(Some(vp)) if vp.is_still_alive() => vp,
+                _ => continue,
             }
-            if cred.uid != 0 {
-                matches!(verify_owned_pid(p, cred.uid), Ok(Some(vp)) if vp.is_still_alive())
-            } else {
-                true
+        } else {
+            VerifiedOwnedPid {
+                tgid: pid_tgid(p).unwrap_or(p),
+                start_ticks: None,
+                pidfd: None,
             }
-        })
-        .collect();
+        };
+        if !seen_tgids.insert(verified.tgid) {
+            continue;
+        }
+        if !is_pid_in_vpn_cgroup(verified.tgid, vpn_cgroup) {
+            continue;
+        }
+        if cred.uid != 0 && !verified.is_still_alive() {
+            continue;
+        }
+        pids.push(verified.tgid);
+        pinned_targets.push(verified);
+    }
     if pids.is_empty() {
-        return IpcResponse::Ok;
+        return (IpcResponse::Ok, Vec::new());
     }
 
     let preferred =
         sanitize_detach_target_for_peer(target_cgroup, vpn_cgroup, cred.uid).or(fallback_cgroup);
-    match crate::net::cgroup::detach_pids_from(&pids, Some(vpn_cgroup), preferred, allowed_uid) {
-        Ok(_) => IpcResponse::Ok,
-        Err(e) => IpcResponse::Error {
-            message: format!("{e:#}"),
-        },
+    let res =
+        crate::net::cgroup::detach_pids_from(&pids, Some(vpn_cgroup), preferred, allowed_uid);
+    drop(pinned_targets);
+    drop(root_pinned);
+    match res {
+        Ok(_) => (IpcResponse::Ok, pids),
+        Err(e) => (
+            IpcResponse::Error {
+                message: format!("{e:#}"),
+            },
+            Vec::new(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_check_cgroup_inode_value_mismatch() {
+        assert!(check_cgroup_inode_value(100, None, "rusty-vpnclient").is_ok());
+        assert!(check_cgroup_inode_value(100, Some(100), "rusty-vpnclient").is_ok());
+        let err = check_cgroup_inode_value(100, Some(200), "rusty-vpnclient").unwrap_err();
+        assert!(format!("{err:#}").contains("inode changed"));
+    }
+
+    #[test]
+    fn test_detach_pid_checked_enforces_cgroup_inode() {
+        let my_pid = std::process::id();
+        let my_uid = unsafe { libc::getuid() };
+        let my_gid = unsafe { libc::getgid() };
+        let cred = PeerCred {
+            pid: my_pid,
+            uid: my_uid,
+            gid: my_gid,
+        };
+        let fake_vpn_cg = format!("rusty-vpnclient-nonexistent-ino-{}", my_pid);
+        let resp = detach_pid_checked(
+            &fake_vpn_cg,
+            Some(999_999),
+            cred,
+            my_pid,
+            false,
+            "",
+            None,
+            my_uid,
+            true,
+        );
+        match resp {
+            IpcResponse::Error { message } => {
+                assert!(
+                    !message.contains("not inside VPN cgroup"),
+                    "expected check_cgroup_inode failure before cgroup membership check, got: {message}"
+                );
+            }
+            other => panic!("expected Error from check_cgroup_inode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_verify_owned_pid_fallback_handles_non_leader_tid() {
+        let my_pid = std::process::id();
+        let my_uid = unsafe { libc::getuid() };
+        let leader_start = read_pid_start_ticks(my_pid).unwrap();
+
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // Delay slightly so thread starttime differs from process leader starttime.
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+            let _ = tid_tx.send(tid);
+            let _ = stop_rx.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+        assert_ne!(tid, my_pid);
+
+        // Both real pidfd_open (returns EINVAL for non-leader TID) and forced fallback must succeed
+        // and store the leader TGID's starttime.
+        let vp_real = verify_owned_pid(tid, my_uid).unwrap().unwrap();
+        assert_eq!(vp_real.tgid, my_pid);
+        assert_eq!(vp_real.start_ticks, Some(leader_start));
+        assert!(vp_real.is_still_alive());
+
+        let vp_fb = verify_owned_pid_with(tid, my_uid, |_| PidfdOpen::Unsupported)
+            .unwrap()
+            .unwrap();
+        assert_eq!(vp_fb.tgid, my_pid);
+        assert_eq!(vp_fb.start_ticks, Some(leader_start));
+        assert!(vp_fb.pidfd.is_none());
+        assert!(vp_fb.is_still_alive());
+
+        let vp_leader = verify_owned_pid_with(my_pid, my_uid, |_| PidfdOpen::Unsupported)
+            .unwrap()
+            .unwrap();
+        assert_eq!(vp_leader.tgid, my_pid);
+        assert_eq!(vp_leader.start_ticks, Some(leader_start));
+        assert!(vp_leader.is_still_alive());
+
+        let _ = stop_tx.send(());
+        worker.join().unwrap();
     }
 }

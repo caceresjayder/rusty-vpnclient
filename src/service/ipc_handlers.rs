@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tokio::sync::{watch, Notify};
@@ -9,17 +8,18 @@ use crate::config::{
     canonicalize_mapped_cidrs, normalize_cert_fingerprint, parse_host_port, validate_cgroup_name,
     validate_fwmark, validate_iface_name, validate_routing_table, VpnProvider,
 };
+use crate::ipc::cgroup_auth::detach_pid_checked_with_pids;
 use crate::ipc::{
-    attach_pid_checked, attach_scope_checked, detach_pid_checked, join_cgroup_checked,
-    ConnectionPhase, DaemonMetrics, IpcRequest, IpcResponse, PeerCred,
+    attach_pid_checked, attach_scope_checked, join_cgroup_checked, ConnectionPhase, DaemonMetrics,
+    IpcRequest, IpcResponse, PeerCred,
 };
-use crate::net::cgroup::{collect_process_tree, list_procs, pid_tgid};
+use crate::net::cgroup::list_procs;
 use crate::net::cleanup_stale_network;
 use crate::net::routing::{inspect_table_routes, is_tun_interface, TableRouteOwnership};
 use crate::providers::tls::TlsVerifyMode;
 use crate::secret::SecretString;
 use crate::service::session::{run_managed_session, ManagedSessionConfig, SessionSecrets};
-use crate::service::{is_cgroup_isolation_active, ActiveSession, ServiceManager};
+use crate::service::{is_cgroup_isolation_active, ActiveSession, ManagedTuple, ServiceManager};
 
 fn request_blocked_during_shutdown(req: &IpcRequest) -> bool {
     !matches!(
@@ -212,8 +212,8 @@ pub(crate) async fn dispatch_service_request(
                 },
             ));
 
-            // NOTE: managed_cgroups/managed_ifaces/managed_tables/managed_fwmarks are registered
-            // only in `run_managed_session` once the profile opens a real TUN device.
+            // NOTE: managed_tuples are registered in `run_managed_session` only after
+            // `NetGuard::setup` succeeds (partial setup failures roll back internally).
             guard.active_session = Some(ActiveSession {
                 session_id,
                 reconnect_at: None,
@@ -312,14 +312,17 @@ pub(crate) async fn dispatch_service_request(
                 };
             }
 
-            let (phase, cgroup_managed, iface_managed, table_managed, fwmark_managed) = {
+            let requested_tuple = ManagedTuple {
+                iface: iface.clone(),
+                cgroup: cgroup.clone(),
+                table,
+                fwmark,
+            };
+            let (phase, tuple_managed) = {
                 let guard = mgr.state.lock().await;
                 (
                     guard.phase.clone(),
-                    guard.managed_cgroups.contains(&cgroup),
-                    guard.managed_ifaces.contains(&iface),
-                    guard.managed_tables.contains(&table),
-                    guard.managed_fwmarks.contains(&fwmark),
+                    guard.managed_tuples.contains(&requested_tuple),
                 )
             };
             if !matches!(
@@ -334,31 +337,10 @@ pub(crate) async fn dispatch_service_request(
             }
 
             if cred.uid != 0 {
-                if !cgroup_managed {
+                if !tuple_managed {
                     return IpcResponse::Error {
                         message: format!(
-                            "permission denied: cgroup '{cgroup}' is not managed by rusty-vpnclient"
-                        ),
-                    };
-                }
-                if !iface_managed {
-                    return IpcResponse::Error {
-                        message: format!(
-                            "permission denied: interface '{iface}' is not managed by rusty-vpnclient"
-                        ),
-                    };
-                }
-                if !table_managed {
-                    return IpcResponse::Error {
-                        message: format!(
-                            "permission denied: routing table {table} is not managed by rusty-vpnclient"
-                        ),
-                    };
-                }
-                if !fwmark_managed {
-                    return IpcResponse::Error {
-                        message: format!(
-                            "permission denied: fwmark 0x{fwmark:x} is not managed by rusty-vpnclient"
+                            "permission denied: session tuple (interface '{iface}', cgroup '{cgroup}', routing table {table}, fwmark 0x{fwmark:x}) is not managed by rusty-vpnclient"
                         ),
                     };
                 }
@@ -491,24 +473,21 @@ pub(crate) async fn dispatch_service_request(
             let pid = *pid;
             let tree = *tree;
             let target_cgroup = target_cgroup.clone();
-            let (cgroup, active) = {
+            let (cgroup, expected_ino, active) = {
                 let guard = mgr.state.lock().await;
                 let cg = guard.current_cgroup();
+                let ino = guard.active_session.as_ref().and_then(|s| s.cgroup_ino);
                 let active = is_cgroup_isolation_active(&guard.phase);
-                (cg, active)
+                (cg, ino, active)
             };
             let fallback = mgr.fallback_cgroup.clone();
             let allowed_uid = mgr.allowed_uid;
             let allow = mgr.allow_cgroup_ops;
             let cg = cgroup.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let detached_pids = if tree {
-                    collect_process_tree(pid)
-                } else {
-                    vec![pid_tgid(pid).unwrap_or(pid)]
-                };
-                let resp = detach_pid_checked(
+                detach_pid_checked_with_pids(
                     &cg,
+                    expected_ino,
                     cred,
                     pid,
                     tree,
@@ -516,8 +495,7 @@ pub(crate) async fn dispatch_service_request(
                     fallback.as_deref(),
                     allowed_uid,
                     allow,
-                );
-                (resp, detached_pids)
+                )
             })
             .await;
 
@@ -526,7 +504,7 @@ pub(crate) async fn dispatch_service_request(
                     if matches!(resp, IpcResponse::Ok) {
                         if active {
                             mgr.snapshot_and_remember_cgroup(&cgroup).await;
-                        } else {
+                        } else if !detached_pids.is_empty() {
                             mgr.untrack_pids(&cgroup, &detached_pids).await;
                         }
                     }
@@ -562,8 +540,7 @@ pub(crate) async fn dispatch_service_request(
             })
         }
         IpcRequest::Shutdown => {
-            mgr.shutting_down.store(true, Ordering::Release);
-            let _ = mgr.daemon_shutdown_tx.send(true);
+            mgr.begin_shutdown().await;
             IpcResponse::Ok
         }
     }

@@ -110,38 +110,23 @@ impl RedirectPolicy {
     }
 }
 
-fn is_valid_dns_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// Returns `true` only for allowlisted GitHub release/API/CDN hostnames (never IP literals).
+/// Returns `true` only for exact allowlisted GitHub release/API/CDN hostnames (never IP literals
+/// or wildcard `*.githubusercontent.com` subdomains such as `raw.` or `gist.`).
 pub fn is_allowed_github_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     if lower.parse::<IpAddr>().is_ok() {
         return false;
     }
-    if matches!(
+    matches!(
         lower.as_str(),
         "github.com"
             | "api.github.com"
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
-    ) {
-        return true;
-    }
-    if let Some(prefix) = lower.strip_suffix(".githubusercontent.com") {
-        return !prefix.is_empty() && prefix.split('.').all(is_valid_dns_label);
-    }
-    false
+    )
 }
 
-/// Returns `true` for loopback, private, link-local, unspecified, multicast, CGNAT, or
+/// Returns `true` for loopback, private, link-local, unspecified, multicast, CGNAT, reserved, or
 /// documentation IP addresses that updater connections must never reach.
 pub fn is_disallowed_ip(ip: IpAddr) -> bool {
     match ip {
@@ -149,7 +134,9 @@ pub fn is_disallowed_ip(ip: IpAddr) -> bool {
             let o = v4.octets();
             let is_this_network = o[0] == 0;
             let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
             let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            let is_reserved_high = o[0] >= 240;
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
@@ -159,7 +146,9 @@ pub fn is_disallowed_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || is_this_network
                 || is_cgnat
+                || is_ietf_protocol
                 || is_benchmark
+                || is_reserved_high
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -169,12 +158,30 @@ pub fn is_disallowed_ip(ip: IpAddr) -> bool {
             let is_ula = (s[0] & 0xfe00) == 0xfc00;
             let is_link_local = (s[0] & 0xffc0) == 0xfe80;
             let is_doc = s[0] == 0x2001 && s[1] == 0x0db8;
+            let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+            let is_6to4 = s[0] == 0x2002;
+            let is_nat64_well_known = s[0] == 0x0064
+                && s[1] == 0xff9b
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0;
+            let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1;
+            let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+            let is_v4_compat =
+                s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_ula
                 || is_link_local
                 || is_doc
+                || is_teredo
+                || is_6to4
+                || is_nat64_well_known
+                || is_nat64_local
+                || is_discard
+                || is_v4_compat
         }
     }
 }
@@ -496,18 +503,34 @@ pub fn header_value<'a>(headers: &'a [(String, String)], target: &str) -> Option
         .map(|(_, v)| v.as_str())
 }
 
-fn is_chunked_encoding(headers: &[(String, String)]) -> bool {
-    headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
-    })
+pub(crate) fn is_chunked_encoding(headers: &[(String, String)]) -> Result<bool> {
+    let mut found_chunked = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("transfer-encoding") {
+            if v.trim().eq_ignore_ascii_case("chunked") {
+                found_chunked = true;
+            } else {
+                bail!("unsupported Transfer-Encoding header '{v}' (only exact 'chunked' is allowed)");
+            }
+        } else if k.eq_ignore_ascii_case("content-encoding")
+            && !v.trim().is_empty()
+            && !v.trim().eq_ignore_ascii_case("identity")
+        {
+            bail!("unsupported Content-Encoding header '{v}' (only 'identity' is allowed)");
+        }
+    }
+    Ok(found_chunked)
 }
 
-fn parse_content_length(headers: &[(String, String)]) -> Result<Option<usize>> {
+pub(crate) fn parse_content_length(headers: &[(String, String)]) -> Result<Option<usize>> {
     let mut found: Option<usize> = None;
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("content-length") {
-            let n = v
-                .trim()
+            let trimmed = v.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("invalid Content-Length header '{v}'");
+            }
+            let n = trimmed
                 .parse::<usize>()
                 .with_context(|| format!("invalid Content-Length header '{v}'"))?;
             if let Some(prev) = found {
@@ -582,7 +605,7 @@ async fn read_body_to_sink<W: Write>(
     max_bytes: usize,
     sink: &mut W,
 ) -> Result<usize> {
-    let chunked = is_chunked_encoding(headers);
+    let chunked = is_chunked_encoding(headers)?;
     let content_length = if chunked {
         None
     } else {
@@ -845,7 +868,10 @@ pub(crate) async fn https_get_to_file_with_policy(
             };
             let n =
                 read_body_to_sink(&headers, stream, initial_body, max_bytes, &mut writer).await?;
-            writer.file.sync_all().ok();
+            writer
+                .file
+                .sync_all()
+                .with_context(|| format!("failed fsyncing staged download {}", dest_path.display()))?;
             let digest = hex::encode(writer.hasher.finalize());
             return Ok((n, digest));
         }

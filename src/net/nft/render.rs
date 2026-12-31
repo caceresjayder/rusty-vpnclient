@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
@@ -108,7 +108,8 @@ pub fn render_ruleset_with_options(cfg: &NftConfig, use_ct_zone: bool) -> Result
     out.push_str("    chain output_route {\n");
     out.push_str("        type route hook output priority -150; policy accept;\n");
 
-    // Daemon-originated gateway / Tailscale-MagicDNS bypass sockets.
+    // Daemon sockets carrying bypass_fwmark (requires CAP_NET_ADMIN SO_MARK) bypass VPN routing
+    // unconditionally here: covers gateway transport, Tailscale MagicDNS, and optional NXDOMAIN fallback.
     out.push_str(&format!("        {m_bypass} {set_ct_bypass} return\n"));
     out.push_str(&format!("        {ct_bypass} {set_m_bypass} return\n"));
     if cfg.bypass_tailscale {
@@ -177,16 +178,8 @@ pub fn render_ruleset_with_options(cfg: &NftConfig, use_ct_zone: bool) -> Result
     ));
 
     if cfg.route_all_host || !mapped.is_empty() {
-        // Restrict gateway IP:port bypass strictly to daemon sockets carrying bypass_fwmark.
-        if let Some(IpAddr::V4(gw_ip)) = cfg.gateway_ip {
-            if cfg.gateway_port > 0 {
-                let l4_proto = if cfg.gateway_is_udp { "udp" } else { "tcp" };
-                out.push_str(&format!(
-                    "        meta nfproto ipv4 {m_bypass} ip daddr {gw_ip} {l4_proto} dport {} return\n",
-                    cfg.gateway_port
-                ));
-            }
-        }
+        // Note: daemon bypass_fwmark sockets (gateway, Tailscale MagicDNS, optional NXDOMAIN fallback)
+        // already returned unconditionally at the top of output_route (`SO_MARK` requires CAP_NET_ADMIN).
 
         // Local/link-local/DHCP/multicast/broadcast stay direct ahead of mapped_cidrs & route_all_host.
         out.push_str("        meta nfproto ipv4 fib daddr type local return\n");
@@ -288,6 +281,8 @@ pub fn render_ruleset_with_options(cfg: &NftConfig, use_ct_zone: bool) -> Result
     out.push_str("    chain output_filter {\n");
     out.push_str("        type filter hook output priority 0; policy accept;\n");
     out.push_str(&format!("        {m_vpn} accept\n"));
+    // Unconditional accept for CAP_NET_ADMIN bypass_fwmark (gateway, Tailscale MagicDNS, optional
+    // NXDOMAIN fallback) and Tailscale's fwmark (IPv4 and IPv6) ahead of kill-switch rules.
     out.push_str(&format!("        {m_bypass} accept\n"));
     if cfg.bypass_tailscale {
         out.push_str(&format!("        {TAILSCALE_MARK_MATCH} accept\n"));
@@ -421,15 +416,6 @@ pub fn render_ruleset_with_options(cfg: &NftConfig, use_ct_zone: bool) -> Result
             if cfg.bypass_tailscale {
                 out.push_str("        ip daddr 100.64.0.0/10 accept\n");
             }
-            if let Some(IpAddr::V4(gw_ip)) = cfg.gateway_ip {
-                if cfg.gateway_port > 0 {
-                    let l4_proto = if cfg.gateway_is_udp { "udp" } else { "tcp" };
-                    out.push_str(&format!(
-                        "        meta nfproto ipv4 {m_bypass} ip daddr {gw_ip} {l4_proto} dport {} accept\n",
-                        cfg.gateway_port
-                    ));
-                }
-            }
             // Reject pre-existing un-marked host internet sockets regardless of unrelated marks.
             out.push_str(&format!(
                 "        meta nfproto ipv4 ct state established,related {ct_not_vpn} {ct_not_bypass} meta l4proto tcp reject with tcp reset\n"
@@ -444,20 +430,8 @@ pub fn render_ruleset_with_options(cfg: &NftConfig, use_ct_zone: bool) -> Result
             out.push_str("        ip6 daddr ::1 accept\n");
             out.push_str("        ip6 daddr fe80::/10 accept\n");
             out.push_str("        ip6 daddr ff00::/8 accept\n");
-            if let Some(IpAddr::V6(gw_ip)) = cfg.gateway_ip {
-                if cfg.gateway_port > 0 {
-                    let l4_proto = if cfg.gateway_is_udp { "udp" } else { "tcp" };
-                    out.push_str(&format!(
-                        "        ip6 daddr {gw_ip} {m_bypass} {l4_proto} dport {} accept\n",
-                        cfg.gateway_port
-                    ));
-                }
-            }
             if cfg.bypass_tailscale {
                 out.push_str("        ip6 daddr fd7a:115c:a1e0::/48 accept\n");
-                out.push_str(&format!(
-                    "        meta nfproto ipv6 {TAILSCALE_MARK_MATCH} accept\n"
-                ));
             }
             out.push_str("        meta nfproto ipv6 reject with icmpv6 admin-prohibited\n");
         } else {

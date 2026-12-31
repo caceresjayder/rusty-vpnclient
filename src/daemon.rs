@@ -30,6 +30,48 @@ use crate::providers::{AuthChallenge, ConnectContext, TunnelConfig, VpnSession};
 use crate::secret::SecretString;
 
 const UI_BRIDGE_OTP_TIMEOUT: Duration = Duration::from_secs(120);
+pub const MAX_PROMPT_LINE_BYTES: usize = 4096;
+
+/// Returns `true` when the caller should issue `session.logout()` after `pump_session` returns.
+/// All four TLS providers' `pump_session` implementations already call `logout()` on
+/// `"disconnected by user"`, so calling it again would send a duplicate logout request.
+pub(crate) fn should_logout_after_pump(reason: &str) -> bool {
+    reason != "disconnected by user"
+}
+
+/// Reads a single line from `reader` capped at `max_bytes` (excluding trailing LF/CRLF) into a
+/// zeroizing buffer. Returns `Ok(None)` on clean EOF and zeroizes raw bytes on invalid UTF-8.
+pub fn read_line_capped_zeroized<R: BufRead>(
+    reader: R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Option<Zeroizing<String>>> {
+    let mut raw: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let mut limited = reader.take((max_bytes.saturating_add(2)) as u64);
+    let n = limited
+        .read_until(b'\n', &mut raw)
+        .with_context(|| format!("failed reading {label}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.ends_with(b"\n") {
+        raw.pop();
+        if raw.ends_with(b"\r") {
+            raw.pop();
+        }
+    }
+    if raw.len() > max_bytes {
+        bail!("{label} exceeds maximum size of {max_bytes} bytes");
+    }
+    match String::from_utf8(std::mem::take(&mut *raw)) {
+        Ok(s) => Ok(Some(Zeroizing::new(s))),
+        Err(e) => {
+            let mut bad_bytes = e.into_bytes();
+            bad_bytes.zeroize();
+            bail!("{label} was not valid UTF-8");
+        }
+    }
+}
 
 fn redact_opt(val: &Option<String>) -> Option<&'static str> {
     val.as_ref().map(|_| "[REDACTED]")
@@ -207,9 +249,14 @@ async fn read_bridge_line_capped<R: AsyncRead + Unpin>(
     if raw.is_empty() {
         return Ok(None);
     }
-    let s = String::from_utf8(std::mem::take(&mut *raw))
-        .context("UI bridge message was not valid UTF-8")?;
-    Ok(Some(Zeroizing::new(s)))
+    match String::from_utf8(std::mem::take(&mut *raw)) {
+        Ok(s) => Ok(Some(Zeroizing::new(s))),
+        Err(e) => {
+            let mut bad_bytes = e.into_bytes();
+            bad_bytes.zeroize();
+            bail!("UI bridge message was not valid UTF-8");
+        }
+    }
 }
 
 pub async fn run_daemon(opts: DaemonRunOptions) -> Result<()> {
@@ -498,19 +545,38 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         fallback_uid: allowed_uid,
     };
 
-    let setup_res = tokio::select! {
+    // Spawn `NetGuard::setup` so SIGINT/SIGTERM never drops an in-flight `spawn_blocking`
+    // routing/nftables/resolved step mid-execution and races it against `NetGuard::drop`.
+    let tun_for_setup = Arc::clone(&tun);
+    let tunnel_cfg_for_setup = tunnel_cfg.clone();
+    let mut setup_task = tokio::spawn(async move {
+        NetGuard::setup(net_params, &tun_for_setup, &tunnel_cfg_for_setup).await
+    });
+    let (setup_join, interrupted_sig) = tokio::select! {
         _ = sigint.recv() => {
-            info!("Received SIGINT during network setup; logging out.");
-            session.logout().await;
-            return Ok(());
+            info!("Received SIGINT during network setup; waiting for setup to finish before teardown.");
+            (setup_task.await, Some("SIGINT"))
         }
         _ = sigterm.recv() => {
-            info!("Received SIGTERM during network setup; logging out.");
-            session.logout().await;
-            return Ok(());
+            info!("Received SIGTERM during network setup; waiting for setup to finish before teardown.");
+            (setup_task.await, Some("SIGTERM"))
         }
-        res = NetGuard::setup(net_params, &tun, &tunnel_cfg) => res,
+        res = &mut setup_task => (res, None),
     };
+    let setup_res = setup_join.context("network setup task panicked")?;
+    if let Some(sig) = interrupted_sig {
+        if let Ok(ng) = setup_res {
+            ng.set_tunnel_ready(false);
+            ng.shutdown().await;
+        }
+        session.logout().await;
+        if ui_bridge {
+            emit_ui_event(&UiBridgeEvent::Disconnected {
+                reason: format!("VPN disconnected ({sig})"),
+            });
+        }
+        return Ok(());
+    }
     let net_guard = match setup_res {
         Ok(ng) => ng,
         Err(e) => {
@@ -635,7 +701,9 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         let reason = session
             .pump_session(tun_c, metrics_c, &mut pump_disc_rx)
             .await;
-        session.logout().await;
+        if should_logout_after_pump(&reason) {
+            session.logout().await;
+        }
         reason
     });
 
@@ -742,9 +810,8 @@ fn detect_invoking_cgroup(_allowed_uid: u32) -> Option<String> {
 fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    let line = read_line_capped_zeroized(io::stdin().lock(), MAX_PROMPT_LINE_BYTES, "stdin line")?;
+    Ok(line.map(|mut s| std::mem::take(&mut *s)).unwrap_or_default())
 }
 
 fn prompt_secret(prompt: &str) -> Result<String> {
@@ -786,4 +853,113 @@ fn print_banner(
     println!("  rusty-vpnclient attach <pid>");
     println!("  rusty-vpnclient status | ps | down");
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_should_logout_after_pump() {
+        assert!(!should_logout_after_pump("disconnected by user"));
+        assert!(should_logout_after_pump("TLS tunnel closed: unexpected EOF"));
+        assert!(should_logout_after_pump(
+            "Host route to VPN gateway changed (now dev=wlan0 src=None); reconnecting immediately..."
+        ));
+    }
+
+    #[test]
+    fn test_read_line_capped_zeroized_bounds_and_utf8() {
+        assert!(read_line_capped_zeroized(Cursor::new(b""), 16, "test")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            read_line_capped_zeroized(Cursor::new(b"\n"), 16, "test")
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            ""
+        );
+        assert_eq!(
+            read_line_capped_zeroized(Cursor::new(b"secret\r\n"), 16, "test")
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "secret"
+        );
+        let exact_lf = format!("{}\n", "a".repeat(16));
+        assert_eq!(
+            read_line_capped_zeroized(Cursor::new(exact_lf.as_bytes()), 16, "test")
+                .unwrap()
+                .unwrap()
+                .len(),
+            16
+        );
+        let exact_crlf = format!("{}\r\n", "b".repeat(16));
+        assert_eq!(
+            read_line_capped_zeroized(Cursor::new(exact_crlf.as_bytes()), 16, "test")
+                .unwrap()
+                .unwrap()
+                .len(),
+            16
+        );
+        let too_long = format!("{}\n", "c".repeat(17));
+        assert!(read_line_capped_zeroized(Cursor::new(too_long.as_bytes()), 16, "test").is_err());
+        let too_long_no_nl = "d".repeat(17);
+        assert!(
+            read_line_capped_zeroized(Cursor::new(too_long_no_nl.as_bytes()), 16, "test").is_err()
+        );
+        assert!(
+            read_line_capped_zeroized(Cursor::new(&[0xffu8, 0xfe, b'\n'][..]), 16, "test").is_err()
+        );
+    }
+
+    #[test]
+    fn test_ui_bridge_inbound_debug_redacts_and_zeroizes() {
+        let mut msg = UiBridgeInbound::Credentials {
+            password: Some("pw-secret".into()),
+            otp: Some("123456".into()),
+            cookie: Some("ck-secret".into()),
+            wg_private_key: Some("wg-priv".into()),
+            wg_preshared_key: Some("wg-psk".into()),
+        };
+        let dbg = format!("{msg:?}");
+        for s in ["pw-secret", "123456", "ck-secret", "wg-priv", "wg-psk"] {
+            assert!(!dbg.contains(s), "Debug leaked {s}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+        msg.zeroize();
+        if let UiBridgeInbound::Credentials {
+            password,
+            otp,
+            cookie,
+            wg_private_key,
+            wg_preshared_key,
+        } = &msg
+        {
+            for field in [password, otp, cookie, wg_private_key, wg_preshared_key] {
+                assert_eq!(field.as_deref(), Some(""));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_bridge_line_capped_errors_and_timeout() {
+        let mut reader = BufReader::new(Cursor::new(b"0123456789abcdef\n".to_vec()));
+        assert!(read_bridge_line_capped(&mut reader, 8, None).await.is_err());
+
+        let mut bad_utf8 = BufReader::new(Cursor::new(vec![0xff, 0xfe, b'\n']));
+        let err = read_bridge_line_capped(&mut bad_utf8, 32, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("UTF-8"));
+
+        let (_tx, rx) = tokio::io::duplex(64);
+        let mut pending = BufReader::new(rx);
+        let err = read_bridge_line_capped(&mut pending, 32, Some(Duration::from_millis(20)))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"));
+    }
 }

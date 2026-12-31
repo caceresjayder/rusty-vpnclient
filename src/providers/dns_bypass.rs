@@ -473,13 +473,47 @@ pub async fn resolve_via_dns_servers(
     }
 }
 
+async fn resolve_marked_with_host_policy(
+    host: &str,
+    port: u16,
+    host_targets: &[SocketAddr],
+    public_targets: &[SocketAddr],
+    so_mark: Option<u32>,
+) -> Result<SocketAddr> {
+    if !host_targets.is_empty() {
+        return resolve_via_dns_servers(host, port, host_targets, so_mark)
+            .await
+            .with_context(|| match so_mark {
+                Some(mark) => format!(
+                    "marked DNS lookup failed for {host}:{port} against configured host resolvers (refusing public DNS or unmarked fallback while bypass_mark=0x{mark:x} is active)"
+                ),
+                None => format!(
+                    "DNS lookup failed for {host}:{port} against configured host resolvers (refusing public DNS fallback)"
+                ),
+            });
+    }
+
+    debug!(
+        "no non-loopback host DNS servers available for {host}:{port}; trying public fallback resolvers"
+    );
+    resolve_via_dns_servers(host, port, public_targets, so_mark)
+        .await
+        .with_context(|| match so_mark {
+            Some(mark) => format!(
+                "marked DNS lookup failed for {host}:{port} (refusing unmarked fallback while bypass_mark=0x{mark:x} is active)"
+            ),
+            None => format!("DNS lookup failed for {host}:{port}"),
+        })
+}
+
 /// Resolves a VPN gateway address safely, bypassing VPN `output_nat` and `rvpn0` routing
 /// via `SO_MARK = bypass_mark` when active.
 ///
-/// Only queries host resolvers first; falls back to `1.1.1.1`/`8.8.8.8` solely when host
-/// resolvers are unavailable or fail without returning `NXDOMAIN`. Never falls back to an
-/// unmarked system resolver when `bypass_mark` is active (`Some(m)` with `m != 0`), preventing
-/// tunnel capture/routing loops.
+/// Queries host resolvers first; only falls back to `1.1.1.1`/`8.8.8.8` when no non-loopback
+/// host resolvers are configured. Never falls back to public DNS when host resolvers exist
+/// (avoiding leaking internal/split-horizon gateway hostnames on NODATA, SERVFAIL, REFUSED,
+/// NXDOMAIN, or timeouts), and never falls back to an unmarked system resolver when
+/// `bypass_mark` is active (`Some(m)` with `m != 0`), preventing tunnel capture/routing loops.
 pub async fn resolve_gateway_addr_marked(
     host: &str,
     port: u16,
@@ -500,34 +534,19 @@ pub async fn resolve_gateway_addr_marked(
                 .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, 53)))
                 .collect();
 
-        if !host_targets.is_empty() {
-            match resolve_via_dns_servers(clean_host, port, &host_targets, Some(mark)).await {
-                Ok(addr) => return Ok(addr),
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    if msg.contains("NXDOMAIN") {
-                        return Err(e);
-                    }
-                    warn!(
-                        "host bypass DNS lookup for {host}:{port} failed ({msg}); trying public fallback resolvers"
-                    );
-                }
-            }
-        } else {
-            debug!(
-                "no non-loopback host DNS servers available for {host}:{port}; trying public fallback resolvers"
-            );
-        }
-
         let public_targets: Vec<SocketAddr> = PUBLIC_FALLBACK_DNS
             .into_iter()
             .map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, 53)))
             .collect();
-        return resolve_via_dns_servers(clean_host, port, &public_targets, Some(mark))
-            .await
-            .with_context(|| {
-                format!("marked DNS lookup failed for {host}:{port} (refusing unmarked fallback while bypass_mark=0x{mark:x} is active)")
-            });
+
+        return resolve_marked_with_host_policy(
+            clean_host,
+            port,
+            &host_targets,
+            &public_targets,
+            Some(mark),
+        )
+        .await;
     }
 
     resolve_gateway_addr(host, port).await
@@ -667,5 +686,87 @@ fe80::1 vpn.example.local
         assert_eq!(cached, fb);
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_host_resolver_errors_never_fall_back_to_public_dns() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+        let host_rcode = Arc::new(AtomicU8::new(0));
+        let host_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_addr = host_srv.local_addr().unwrap();
+        let host_srv_c = Arc::clone(&host_srv);
+        let host_rcode_c = Arc::clone(&host_rcode);
+        let host_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = host_srv_c.recv_from(&mut buf).await {
+                if n >= 12 {
+                    let mut resp = buf[..n].to_vec();
+                    resp[2] = 0x81;
+                    resp[3] = 0x80 | (host_rcode_c.load(Ordering::SeqCst) & 0x0f);
+                    resp[6..8].copy_from_slice(&0u16.to_be_bytes());
+                    let _ = host_srv_c.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let saw_public = Arc::new(AtomicBool::new(false));
+        let pub_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let pub_addr = pub_srv.local_addr().unwrap();
+        let pub_srv_c = Arc::clone(&pub_srv);
+        let saw_public_c = Arc::clone(&saw_public);
+        let pub_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = pub_srv_c.recv_from(&mut buf).await {
+                if n >= 12 {
+                    saw_public_c.store(true, Ordering::SeqCst);
+                    let mut resp = buf[..n].to_vec();
+                    resp[2] = 0x81;
+                    resp[3] = 0x80;
+                    resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&[0xc0, 0x0c]);
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&4u16.to_be_bytes());
+                    resp.extend_from_slice(&[203, 0, 113, 55]);
+                    let _ = pub_srv_c.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        // NODATA (0), SERVFAIL (2), NXDOMAIN (3), REFUSED (5) must all fail without querying public fallback.
+        for rcode in [0u8, 2, 3, 5] {
+            host_rcode.store(rcode, Ordering::SeqCst);
+            let res = resolve_marked_with_host_policy(
+                "gw.corp.internal",
+                443,
+                &[host_addr],
+                &[pub_addr],
+                None,
+            )
+            .await;
+            assert!(res.is_err(), "expected error for rcode={rcode}");
+            assert!(
+                !saw_public.load(Ordering::SeqCst),
+                "public fallback must not be queried on host resolver rcode={rcode}"
+            );
+        }
+
+        // Only when no host resolvers are configured should public fallback be used.
+        let got = resolve_marked_with_host_policy(
+            "gw.corp.internal",
+            443,
+            &[],
+            &[pub_addr],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, SocketAddr::from(([203, 0, 113, 55], 443)));
+        assert!(saw_public.load(Ordering::SeqCst));
+
+        host_task.abort();
+        pub_task.abort();
     }
 }

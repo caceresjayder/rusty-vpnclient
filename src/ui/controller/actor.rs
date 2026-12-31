@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use zeroize::Zeroize;
 
 use crate::config::{
     canonicalize_mapped_cidrs, load_config, save_config, validate_profile_name, AppConfig,
-    ProfileConfig, VpnProvider, CURRENT_CONFIG_VERSION,
+    ProfileConfig, VpnProvider, CURRENT_CONFIG_VERSION, DEFAULT_SOCKET_PATH,
 };
 use crate::ipc::{send_ipc_request, IpcRequest, IpcResponse};
 use crate::keyring::{SecretKind, SystemKeyring};
@@ -43,6 +44,67 @@ fn primary_secret_kind(provider: VpnProvider) -> SecretKind {
     } else {
         SecretKind::Password
     }
+}
+
+fn action_mutates_keyring(action: &SecretAction) -> bool {
+    match action {
+        SecretAction::Save(val) => !val.expose_secret().is_empty(),
+        SecretAction::Clear => true,
+        SecretAction::KeepExisting => false,
+    }
+}
+
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_busy_flag(flag: &Arc<AtomicBool>) -> Option<BusyGuard> {
+    if flag.swap(true, Ordering::SeqCst) {
+        None
+    } else {
+        Some(BusyGuard(Arc::clone(flag)))
+    }
+}
+
+fn should_update_active_socket_on_save(
+    saved_name: &str,
+    prev_default: Option<&str>,
+    effective_default: bool,
+    prev_socket: Option<&Path>,
+    prev_default_socket: Option<&Path>,
+    cur_active_socket: &Path,
+) -> bool {
+    if prev_default.is_none() && effective_default {
+        true
+    } else if prev_default == Some(saved_name) {
+        prev_socket == Some(cur_active_socket)
+    } else {
+        prev_socket == Some(cur_active_socket) && prev_default_socket != Some(cur_active_socket)
+    }
+}
+
+fn next_active_socket_on_delete(
+    deleted_name: &str,
+    deleted_socket: Option<&Path>,
+    prev_default: Option<&str>,
+    prev_default_socket: Option<&Path>,
+    new_default_socket: Option<&Path>,
+    cur_active_socket: &Path,
+) -> Option<PathBuf> {
+    let deleted_was_active = deleted_socket == Some(cur_active_socket)
+        && (prev_default == Some(deleted_name) || prev_default_socket != Some(cur_active_socket));
+    if !deleted_was_active {
+        return None;
+    }
+    let next_sock = new_default_socket
+        .filter(|p| validate_ipc_socket_path(p).is_ok())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
+    Some(next_sock)
 }
 
 fn sorted_first_profile(cfg: &AppConfig) -> Option<String> {
@@ -288,6 +350,9 @@ pub(crate) async fn run_command_actor(
     ev_tx: mpsc::Sender<UiEvent>,
     ctx: egui::Context,
 ) {
+    let update_busy = Arc::new(AtomicBool::new(false));
+    let install_busy = Arc::new(AtomicBool::new(false));
+
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             UiCommand::CheckForUpdates => {
@@ -299,9 +364,34 @@ pub(crate) async fn run_command_actor(
                 });
             }
             UiCommand::SelfUpdate { target_tag } => {
+                let Some(update_guard) = try_acquire_busy_flag(&update_busy) else {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: false,
+                            text: "Update already in progress.".to_string(),
+                        },
+                    );
+                    continue;
+                };
+                if install_busy.load(Ordering::SeqCst) {
+                    let msg = "Installation is already in progress; wait for it to finish before updating.".to_string();
+                    emit(&ev_tx, &ctx, UiEvent::UpdateFinished(Err(msg.clone())));
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: true,
+                            text: msg,
+                        },
+                    );
+                    continue;
+                }
                 let ev = ev_tx.clone();
                 let ctx_c = ctx.clone();
                 tokio::spawn(async move {
+                    let _busy = update_guard;
                     let res = perform_self_update(&target_tag, ElevationMethod::Pkexec, |msg| {
                         emit(&ev, &ctx_c, UiEvent::UpdateProgress(msg));
                     })
@@ -338,9 +428,32 @@ pub(crate) async fn run_command_actor(
                 });
             }
             UiCommand::InstallDaemon => {
+                if update_busy.load(Ordering::SeqCst) {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: false,
+                            text: "Update is already in progress; wait for it to finish before installing.".to_string(),
+                        },
+                    );
+                    continue;
+                }
+                let Some(install_guard) = try_acquire_busy_flag(&install_busy) else {
+                    emit(
+                        &ev_tx,
+                        &ctx,
+                        UiEvent::Notice {
+                            is_error: false,
+                            text: "Installation already in progress.".to_string(),
+                        },
+                    );
+                    continue;
+                };
                 let ev = ev_tx.clone();
                 let ctx_c = ctx.clone();
                 tokio::spawn(async move {
+                    let _busy = install_guard;
                     match run_pkexec_install_daemon().await {
                         Ok(()) => {
                             let installed = tokio::task::spawn_blocking(is_daemon_unit_installed)
@@ -463,8 +576,13 @@ async fn handle_serialized_command(
                 Err(e) => (false, Some(format!("{e:#}"))),
             };
 
-            *state.config.write().await = cfg.clone();
-            *state.last_config_mtime.lock().await = mtime;
+            {
+                let mut cfg_guard = state.config.write().await;
+                let mut mtime_guard = state.last_config_mtime.lock().await;
+                *cfg_guard = cfg.clone();
+                *mtime_guard = mtime;
+                super::poller::bump_config_gen();
+            }
             emit(
                 ev_tx,
                 ctx,
@@ -569,8 +687,14 @@ async fn handle_serialized_command(
             };
 
             let cfg_path = state.config_path.read().await.clone();
-            let cfg_snapshot = {
+            let (cfg_snapshot, prev_default, prev_socket, prev_default_socket) = {
                 let mut cfg = state.config.write().await;
+                let prev_default = cfg.default_profile.clone();
+                let prev_socket = cfg.profiles.get(&name).map(|p| PathBuf::from(&p.socket_path));
+                let prev_default_socket = prev_default
+                    .as_deref()
+                    .and_then(|d| cfg.profiles.get(d))
+                    .map(|p| PathBuf::from(&p.socket_path));
                 let mut next = cfg.clone();
                 next.profiles.insert(name.clone(), profile.clone());
                 if set_default || next.default_profile.is_none() {
@@ -580,7 +704,8 @@ async fn handle_serialized_command(
                     Ok(mtime) => {
                         *cfg = next.clone();
                         *state.last_config_mtime.lock().await = mtime;
-                        next
+                        super::poller::bump_config_gen();
+                        (next, prev_default, prev_socket, prev_default_socket)
                     }
                     Err(e) => {
                         emit(
@@ -596,14 +721,30 @@ async fn handle_serialized_command(
                 }
             };
             let effective_default = cfg_snapshot.default_profile.as_deref() == Some(name.as_str());
-            *state.active_socket.write().await = PathBuf::from(&profile.socket_path);
+            {
+                let mut active_sock = state.active_socket.write().await;
+                if should_update_active_socket_on_save(
+                    &name,
+                    prev_default.as_deref(),
+                    effective_default,
+                    prev_socket.as_deref(),
+                    prev_default_socket.as_deref(),
+                    active_sock.as_path(),
+                ) {
+                    *active_sock = PathBuf::from(&profile.socket_path);
+                }
+            }
 
             let user = profile.username.as_deref().unwrap_or("");
             let host = profile.host.as_deref().unwrap_or("");
 
-            let secret_updated = !matches!(password_action, SecretAction::KeepExisting)
-                || !matches!(wg_private_key_action, SecretAction::KeepExisting)
-                || !matches!(wg_preshared_key_action, SecretAction::KeepExisting);
+            let primary_action = if profile.provider == VpnProvider::WireGuard {
+                &wg_private_key_action
+            } else {
+                &password_action
+            };
+            let secret_updated = action_mutates_keyring(primary_action)
+                || action_mutates_keyring(&wg_preshared_key_action);
             let wants_mutation = secret_updated;
 
             let (has_secret, has_wg_psk, keyring_err) = match get_or_connect_keyring(&state).await {
@@ -695,8 +836,14 @@ async fn handle_serialized_command(
 
         UiCommand::DeleteProfile { name } => {
             let cfg_path = state.config_path.read().await.clone();
-            let new_default = {
+            let (new_default, prev_default, prev_default_socket, deleted_socket, new_default_socket) = {
                 let mut cfg = state.config.write().await;
+                let prev_default = cfg.default_profile.clone();
+                let prev_default_socket = prev_default
+                    .as_deref()
+                    .and_then(|d| cfg.profiles.get(d))
+                    .map(|p| PathBuf::from(&p.socket_path));
+                let deleted_socket = cfg.profiles.get(&name).map(|p| PathBuf::from(&p.socket_path));
                 let mut next = cfg.clone();
                 next.profiles.remove(&name);
                 if next.default_profile.as_deref() == Some(name.as_str()) {
@@ -705,9 +852,14 @@ async fn handle_serialized_command(
                 match save_config_blocking(cfg_path, next.clone()).await {
                     Ok(mtime) => {
                         let def = next.default_profile.clone();
+                        let def_sock = def
+                            .as_deref()
+                            .and_then(|d| next.profiles.get(d))
+                            .map(|p| PathBuf::from(&p.socket_path));
                         *cfg = next;
                         *state.last_config_mtime.lock().await = mtime;
-                        def
+                        super::poller::bump_config_gen();
+                        (def, prev_default, prev_default_socket, deleted_socket, def_sock)
                     }
                     Err(e) => {
                         emit(
@@ -722,6 +874,19 @@ async fn handle_serialized_command(
                     }
                 }
             };
+            {
+                let mut active_sock = state.active_socket.write().await;
+                if let Some(next_sock) = next_active_socket_on_delete(
+                    &name,
+                    deleted_socket.as_deref(),
+                    prev_default.as_deref(),
+                    prev_default_socket.as_deref(),
+                    new_default_socket.as_deref(),
+                    active_sock.as_path(),
+                ) {
+                    *active_sock = next_sock;
+                }
+            }
 
             let keyring_err = match get_or_connect_keyring(&state).await {
                 Ok(kr) => kr.delete_all_profile_secrets(&name).await.err(),
@@ -758,6 +923,7 @@ async fn handle_serialized_command(
                 Ok(mtime) => {
                     *cfg = next;
                     *state.last_config_mtime.lock().await = mtime;
+                    super::poller::bump_config_gen();
                     emit(
                         ev_tx,
                         ctx,
@@ -829,6 +995,14 @@ async fn handle_serialized_command(
                     emit(
                         ev_tx,
                         ctx,
+                        UiEvent::StatusUpdated {
+                            status: None,
+                            procs: Vec::new(),
+                        },
+                    );
+                    emit(
+                        ev_tx,
+                        ctx,
                         UiEvent::Notice {
                             is_error: true,
                             text: format!("{e:#}"),
@@ -853,6 +1027,14 @@ async fn handle_serialized_command(
                 .await
             };
             if let Err(e) = res {
+                emit(
+                    ev_tx,
+                    ctx,
+                    UiEvent::StatusUpdated {
+                        status: None,
+                        procs: Vec::new(),
+                    },
+                );
                 emit(
                     ev_tx,
                     ctx,
@@ -1240,5 +1422,122 @@ async fn handle_serialized_command(
         UiCommand::CheckForUpdates | UiCommand::SelfUpdate { .. } | UiCommand::InstallDaemon => {
             unreachable!("dispatched as background tasks in run_command_actor")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_action_mutates_keyring_ignores_empty_save() {
+        assert!(!action_mutates_keyring(&SecretAction::KeepExisting));
+        assert!(!action_mutates_keyring(&SecretAction::Save(SecretString::from(""))));
+        assert!(action_mutates_keyring(&SecretAction::Save(SecretString::from("pw"))));
+        assert!(action_mutates_keyring(&SecretAction::Clear));
+    }
+
+    #[test]
+    fn test_try_acquire_busy_flag_guards_and_releases() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let g1 = try_acquire_busy_flag(&flag);
+        assert!(g1.is_some());
+        assert!(try_acquire_busy_flag(&flag).is_none());
+        drop(g1);
+        assert!(try_acquire_busy_flag(&flag).is_some());
+    }
+
+    #[test]
+    fn test_active_socket_updates_on_save_and_delete() {
+        let work_sock = Path::new("/run/rusty-vpnclient/work.sock");
+        let work2_sock = Path::new("/run/rusty-vpnclient/work2.sock");
+        let home_sock = Path::new("/run/rusty-vpnclient/home.sock");
+        let shared = Path::new(DEFAULT_SOCKET_PATH);
+
+        // First profile in empty config updates active_socket.
+        assert!(should_update_active_socket_on_save("work", None, true, None, None, shared));
+        // Saving a non-active profile preserves active_socket even if set_default is requested.
+        assert!(!should_update_active_socket_on_save(
+            "home",
+            Some("work"),
+            true,
+            Some(home_sock),
+            Some(work_sock),
+            work_sock,
+        ));
+        // Saving a non-default profile sharing default's socket must not hijack active_socket.
+        assert!(!should_update_active_socket_on_save(
+            "home",
+            Some("work"),
+            false,
+            Some(shared),
+            Some(shared),
+            shared,
+        ));
+        // Saving the active default profile updates active_socket.
+        assert!(should_update_active_socket_on_save(
+            "work",
+            Some("work"),
+            true,
+            Some(work_sock),
+            Some(work_sock),
+            work_sock,
+        ));
+        // Saving a connected non-default profile with its own socket updates active_socket.
+        assert!(should_update_active_socket_on_save(
+            "home",
+            Some("work"),
+            false,
+            Some(home_sock),
+            Some(work_sock),
+            home_sock,
+        ));
+        // Saving default while another profile is active leaves active_socket alone.
+        assert!(!should_update_active_socket_on_save(
+            "work",
+            Some("work"),
+            true,
+            Some(work_sock),
+            Some(work_sock),
+            home_sock,
+        ));
+        let _ = work2_sock;
+
+        // Deleting non-active profile preserves active_socket.
+        assert_eq!(
+            next_active_socket_on_delete(
+                "home",
+                Some(home_sock),
+                Some("work"),
+                Some(work_sock),
+                Some(work_sock),
+                work_sock,
+            ),
+            None
+        );
+        // Deleting active profile switches to new default socket.
+        assert_eq!(
+            next_active_socket_on_delete(
+                "work",
+                Some(work_sock),
+                Some("work"),
+                Some(work_sock),
+                Some(home_sock),
+                work_sock,
+            ),
+            Some(home_sock.to_path_buf())
+        );
+        // Deleting last active profile resets to DEFAULT_SOCKET_PATH.
+        assert_eq!(
+            next_active_socket_on_delete(
+                "work",
+                Some(work_sock),
+                Some("work"),
+                Some(work_sock),
+                None,
+                work_sock,
+            ),
+            Some(PathBuf::from(DEFAULT_SOCKET_PATH))
+        );
     }
 }

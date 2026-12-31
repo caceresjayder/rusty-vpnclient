@@ -153,11 +153,13 @@ impl StreamTunnelHandler for F5StreamHandler<'_> {
 }
 
 fn extract_mrh_session(cookies: &[(String, String)]) -> Option<String> {
-    cookies
-        .iter()
-        .rev()
-        .find(|(k, v)| k == "MRHSession" && !v.is_empty() && v != "deleted")
-        .map(|(_, v)| v.clone())
+    let (_, val) = cookies.iter().rev().find(|(k, _)| k == "MRHSession")?;
+    let trimmed = val.trim();
+    (!trimmed.is_empty()
+        && trimmed != "\"\""
+        && !trimmed.eq_ignore_ascii_case("null")
+        && !trimmed.eq_ignore_ascii_case("deleted"))
+    .then(|| val.clone())
 }
 
 /// Detects an actual F5 2FA/OTP HTML form input instead of matching arbitrary words like "token"
@@ -238,6 +240,7 @@ impl F5Session {
             tok
         } else {
             let mut jar = Vec::new();
+            let mut pre_auth_mrh: Vec<Zeroizing<String>> = Vec::new();
             if let Ok(pre) = send_http_request(
                 &ep,
                 "GET",
@@ -250,7 +253,11 @@ impl F5Session {
             )
             .await
             {
-                merge_cookies(&mut jar, pre.set_cookies());
+                let pre_cookies = pre.set_cookies();
+                if let Some(m) = extract_mrh_session(&pre_cookies) {
+                    pre_auth_mrh.push(Zeroizing::new(m));
+                }
+                merge_cookies(&mut jar, pre_cookies);
             }
 
             let login_body = Zeroizing::new(format!(
@@ -277,6 +284,9 @@ impl F5Session {
             }
             let step1_cookies = resp.set_cookies();
             let step1_mrh = extract_mrh_session(&step1_cookies);
+            if let Some(ref m) = step1_mrh {
+                pre_auth_mrh.push(Zeroizing::new(m.clone()));
+            }
             merge_cookies(&mut jar, step1_cookies);
 
             let body_lower = String::from_utf8_lossy(&resp.body).to_ascii_lowercase();
@@ -307,8 +317,20 @@ impl F5Session {
                 if r2.status >= 400 {
                     bail!("F5 2FA /my.policy returned HTTP {}", r2.status);
                 }
-                // Only accept a fresh MRHSession issued by step 2 (reject stale pre-auth cookies).
-                extract_mrh_session(&r2.set_cookies())
+                if r2.status == 200 {
+                    let r2_body_lower = String::from_utf8_lossy(&r2.body).to_ascii_lowercase();
+                    if has_f5_2fa_form(&r2_body_lower) {
+                        bail!("F5 2FA failed: gateway re-presented the 2FA challenge");
+                    }
+                }
+                // Only accept a fresh MRHSession issued by step 2 (reject stale/re-echoed pre-auth cookies).
+                let fresh = extract_mrh_session(&r2.set_cookies());
+                if let Some(ref tok) = fresh {
+                    if pre_auth_mrh.iter().any(|old| old.as_str() == tok.as_str()) {
+                        bail!("F5 2FA failed: gateway re-echoed pre-auth MRHSession cookie");
+                    }
+                }
+                fresh
             } else {
                 step1_mrh
             };
@@ -528,5 +550,27 @@ mod tests {
         assert!(has_f5_2fa_form(
             "<form><input type=\"password\" name='otp'></form>"
         ));
+    }
+
+    #[test]
+    fn test_extract_mrh_session_rejects_deleted_null_empty_after_valid() {
+        let cookies = vec![
+            ("MRHSession".into(), "deleted".into()),
+            ("OTHER".into(), "x".into()),
+            ("MRHSession".into(), "fresh-tok".into()),
+        ];
+        assert_eq!(extract_mrh_session(&cookies).as_deref(), Some("fresh-tok"));
+
+        for clearing in ["", "\"\"", "null", "NULL", "deleted", "DELETED"] {
+            let valid_then_cleared = vec![
+                ("MRHSession".into(), "fresh-tok".into()),
+                ("MRHSession".into(), clearing.into()),
+            ];
+            assert_eq!(
+                extract_mrh_session(&valid_then_cleared),
+                None,
+                "expected MRHSession cleared by {clearing:?} to be rejected"
+            );
+        }
     }
 }

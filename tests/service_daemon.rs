@@ -355,6 +355,41 @@ fn test_retry_policy_backoff_and_systemd_unit() {
         "/etc/control.sock",
     )
     .is_err());
+    assert!(render_systemd_unit(
+        Path::new("/usr/local/bin/rusty-vpnclient"),
+        1000,
+        1000,
+        "/run/$X/control.sock",
+    )
+    .is_err());
+    assert!(render_systemd_unit(
+        Path::new("/usr/local/bin/rusty-vpnclient"),
+        1000,
+        1000,
+        "/run/./rusty-vpnclient/control.sock",
+    )
+    .is_err());
+    assert!(render_systemd_unit(
+        Path::new("/usr/local/bin/rusty-vpnclient"),
+        1000,
+        1000,
+        "/home/alice/control.sock",
+    )
+    .is_err());
+    assert!(render_systemd_unit(
+        Path::new("/usr/local/bin/rusty-vpnclient"),
+        1000,
+        1000,
+        "/run/user/1000/control.sock",
+    )
+    .is_err());
+    assert!(render_systemd_unit(
+        Path::new("/usr/local/bin/rusty-vpnclient"),
+        1000,
+        1000,
+        "/run/user/1000/rusty-vpnclient/control.sock",
+    )
+    .is_ok());
 }
 
 #[tokio::test]
@@ -532,7 +567,7 @@ fn test_detach_rejects_pid_outside_vpn_cgroup() {
         gid: my_gid,
     };
     let fake_vpn_cg = format!("rusty-vpnclient-nonexistent-cg-{}", my_pid);
-    let resp = detach_pid_checked(&fake_vpn_cg, cred, my_pid, false, "", None, my_uid, true);
+    let resp = detach_pid_checked(&fake_vpn_cg, None, cred, my_pid, false, "", None, my_uid, true);
     match resp {
         IpcResponse::Error { message } => {
             assert!(
@@ -541,6 +576,27 @@ fn test_detach_rejects_pid_outside_vpn_cgroup() {
             );
         }
         other => panic!("expected Error detaching PID outside VPN cgroup, got {other:?}"),
+    }
+
+    let resp_ino = detach_pid_checked(
+        &fake_vpn_cg,
+        Some(12345),
+        cred,
+        my_pid,
+        false,
+        "",
+        None,
+        my_uid,
+        true,
+    );
+    match resp_ino {
+        IpcResponse::Error { message } => {
+            assert!(
+                !message.contains("not inside VPN cgroup"),
+                "expected inode check before membership check, got: {message}"
+            );
+        }
+        other => panic!("expected Error from cgroup_ino check, got {other:?}"),
     }
 }
 

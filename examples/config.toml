@@ -2,6 +2,7 @@
 # Supported providers: "fortinet" | "wireguard" | "anyconnect" | "globalprotect" | "f5"
 # Passwords and WireGuard keys are stored securely in the System Keyring, never here.
 
+config_version = 2
 default_profile = "work"
 
 [profiles.work]

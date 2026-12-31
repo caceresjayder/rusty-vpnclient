@@ -148,6 +148,7 @@ pub fn parse_first_question(pkt: &[u8]) -> Option<DnsQuestion> {
 
 /// Encodes a dotted domain name into RFC 1035 wire format, rejecting empty labels,
 /// labels > 63 bytes, or total wire length > 255 bytes.
+#[cfg(test)]
 pub fn encode_qname_checked(name: &str) -> Option<Vec<u8>> {
     let trimmed = name.trim_end_matches('.');
     if trimmed.is_empty() {
@@ -169,6 +170,7 @@ pub fn encode_qname_checked(name: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(test)]
 pub fn encode_qname(name: &str) -> Vec<u8> {
     encode_qname_checked(name).unwrap_or_else(|| {
         let mut out = Vec::with_capacity(name.len() + 2);
@@ -272,11 +274,82 @@ pub fn client_edns_udp_payload_size(query: &[u8], question_end: usize) -> usize 
     512
 }
 
+/// Encodes a dotted domain name that may contain RFC 1035 `\DDD` decimal escapes
+/// (as emitted by `read_qname`) directly into raw wire-format labels without truncation.
+/// Rejects malformed escapes, empty labels, labels > 63 bytes, or wire length > 255 bytes.
+pub(crate) fn encode_qname_unescaped_checked(name: &str) -> Option<Vec<u8>> {
+    let trimmed = name.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Some(vec![0]);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    let mut i = 0usize;
+    let mut label = Vec::with_capacity(MAX_DNS_LABEL_LEN);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'.' {
+            if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
+                return None;
+            }
+            if out.len() + 1 + label.len() >= MAX_DNS_NAME_WIRE_LEN {
+                return None;
+            }
+            out.push(label.len() as u8);
+            out.extend_from_slice(&label);
+            label.clear();
+            i += 1;
+            continue;
+        }
+        let raw = if b == b'\\' {
+            if i + 3 >= bytes.len() {
+                return None;
+            }
+            let (d0, d1, d2) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+            if !(d0.is_ascii_digit() && d1.is_ascii_digit() && d2.is_ascii_digit()) {
+                return None;
+            }
+            let val = (d0 - b'0') as u16 * 100 + (d1 - b'0') as u16 * 10 + (d2 - b'0') as u16;
+            if val > u8::MAX as u16 {
+                return None;
+            }
+            i += 4;
+            val as u8
+        } else {
+            i += 1;
+            b
+        };
+        if label.len() >= MAX_DNS_LABEL_LEN {
+            return None;
+        }
+        label.push(raw);
+    }
+    if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
+        return None;
+    }
+    if out.len() + 1 + label.len() >= MAX_DNS_NAME_WIRE_LEN {
+        return None;
+    }
+    out.push(label.len() as u8);
+    out.extend_from_slice(&label);
+    out.push(0);
+    Some(out)
+}
+
 /// Builds a modified query replacing the single-label QNAME with `<label>.<suffix>`,
-/// preserving header flags, ID, and any trailing OPT/EDNS records.
-pub fn rewrite_query_name(query: &[u8], q: &DnsQuestion, new_qname: &str) -> Vec<u8> {
-    let encoded = encode_qname(new_qname);
-    let mut out = Vec::with_capacity(DNS_HEADER_LEN + encoded.len() + 4 + query.len().saturating_sub(q.question_end));
+/// preserving raw escaped `\DDD` label bytes, header flags, ID, and trailing OPT/EDNS records.
+/// Returns `None` if `q` bounds are invalid or `new_qname` fails checked RFC 1035 encoding.
+pub fn rewrite_query_name(query: &[u8], q: &DnsQuestion, new_qname: &str) -> Option<Vec<u8>> {
+    if query.len() < DNS_HEADER_LEN
+        || q.question_end < DNS_HEADER_LEN + 5
+        || q.question_end > query.len()
+    {
+        return None;
+    }
+    let encoded = encode_qname_unescaped_checked(new_qname)?;
+    let mut out = Vec::with_capacity(
+        DNS_HEADER_LEN + encoded.len() + 4 + query.len().saturating_sub(q.question_end),
+    );
     out.extend_from_slice(&query[..DNS_HEADER_LEN]);
     out.extend_from_slice(&encoded);
     out.extend_from_slice(&q.qtype.to_be_bytes());
@@ -284,7 +357,7 @@ pub fn rewrite_query_name(query: &[u8], q: &DnsQuestion, new_qname: &str) -> Vec
     if q.question_end < query.len() {
         out.extend_from_slice(&query[q.question_end..]);
     }
-    out
+    Some(out)
 }
 
 fn build_truncated_reply(orig_query: &[u8], orig_q_wire: &[u8], orig_q: &DnsQuestion, up_flags: u8) -> Vec<u8> {
@@ -345,7 +418,7 @@ pub(crate) fn rewrite_suffix_response_with_limit(
 
     let ancount = u16::from_be_bytes([upstream_resp[6], upstream_resp[7]]);
     let new_ancount = ancount.checked_add(1)?;
-    let target_wire = encode_qname_checked(expanded_qname)?;
+    let target_wire = encode_qname_unescaped_checked(expanded_qname)?;
     let target_len = u16::try_from(target_wire.len()).ok()?;
 
     let packet_cap = max_udp_size
@@ -461,4 +534,100 @@ pub(crate) fn rewrite_suffix_response_with_limit(
         return None;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_query(id: u16, label: &[u8], qtype: u16) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&id.to_be_bytes());
+        pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label);
+        pkt.push(0);
+        pkt.extend_from_slice(&qtype.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn test_rewrite_query_name_preserves_raw_bytes_and_trailing_edns() {
+        // Non-ASCII 0xff, embedded dot '.', and backslash '\\' survive round-trip verbatim.
+        let mut q = raw_query(0x1122, b"a.\xff\\b", 1);
+        let opt = [0x00, 0x00, 41, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        q[11] = 1;
+        q.extend_from_slice(&opt);
+        let parsed = parse_first_question(&q).unwrap();
+        assert_eq!(parsed.qname, "a\\046\\255\\092b");
+
+        let expanded = format!("{}.corp.local", parsed.qname);
+        let rewritten = rewrite_query_name(&q, &parsed, &expanded).unwrap();
+        let (wire, after) = read_qname_wire(&rewritten, DNS_HEADER_LEN).unwrap();
+        assert_eq!(
+            wire,
+            vec![
+                5, b'a', b'.', 0xff, b'\\', b'b', 4, b'c', b'o', b'r', b'p', 5, b'l', b'o', b'c',
+                b'a', b'l', 0
+            ]
+        );
+        assert_eq!(&rewritten[after..after + 4], &[0, 1, 0, 1]);
+        assert_eq!(&rewritten[after + 4..], &opt);
+
+        // Synthetic CNAME target in rewrite_suffix_response matches the raw-byte query.
+        let mut up = rewritten.clone();
+        up[2] = 0x81;
+        up[3] = 0x80;
+        up[7] = 1;
+        up[11] = 0;
+        up.truncate(after + 4);
+        up.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 7]);
+        let resp = rewrite_suffix_response(&q, &parsed, &expanded, &up).unwrap();
+        assert!(resp.windows(wire.len()).any(|w| w == wire.as_slice()));
+    }
+
+    #[test]
+    fn test_rewrite_query_name_escaped_length_and_oversized_rejection() {
+        // 20 raw 0xff bytes escape to 80 ASCII chars (>63), yet valid raw label length is 20.
+        let raw_label = [0xffu8; 20];
+        let q = raw_query(0x3344, &raw_label, 1);
+        let parsed = parse_first_question(&q).unwrap();
+        assert_eq!(parsed.qname.len(), 80);
+
+        let expanded = format!("{}.corp.local", parsed.qname);
+        let rewritten = rewrite_query_name(&q, &parsed, &expanded).unwrap();
+        let (wire, _) = read_qname_wire(&rewritten, DNS_HEADER_LEN).unwrap();
+        assert_eq!(wire[0], 20);
+        assert_eq!(&wire[1..21], &raw_label);
+
+        // Oversized label (>63 bytes) and oversized wire name (>255 bytes) return None.
+        assert!(rewrite_query_name(&q, &parsed, &format!("{}.corp", "a".repeat(64))).is_none());
+        let long_suffix = format!(
+            "{}.{}.{}.{}",
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60),
+            "e".repeat(60)
+        );
+        assert!(rewrite_query_name(&q, &parsed, &format!("longhostlabel.{long_suffix}")).is_none());
+
+        // Malformed escapes, empty labels, and invalid question_end return None.
+        for bad in ["a\\999.corp", "a\\12.corp", "a\\abc.corp", "a..b"] {
+            assert!(
+                rewrite_query_name(&q, &parsed, bad).is_none(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        let bad_q = DnsQuestion {
+            question_end: q.len() + 1,
+            ..parsed.clone()
+        };
+        assert!(rewrite_query_name(&q, &bad_q, "host.corp").is_none());
+        let short_q = DnsQuestion {
+            question_end: DNS_HEADER_LEN,
+            ..parsed
+        };
+        assert!(rewrite_query_name(&q, &short_q, "host.corp").is_none());
+    }
 }

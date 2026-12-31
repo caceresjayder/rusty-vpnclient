@@ -1,12 +1,12 @@
 use std::fs;
 use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::ui::apps::cmdline::resolve_executable_path;
 use crate::ui::apps::terminals::detect_terminal_kind;
 use crate::ui::apps::{expand_tilde, is_snap_shim_target, user_home_dir};
-use crate::ui::common::{ensure_dir_chain_nofollow, fstat_fd};
+use crate::ui::common::{ensure_dir_chain_nofollow, ensure_dir_chain_with_anchor, fstat_fd};
 
 fn read_script_prefix(path: &Path, limit: usize) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
@@ -238,30 +238,60 @@ fn is_browser_launch(argv: &[String]) -> bool {
     false
 }
 
-fn ensure_dir_0700_nofollow(dir: &Path) -> bool {
+fn is_refused_dir_under_home(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    match (comps.next(), comps.next()) {
+        (None, _) => true,
+        (Some(Component::Normal(p)), None) if p == ".config" => true,
+        _ => false,
+    }
+}
+
+fn has_only_normal_components(rel: &Path) -> bool {
+    rel.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn ensure_dir_0700_nofollow_with_home(dir: &Path, home_opt: Option<&Path>) -> bool {
     let euid = unsafe { libc::geteuid() };
-    let anchor = user_home_dir().filter(|home| dir.starts_with(home));
+    let home_match = home_opt.and_then(|home| {
+        if let Ok(rel) = dir.strip_prefix(home) {
+            return Some((home.to_path_buf(), rel.to_path_buf(), true));
+        }
+        let canon_home = fs::canonicalize(home).ok()?;
+        if let Ok(rel) = dir.strip_prefix(&canon_home) {
+            return Some((canon_home, rel.to_path_buf(), false));
+        }
+        None
+    });
 
     let tmp = std::env::temp_dir();
-    let (base, rel) = if let Some(ref home) = anchor {
-        match dir.strip_prefix(home) {
-            Ok(rel) => (home.as_path(), rel),
-            Err(_) => return false,
+    let (base, rel, trusted_home_anchor) = if let Some((home_base, rel, is_anchor)) = home_match {
+        if !has_only_normal_components(&rel) || is_refused_dir_under_home(&rel) {
+            return false;
         }
+        (home_base, rel, is_anchor)
     } else if dir.is_absolute() {
-        if let Ok(rel) = dir.strip_prefix(&tmp) {
-            (tmp.as_path(), rel)
+        let (base, rel) = if let Ok(rel) = dir.strip_prefix(&tmp) {
+            (tmp.clone(), rel.to_path_buf())
+        } else if let Ok(rel) = dir.strip_prefix("/") {
+            (PathBuf::from("/"), rel.to_path_buf())
         } else {
-            match dir.strip_prefix("/") {
-                Ok(rel) => (Path::new("/"), rel),
-                Err(_) => return false,
-            }
+            return false;
+        };
+        if rel.components().next().is_none() || !has_only_normal_components(&rel) {
+            return false;
         }
+        (base, rel, false)
     } else {
         return false;
     };
 
-    let Ok(dirfd) = ensure_dir_chain_nofollow(base, rel, 0o700, None) else {
+    let dirfd_res = if trusted_home_anchor {
+        ensure_dir_chain_with_anchor(&base, &rel, 0o700, None)
+    } else {
+        ensure_dir_chain_nofollow(&base, &rel, 0o700, None)
+    };
+    let Ok(dirfd) = dirfd_res else {
         return false;
     };
     let Ok(st) = fstat_fd(&dirfd) else {
@@ -274,6 +304,11 @@ fn ensure_dir_0700_nofollow(dir: &Path) -> bool {
         return unsafe { libc::fchmod(dirfd.as_raw_fd(), 0o700) } == 0;
     }
     true
+}
+
+fn ensure_dir_0700_nofollow(dir: &Path) -> bool {
+    let home = user_home_dir();
+    ensure_dir_0700_nofollow_with_home(dir, home.as_deref())
 }
 
 /// Ensures isolated browser `--profile` / `--user-data-dir` directories exist with mode `0700`
@@ -468,5 +503,49 @@ mod tests {
         assert!(!is_self_scoping_app_command(&["curl".into()]));
         assert!(!is_self_scoping_app_command(&["/bin/bash".into()]));
         assert!(!is_self_scoping_app_command(&["ssh".into()]));
+    }
+
+    #[test]
+    fn test_ensure_dir_0700_refuses_home_and_dot_config_and_allows_subdir() {
+        let tmp = TestTempDir::new("scoping-protected-home");
+        let real_home = tmp.0.join("real-home");
+        let dot_config = real_home.join(".config");
+        let sub_prof = dot_config.join("browser-vpn");
+        fs::create_dir_all(&dot_config).unwrap();
+        fs::set_permissions(&real_home, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dot_config, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sym_home = tmp.0.join("sym-home");
+        std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+
+        // Refuse $HOME and $HOME/.config via symlinked or canonical paths.
+        assert!(!ensure_dir_0700_nofollow_with_home(&sym_home, Some(&sym_home)));
+        assert!(!ensure_dir_0700_nofollow_with_home(&sym_home.join(".config"), Some(&sym_home)));
+        assert!(!ensure_dir_0700_nofollow_with_home(&real_home, Some(&sym_home)));
+        assert!(!ensure_dir_0700_nofollow_with_home(&dot_config, Some(&sym_home)));
+        assert!(!ensure_dir_0700_nofollow_with_home(Path::new("/"), Some(&sym_home)));
+        assert_eq!(
+            fs::metadata(&real_home).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&dot_config).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Allow subdir under symlinked $HOME and chmod only that subdir to 0700.
+        assert!(ensure_dir_0700_nofollow_with_home(
+            &sym_home.join(".config/browser-vpn"),
+            Some(&sym_home),
+        ));
+        assert!(sub_prof.is_dir());
+        assert_eq!(
+            fs::metadata(&sub_prof).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&dot_config).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 }

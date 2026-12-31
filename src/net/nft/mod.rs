@@ -151,17 +151,20 @@ mod tests {
             ..base_cfg()
         };
         let s = render_ruleset(&cfg).unwrap();
-        let lo_pos = s.find("ip daddr 127.0.0.0/8 return").unwrap();
-        let gw_rule = "meta nfproto ipv4 meta mark & 0x0000ffff == 0x5651 ip daddr 198.51.100.100 tcp dport 443 return";
+        let route_sec = s.split("chain output_route").nth(1).unwrap();
+        let bypass_pos = route_sec
+            .find("meta mark & 0x0000ffff == 0x5651 ct mark set ct mark & 0xffff0000 | 0x5651 return")
+            .unwrap();
+        let lo_pos = route_sec.find("ip daddr 127.0.0.0/8 return").unwrap();
         let cidr_rule = "meta nfproto ipv4 ct state new ip daddr 10.10.0.0/16 meta mark set meta mark & 0xffff0000 | 0x5650 ct mark set ct mark & 0xffff0000 | 0x5650 return";
         let host_rule = "meta nfproto ipv4 ct state new ip daddr 10.10.1.100/32 meta mark set meta mark & 0xffff0000 | 0x5650 ct mark set ct mark & 0xffff0000 | 0x5650 return";
 
-        let gw_pos = s.find(gw_rule).unwrap();
-        let cidr_pos = s.find(cidr_rule).unwrap();
-        let host_pos = s.find(host_rule).unwrap();
-        assert!(lo_pos < gw_pos);
-        assert!(gw_pos < cidr_pos);
+        let cidr_pos = route_sec.find(cidr_rule).unwrap();
+        let host_pos = route_sec.find(host_rule).unwrap();
+        assert!(bypass_pos < lo_pos);
+        assert!(lo_pos < cidr_pos);
         assert!(cidr_pos < host_pos);
+        assert!(!s.contains("ip daddr 198.51.100.100 tcp dport 443"));
         assert!(!s.contains("meta mark 0"));
 
         let mut bad_cfg = cfg;
@@ -223,20 +226,32 @@ mod tests {
             .unwrap();
         assert!(nat_mark_pos < nat_dnat_pos);
 
-        // Tailscale mark allowed only when bypass_tailscale == true.
-        assert!(s.contains("meta nfproto ipv6 meta mark & 0x00ff0000 == 0x00080000 accept"));
-        assert!(s.contains("ip6 daddr fd7a:115c:a1e0::/48 accept"));
-        assert!(s.contains("        meta nfproto ipv6 reject with icmpv6 admin-prohibited\n"));
+        // Tailscale mark accepted unconditionally at the top of output_filter (IPv4 & IPv6);
+        // no shadowed duplicate IPv6 mark rule is emitted.
+        let filter_sec = s.split("chain output_filter").nth(1).unwrap();
+        let filter_bypass_pos = filter_sec
+            .find("        meta mark & 0x0000ffff == 0x5651 accept\n")
+            .unwrap();
+        let filter_ts_pos = filter_sec
+            .find("        meta mark & 0x00ff0000 == 0x00080000 accept\n")
+            .unwrap();
+        let filter_invalid_pos = filter_sec
+            .find("        ct state invalid,untracked drop\n")
+            .unwrap();
+        let filter_v6_reject_pos = filter_sec
+            .find("        meta nfproto ipv6 reject with icmpv6 admin-prohibited\n")
+            .unwrap();
+        assert!(filter_bypass_pos < filter_invalid_pos);
+        assert!(filter_ts_pos < filter_invalid_pos);
+        assert!(filter_invalid_pos < filter_v6_reject_pos);
+        assert!(!filter_sec.contains("meta nfproto ipv6 meta mark & 0x00ff0000 == 0x00080000 accept"));
+        assert!(filter_sec.contains("ip6 daddr fd7a:115c:a1e0::/48 accept"));
 
         // Full-PC output_filter allows DNATed DNS and VPN cgroup, rejects direct un-DNATed local access,
-        // and drops invalid/untracked packets.
-        let filter_sec = s.split("chain output_filter").nth(1).unwrap();
+        // drops invalid/untracked packets, and omits shadowed gateway IP:port rules.
         assert!(filter_sec.contains("ct status dnat ip daddr 127.0.0.1 udp dport 53531 accept"));
         assert!(filter_sec.contains("ip daddr 127.0.0.1 udp dport 53531 reject"));
-        assert!(filter_sec.contains("        ct state invalid,untracked drop\n"));
-        assert!(filter_sec.contains(
-            "meta nfproto ipv4 meta mark & 0x0000ffff == 0x5651 ip daddr 198.51.100.100 tcp dport 443 accept"
-        ));
+        assert!(!s.contains("ip daddr 198.51.100.100 tcp dport 443"));
 
         let post_sec = s.split("chain postrouting_filter").nth(1).unwrap();
         assert!(post_sec.contains("oifname != { \"lo\", \"rvpn0\" } ct state invalid,untracked drop"));
@@ -259,7 +274,7 @@ mod tests {
         let resolv_ts_s = render_ruleset(&resolv_ts_cfg).unwrap();
         assert!(resolv_ts_s.contains("ip daddr { 127.0.0.53, 100.100.100.100 } udp dport 53 dnat"));
 
-        // UDP gateway (WireGuard) bypasses UDP dport scoped to bypass_fwmark.
+        // UDP gateway (WireGuard) relies on top-level bypass_fwmark rules (no shadowed IP:port duplicates).
         let wg_cfg = NftConfig {
             gateway_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))),
             gateway_port: 51820,
@@ -267,9 +282,9 @@ mod tests {
             ..cfg
         };
         let wg_s = render_ruleset(&wg_cfg).unwrap();
-        assert!(wg_s.contains(
-            "meta nfproto ipv4 meta mark & 0x0000ffff == 0x5651 ip daddr 198.51.100.10 udp dport 51820 return"
-        ));
+        assert!(wg_s.contains("meta mark & 0x0000ffff == 0x5651 ct mark set ct mark & 0xffff0000 | 0x5651 return"));
+        assert!(wg_s.contains("        meta mark & 0x0000ffff == 0x5651 accept\n"));
+        assert!(!wg_s.contains("ip daddr 198.51.100.10 udp dport 51820"));
     }
 
     #[test]
@@ -435,9 +450,15 @@ mod tests {
             ..cfg
         };
         let v6_s = render_ruleset(&v6_cfg).unwrap();
-        assert!(v6_s.contains(
-            "ip6 daddr 2001:db8::1 meta mark & 0x0000ffff == 0x5651 udp dport 51820 accept"
-        ));
+        let v6_filter = v6_s.split("chain output_filter").nth(1).unwrap();
+        let v6_bypass = v6_filter
+            .find("        meta mark & 0x0000ffff == 0x5651 accept\n")
+            .unwrap();
+        let v6_reject = v6_filter
+            .find("        meta nfproto ipv6 reject with icmpv6 admin-prohibited\n")
+            .unwrap();
+        assert!(v6_bypass < v6_reject);
+        assert!(!v6_s.contains("ip6 daddr 2001:db8::1"));
     }
 
     #[test]

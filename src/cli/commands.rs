@@ -10,7 +10,9 @@ use rusty_vpnclient::config::{
     resolve_config_path, VpnProvider, DEFAULT_CGROUP, DEFAULT_FWMARK, DEFAULT_IFACE, DEFAULT_MTU,
     DEFAULT_TABLE, DEFAULT_WG_MTU,
 };
-use rusty_vpnclient::daemon::{run_daemon, DaemonRunOptions};
+use rusty_vpnclient::daemon::{
+    read_line_capped_zeroized, run_daemon, DaemonRunOptions, MAX_PROMPT_LINE_BYTES,
+};
 use rusty_vpnclient::ipc::{
     remove_socket_if_socket, send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, StatusInfo,
 };
@@ -58,22 +60,20 @@ fn warn_plaintext_secret_flags(args: &UpArgs) {
     }
 }
 
-fn read_password_from_stdin() -> Result<Zeroizing<String>> {
-    let mut line = Zeroizing::new(String::new());
-    let n = io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .context("failed reading password from stdin")?;
-    if n == 0 {
+fn read_password_from_stdin_from<R: BufRead>(reader: R) -> Result<Zeroizing<String>> {
+    let Some(line) =
+        read_line_capped_zeroized(reader, MAX_PROMPT_LINE_BYTES, "--password-stdin")?
+    else {
         bail!("--password-stdin was passed, but stdin was empty");
-    }
-    while line.ends_with('\n') || line.ends_with('\r') {
-        line.pop();
-    }
+    };
     if line.is_empty() {
         bail!("--password-stdin received an empty password line");
     }
     Ok(line)
+}
+
+fn read_password_from_stdin() -> Result<Zeroizing<String>> {
+    read_password_from_stdin_from(io::stdin().lock())
 }
 
 pub async fn dispatch_async(cli: Cli) -> Result<()> {
@@ -648,4 +648,32 @@ fn print_status_info(s: &StatusInfo, reconnect_count: u32, auto_reconnect: bool)
         "  Traffic   : TX {} bytes ({} pkts) | RX {} bytes ({} pkts)",
         s.tx_bytes, s.tx_packets, s.rx_bytes, s.rx_packets
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_read_password_from_stdin_capped_and_validation() {
+        assert!(read_password_from_stdin_from(Cursor::new(b"")).is_err());
+        assert!(read_password_from_stdin_from(Cursor::new(b"\n")).is_err());
+        assert!(read_password_from_stdin_from(Cursor::new(b"\r\n")).is_err());
+        assert_eq!(
+            read_password_from_stdin_from(Cursor::new(b"my-secret\r\n"))
+                .unwrap()
+                .as_str(),
+            "my-secret"
+        );
+        let max_pw = format!("{}\n", "x".repeat(MAX_PROMPT_LINE_BYTES));
+        assert_eq!(
+            read_password_from_stdin_from(Cursor::new(max_pw.as_bytes()))
+                .unwrap()
+                .len(),
+            MAX_PROMPT_LINE_BYTES
+        );
+        let over_pw = format!("{}\n", "y".repeat(MAX_PROMPT_LINE_BYTES + 1));
+        assert!(read_password_from_stdin_from(Cursor::new(over_pw.as_bytes())).is_err());
+    }
 }

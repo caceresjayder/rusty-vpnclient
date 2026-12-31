@@ -323,5 +323,23 @@ fn test_serialized_controller_command_ordering() {
     );
     assert_eq!(persisted.profiles["work"].port, 8443);
 
+    handle.send(UiCommand::DeleteProfile {
+        name: "work".into(),
+    });
+    let mut saw_deleted = false;
+    let del_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < del_deadline && !saw_deleted {
+        if let Ok(UiEvent::ProfileDeleted { name, .. }) =
+            ev_rx.recv_timeout(std::time::Duration::from_millis(200))
+        {
+            if name == "work" {
+                saw_deleted = true;
+            }
+        }
+    }
+    assert!(saw_deleted);
+    let after_del = load_config(&cfg_path).unwrap();
+    assert!(!after_del.profiles.contains_key("work"));
+
     rt.shutdown_timeout(std::time::Duration::from_secs(1));
 }

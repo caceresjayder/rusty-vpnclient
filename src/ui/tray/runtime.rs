@@ -35,17 +35,36 @@ use crate::updater::{check_for_updates, ElevationMethod};
 
 const NOTIFY_SEND_CANDIDATES: &[&str] = &["/usr/bin/notify-send", "/bin/notify-send"];
 
-fn load_config_or_default(path: &Path) -> (AppConfig, Option<SystemTime>) {
+fn try_load_config(path: &Path) -> Result<(AppConfig, Option<SystemTime>)> {
+    if !path.exists() {
+        return Ok((AppConfig::default(), None));
+    }
     let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
-    let mut cfg = if path.exists() {
-        load_config(path).unwrap_or_default()
-    } else {
-        AppConfig::default()
-    };
+    let mut cfg = load_config(path)?;
     if cfg.config_version < CURRENT_CONFIG_VERSION {
         let _ = migrate_legacy_saved_apps(&mut cfg.saved_apps);
+        cfg.config_version = CURRENT_CONFIG_VERSION;
     }
-    (cfg, mtime)
+    Ok((cfg, mtime))
+}
+
+fn reload_config_preserving(
+    path: &Path,
+    last_mtime: Option<SystemTime>,
+    force_reload: bool,
+) -> (Option<(AppConfig, Option<SystemTime>)>, Option<String>) {
+    let current_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+    if !force_reload && current_mtime == last_mtime {
+        return (None, None);
+    }
+    match try_load_config(path) {
+        Ok(loaded) => (Some(loaded), None),
+        Err(e) => {
+            let msg = format!("Config error: {e:#}");
+            warn!("failed reloading {}: {msg}", path.display());
+            (None, Some(msg))
+        }
+    }
 }
 
 fn resolve_socket_for_tray(cfg: &AppConfig, override_sock: Option<&Path>) -> PathBuf {
@@ -163,22 +182,16 @@ fn spawn_background_poll(
     tx: mpsc::UnboundedSender<TrayAction>,
 ) {
     tokio::spawn(async move {
-        let (new_cfg, daemon_installed, autostart_enabled) =
+        let ((new_cfg, cfg_err), daemon_installed, autostart_enabled) =
             tokio::task::spawn_blocking(move || {
-                let current_mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
-                let new_cfg = if force_reload || current_mtime != last_mtime {
-                    Some(load_config_or_default(&config_path))
-                } else {
-                    None
-                };
                 (
-                    new_cfg,
+                    reload_config_preserving(&config_path, last_mtime, force_reload),
                     is_daemon_unit_installed(),
                     is_tray_autostart_enabled(),
                 )
             })
             .await
-            .unwrap_or((None, false, false));
+            .unwrap_or(((None, None), false, false));
 
         let phase = poll_daemon_phase(&socket_path).await;
         let _ = tx.send(TrayAction::PollFinished {
@@ -187,6 +200,12 @@ fn spawn_background_poll(
             autostart_enabled,
             phase,
         });
+        if let Some(msg) = cfg_err {
+            let _ = tx.send(TrayAction::ActionFinished {
+                notice: Some(msg),
+                refresh_phase: false,
+            });
+        }
     });
 }
 
@@ -337,10 +356,10 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
     };
 
     let cfg_path_init = config_path.clone();
-    let ((mut cfg, mut last_mtime), mut autostart_enabled, mut daemon_installed, cached_defaults) =
+    let (init_cfg_res, mut autostart_enabled, mut daemon_installed, cached_defaults) =
         tokio::task::spawn_blocking(move || {
             (
-                load_config_or_default(&cfg_path_init),
+                try_load_config(&cfg_path_init),
                 is_tray_autostart_enabled(),
                 is_daemon_unit_installed(),
                 default_saved_apps(),
@@ -349,9 +368,18 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
         .await
         .context("tray startup task panicked")?;
 
+    let ((mut cfg, mut last_mtime), mut last_notice) = match init_cfg_res {
+        Ok(loaded) => (loaded, None),
+        Err(e) => {
+            let msg = format!("Config error: {e:#}");
+            warn!("failed loading {}: {msg}", config_path.display());
+            send_desktop_notification("Rusty VPNClient", &msg);
+            ((AppConfig::default(), None), Some(msg))
+        }
+    };
+
     let initial_sock = resolve_socket_for_tray(&cfg, socket_override.as_deref());
     let mut last_phase = poll_daemon_phase(&initial_sock).await;
-    let mut last_notice: Option<String> = None;
     let mut update_available: Option<String> = None;
     let mut update_busy = false;
     let mut poll_in_flight = false;
@@ -367,6 +395,7 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
     );
     initial_tray.phase = last_phase.clone();
     initial_tray.daemon_installed = daemon_installed;
+    initial_tray.last_notice = last_notice.clone();
     let mut last_visual = build_visual_snapshot(
         &cfg,
         &cached_defaults,
@@ -449,11 +478,21 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                         if let Some((c, mt)) = new_cfg {
                             cfg = c;
                             last_mtime = mt;
+                            if last_notice
+                                .as_deref()
+                                .is_some_and(|n| n.starts_with("Config error:"))
+                            {
+                                last_notice = None;
+                            }
                         }
                         daemon_installed = installed;
                         autostart_enabled = autostart;
                         last_phase = phase;
-                        if matches!(last_phase, Some(ConnectionPhase::Connected(_))) {
+                        if matches!(last_phase, Some(ConnectionPhase::Connected(_)))
+                            && !last_notice
+                                .as_deref()
+                                .is_some_and(|n| n.starts_with("Config error:"))
+                        {
                             last_notice = None;
                         }
                     }
@@ -487,11 +526,25 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                         let sock_ov = socket_override.clone();
                         let tx = action_tx_loop.clone();
                         tokio::spawn(async move {
-                            let (new_cfg, new_mtime) = tokio::task::spawn_blocking(move || {
-                                load_config_or_default(&cfg_path)
+                            let cfg_path_err = cfg_path.clone();
+                            let load_res = tokio::task::spawn_blocking(move || {
+                                try_load_config(&cfg_path)
                             })
                             .await
-                            .unwrap_or_default();
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("config load task panicked: {e}")));
+                            let (new_cfg, new_mtime) = match load_res {
+                                Ok(loaded) => loaded,
+                                Err(e) => {
+                                    let msg = format!("Config error: {e:#}");
+                                    warn!("tray connect aborted due to {}: {msg}", cfg_path_err.display());
+                                    send_desktop_notification("Rusty VPNClient", &msg);
+                                    let _ = tx.send(TrayAction::ActionFinished {
+                                        notice: Some(msg),
+                                        refresh_phase: false,
+                                    });
+                                    return;
+                                }
+                            };
                             let notice = match connect_profile_from_tray(
                                 &name,
                                 &new_cfg,
@@ -621,7 +674,19 @@ pub async fn run_tray(config_path: PathBuf, socket_override: Option<PathBuf>) ->
                         );
                         let tx = action_tx_loop.clone();
                         tokio::task::spawn_blocking(move || {
-                            let (mut new_cfg, mut new_mtime) = load_config_or_default(&cfg_path);
+                            let (mut new_cfg, mut new_mtime) = match try_load_config(&cfg_path) {
+                                Ok(loaded) => loaded,
+                                Err(e) => {
+                                    let msg = format!("Config error: {e:#}");
+                                    warn!("tray toggle aborted due to {}: {msg}", cfg_path.display());
+                                    send_desktop_notification("Rusty VPNClient", &msg);
+                                    let _ = tx.send(TrayAction::ActionFinished {
+                                        notice: Some(msg),
+                                        refresh_phase: false,
+                                    });
+                                    return;
+                                }
+                            };
                             let mut sorted_names: Vec<String> =
                                 new_cfg.profiles.keys().cloned().collect();
                             sorted_names.sort();
@@ -1046,5 +1111,31 @@ mod tests {
         assert_eq!(socks.len(), 2);
         assert!(socks.contains(&PathBuf::from(DEFAULT_SOCKET_PATH)));
         assert!(socks.contains(&PathBuf::from("/run/rusty-vpnclient/custom.sock")));
+    }
+
+    #[test]
+    fn test_reload_config_preserving_keeps_last_good_on_parse_error() {
+        let tmp = crate::ui::common::tests::TestTempDir::new("tray-cfg-err");
+        let cfg_path = tmp.0.join("config.toml");
+
+        // Missing file returns empty default cleanly.
+        let (missing_cfg, missing_err) = reload_config_preserving(&cfg_path, None, true);
+        assert!(missing_cfg.is_some());
+        assert!(missing_err.is_none());
+
+        // Corrupt TOML returns None (preserving caller's last good config) and surfaces error.
+        fs::write(&cfg_path, "this is not valid = [toml").unwrap();
+        let (bad_cfg, bad_err) = reload_config_preserving(&cfg_path, None, true);
+        assert!(bad_cfg.is_none());
+        assert!(bad_err
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Config error:")));
+
+        // Fixing the file reloads cleanly.
+        save_config(&cfg_path, &AppConfig::default()).unwrap();
+        let (good_cfg, good_err) = reload_config_preserving(&cfg_path, None, true);
+        assert!(good_cfg.is_some());
+        assert!(good_err.is_none());
+        assert_eq!(good_cfg.unwrap().0.config_version, CURRENT_CONFIG_VERSION);
     }
 }

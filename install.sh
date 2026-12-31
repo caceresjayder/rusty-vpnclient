@@ -122,20 +122,20 @@ verify_sha256() {
 
 verify_provenance() {
     tarball_path="$1"
+    tag="$2"
     gh_bin=""
     if [ -x /usr/bin/gh ]; then
         gh_bin="/usr/bin/gh"
     elif [ -x /usr/local/bin/gh ]; then
         gh_bin="/usr/local/bin/gh"
-    elif command -v gh >/dev/null 2>&1; then
-        gh_bin="$(command -v gh)"
     fi
 
     if [ -n "$gh_bin" ] && "$gh_bin" attestation --help >/dev/null 2>&1; then
-        log "Verifying GitHub build-provenance attestation via ${gh_bin}..."
+        log "Verifying GitHub build-provenance attestation via ${gh_bin} (ref: refs/tags/${tag})..."
         if ! "$gh_bin" attestation verify "$tarball_path" \
             --repo "$REPO" \
-            --signer-workflow "${REPO}/.github/workflows/release.yml"; then
+            --signer-workflow "${REPO}/.github/workflows/release.yml" \
+            --source-ref "refs/tags/${tag}"; then
             err "GitHub build-provenance attestation verification failed for $tarball_path"
         fi
         log "Verified GitHub build-provenance attestation."
@@ -147,7 +147,7 @@ verify_provenance() {
         return 0
     fi
 
-    err "refusing unverified download: GitHub CLI ('gh' >= 2.49 with 'attestation verify') is required to verify build provenance (set RUSTY_VPNCLIENT_ALLOW_UNSIGNED=1 to explicitly opt out)"
+    err "refusing unverified download: trusted GitHub CLI (/usr/bin/gh or /usr/local/bin/gh with 'attestation verify') is required to verify build provenance (set RUSTY_VPNCLIENT_ALLOW_UNSIGNED=1 to explicitly opt out)"
 }
 
 check_archive_safe() {
@@ -204,7 +204,20 @@ case "$ARCH" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+    LATEST_URL="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+    EXPECTED_PREFIX="https://github.com/${REPO}/releases/tag/"
+    case "$LATEST_URL" in
+        "${EXPECTED_PREFIX}"*)
+            TAG="${LATEST_URL#"$EXPECTED_PREFIX"}"
+            TAG="${TAG%%\?*}"
+            TAG="${TAG%%\#*}"
+            ;;
+        *)
+            err "unexpected latest release redirect URL: ${LATEST_URL}"
+            ;;
+    esac
+    validate_version "$TAG"
+    BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 else
     case "$VERSION" in
         v*) TAG="$VERSION" ;;
@@ -214,16 +227,20 @@ else
 fi
 
 TARBALL="rusty-vpnclient-${TARGET}.tar.gz"
-TMPDIR="$(mktemp -d)"
+if [ "$(id -u)" -eq 0 ]; then
+    TMPDIR="$(mktemp -d /tmp/rusty-vpnclient-install.XXXXXX)"
+else
+    TMPDIR="$(mktemp -d)"
+fi
 trap 'rm -rf "$TMPDIR"' EXIT INT TERM HUP
 chmod 0700 "$TMPDIR"
 
-log "Downloading ${TARBALL} (${VERSION}) from ${REPO}..."
-curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${TARBALL}" -o "${TMPDIR}/${TARBALL}"
-curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
+log "Downloading ${TARBALL} (${TAG}) from ${REPO}..."
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE_URL}/${TARBALL}" -o "${TMPDIR}/${TARBALL}"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
 
 verify_sha256 "${TMPDIR}/SHA256SUMS.txt" "$TARBALL" "${TMPDIR}/${TARBALL}"
-verify_provenance "${TMPDIR}/${TARBALL}"
+verify_provenance "${TMPDIR}/${TARBALL}" "$TAG"
 check_archive_safe "${TMPDIR}/${TARBALL}"
 
 EXTRACT_DIR="${TMPDIR}/extract"

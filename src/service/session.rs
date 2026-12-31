@@ -10,6 +10,7 @@ use tracing::{debug, warn};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{bypass_fwmark, canonicalize_mapped_cidrs, ProfileConfig};
+use crate::daemon::should_logout_after_pump;
 use crate::ipc::{format_mode_label, ConnectionPhase, DaemonMetrics, StatusInfo};
 use crate::net::cgroup::list_pids;
 use crate::net::netlink::NetlinkRouteWatcher;
@@ -20,7 +21,48 @@ use crate::providers::tls::{extract_untrusted_cert_fingerprint, TlsVerifyMode};
 use crate::providers::{AuthChallenge, ConnectContext, VpnSession};
 use crate::secret::SecretString;
 use crate::service::retry::{is_retryable_connect_error, ReconnectState};
-use crate::service::ServiceManager;
+use crate::service::{ManagedTuple, ServiceManager};
+
+fn is_lockout_or_rate_limit_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"http 429";
+    let has_http_429 = bytes.windows(needle.len()).enumerate().any(|(i, w)| {
+        w == needle
+            && bytes
+                .get(i + needle.len())
+                .is_none_or(|b| !b.is_ascii_digit())
+    });
+    has_http_429
+        || [
+            "too many",
+            "rate limit",
+            "rate-limit",
+            "ratelimit",
+            "account locked",
+            "account blocked",
+            "authentication blocked",
+            "temporarily blocked",
+            "lockout",
+            "locked out",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
+}
+
+pub(crate) fn should_retry_without_cookie(
+    has_cookie: bool,
+    has_password: bool,
+    disconnected: bool,
+    err_msg: &str,
+) -> bool {
+    !disconnected
+        && has_cookie
+        && has_password
+        && !is_retryable_connect_error(err_msg)
+        && !is_lockout_or_rate_limit_error(err_msg)
+        && extract_untrusted_cert_fingerprint(err_msg).is_none()
+}
 
 pub(crate) struct SessionSecrets {
     pub(crate) password: SecretString,
@@ -215,12 +257,12 @@ pub(crate) async fn run_managed_session(
 
         if let Err(ref err) = session_res {
             let err_msg = format!("{err:#}");
-            if !*cfg.disconnect_rx.borrow()
-                && cookie_for_attempt.is_some()
-                && !cfg.secrets.password.expose_secret().is_empty()
-                && !is_retryable_connect_error(&err_msg)
-                && extract_untrusted_cert_fingerprint(&err_msg).is_none()
-            {
+            if should_retry_without_cookie(
+                cookie_for_attempt.is_some(),
+                !cfg.secrets.password.expose_secret().is_empty(),
+                *cfg.disconnect_rx.borrow(),
+                &err_msg,
+            ) {
                 mgr.push_log("Cached session token expired; re-authenticating with credentials...")
                     .await;
                 cfg.secrets.last_cookie = None;
@@ -356,17 +398,7 @@ pub(crate) async fn run_managed_session(
             match tun_open {
                 Ok(opened) => {
                     let t = Arc::new(opened);
-                    // Register managed resources only after validation + TunDevice::open succeed.
-                    if !mgr
-                        .register_managed_if_current(
-                            session_id,
-                            &cfg.profile.cgroup,
-                            t.name(),
-                            cfg.profile.table,
-                            cfg.profile.fwmark,
-                        )
-                        .await
-                    {
+                    if !mgr.is_session_current(session_id).await || *cfg.disconnect_rx.borrow() {
                         session.logout().await;
                         teardown_guard_preserving_procs(
                             &mgr,
@@ -455,7 +487,7 @@ pub(crate) async fn run_managed_session(
                 .active_session
                 .as_ref()
                 .is_some_and(|s| s.session_id == session_id);
-            if !is_current {
+            if !is_current || *cfg.disconnect_rx.borrow() {
                 drop(guard);
                 session.logout().await;
                 teardown_guard_preserving_procs(
@@ -466,6 +498,15 @@ pub(crate) async fn run_managed_session(
                 )
                 .await;
                 return;
+            }
+            if let Some(ref tun_dev) = tun {
+                // Register the exact session tuple only after NetGuard::setup succeeded.
+                guard.managed_tuples.insert(ManagedTuple {
+                    iface: tun_dev.name().to_string(),
+                    cgroup: cfg.profile.cgroup.clone(),
+                    table: cfg.profile.table,
+                    fwmark: cfg.profile.fwmark,
+                });
             }
             if let Some(ref mut active) = guard.active_session {
                 active.cgroup_ino = Some(cgroup_ino);
@@ -619,8 +660,10 @@ pub(crate) async fn run_managed_session(
             }
         };
 
-        // Always send best-effort gateway logout after pump_session exits or route diverges.
-        session.logout().await;
+        // All 4 TLS providers' pump_session already call logout() on "disconnected by user".
+        if should_logout_after_pump(&drop_reason) {
+            session.logout().await;
+        }
 
         if let Some(ref ng) = net_guard {
             ng.set_tunnel_ready(false);
@@ -708,10 +751,12 @@ async fn wait_for_disconnect(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn wait_for_otp_with_timeout(
     mgr: &Arc<ServiceManager>,
     session_id: u64,
     profile_name: String,
+    gateway: String,
     prompt: String,
     tokeninfo: String,
     disc: &mut watch::Receiver<bool>,
@@ -730,7 +775,7 @@ pub(crate) async fn wait_for_otp_with_timeout(
         active.pending_otp = Some(tx);
         active.reconnect_at = None;
         guard.phase = ConnectionPhase::OtpRequired {
-            profile_name,
+            profile_name: profile_name.clone(),
             prompt,
             tokeninfo,
         };
@@ -753,7 +798,21 @@ pub(crate) async fn wait_for_otp_with_timeout(
         }
         res = rx => {
             match res {
-                Ok(Some(code)) => Ok(code),
+                Ok(Some(code)) => {
+                    let mut guard = mgr.state.lock().await;
+                    if guard
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|s| s.session_id == session_id)
+                        && matches!(guard.phase, ConnectionPhase::OtpRequired { .. })
+                    {
+                        guard.phase = ConnectionPhase::Connecting {
+                            profile_name,
+                            gateway,
+                        };
+                    }
+                    Ok(code)
+                }
                 _ => bail!("2FA cancelled by user"),
             }
         }
@@ -774,6 +833,7 @@ async fn try_connect_once(
     let mut supplied_otp = initial_otp;
     let mgr_c = Arc::clone(mgr);
     let profile_name = cfg.profile_name.clone();
+    let gateway_label = format!("{}:{}", cfg.host, cfg.port);
     let disc_rx = cfg.disconnect_rx.clone();
     let mut cancel_rx = cfg.disconnect_rx.clone();
 
@@ -805,6 +865,7 @@ async fn try_connect_once(
             let pre_otp = supplied_otp.take();
             let mgr_inner = Arc::clone(&mgr_c);
             let pname = profile_name.clone();
+            let gw = gateway_label.clone();
             let mut disc = disc_rx.clone();
             async move {
                 if *disc.borrow() {
@@ -818,6 +879,7 @@ async fn try_connect_once(
                     &mgr_inner,
                     session_id,
                     pname,
+                    gw,
                     chal.prompt,
                     chal.tokeninfo,
                     &mut disc,

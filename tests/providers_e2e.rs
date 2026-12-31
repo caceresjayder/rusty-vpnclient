@@ -1070,6 +1070,117 @@ async fn test_f5_e2e_hdlc_pump_bad_fcs_and_2fa_stale_cookie() {
 }
 
 #[tokio::test]
+async fn test_f5_2fa_step2_rejects_reprompt_reecho_and_deleted_cookie() {
+    use std::sync::atomic::AtomicU8;
+
+    let (cert, key, fp) = create_self_signed();
+    let server_cfg = rustls::ServerConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mode = Arc::new(AtomicU8::new(1));
+    let mode_srv = Arc::clone(&mode);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acc = acceptor.clone();
+            let m = Arc::clone(&mode_srv);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let (req_line, _hdrs, body) = read_http_request(&mut tls).await;
+                if req_line.starts_with("GET /my.policy") {
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: MRHSession=pre-auth-get; Path=/\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                } else if req_line.starts_with("POST /my.policy") {
+                    if !body.contains("_F5_challenge=") {
+                        let html = "<form><input type=\"text\" name=\"_F5_challenge\"></form>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nSet-Cookie: MRHSession=pre-auth-step1; Path=/\r\nContent-Length: {}\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = match m.load(Ordering::SeqCst) {
+                            1 => {
+                                let html =
+                                    "<form><input type=\"text\" name=\"_F5_challenge\"></form>";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nSet-Cookie: MRHSession=f5-fresh-reprompt; Path=/\r\nContent-Length: {}\r\n\r\n{}",
+                                    html.len(),
+                                    html
+                                )
+                            }
+                            2 => "HTTP/1.1 200 OK\r\nSet-Cookie: MRHSession=pre-auth-step1; Path=/\r\nContent-Length: 2\r\n\r\nok".to_string(),
+                            3 => "HTTP/1.1 302 Found\r\nSet-Cookie: MRHSession=f5-fresh; Path=/\r\nSet-Cookie: MRHSession=deleted; Path=/\r\nContent-Length: 0\r\n\r\n".to_string(),
+                            _ => "HTTP/1.1 200 OK\r\nSet-Cookie: MRHSession=pre-auth-get; Path=/\r\nContent-Length: 2\r\n\r\nok".to_string(),
+                        };
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                    }
+                }
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    let prof = ProfileConfig {
+        provider: VpnProvider::F5,
+        host: Some("127.0.0.1".into()),
+        port,
+        username: Some("carol".into()),
+        ..Default::default()
+    };
+
+    for (m, expected_err) in [
+        (1u8, "re-presented"),
+        (2, "re-echoed"),
+        (3, "did not issue MRHSession"),
+        (4, "re-echoed"),
+    ] {
+        mode.store(m, Ordering::SeqCst);
+        let err = F5Session::connect(
+            ConnectContext {
+                profile: prof.clone(),
+                host: "127.0.0.1".into(),
+                port,
+                host_header: format!("127.0.0.1:{port}"),
+                tls_mode: TlsVerifyMode::PinnedSha256(fp),
+                username: "carol".into(),
+                password: "f5-password".into(),
+                pre_cookie: None,
+                wg_private_key: None,
+                wg_preshared_key: None,
+                bypass_mark: None,
+                fallback_addr: None,
+                prefer_fallback_addr: false,
+            },
+            |_| async { Ok("123456".into()) },
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("expected F5 step-2 failure for mode={m}"));
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(expected_err),
+            "mode={m}: expected {expected_err:?} in {msg:?}"
+        );
+    }
+
+    srv.abort();
+}
+
+#[tokio::test]
 async fn test_http_util_caps_overflow_and_crlf_e2e() {
     let (mut c1, mut s1) = tokio::io::duplex(256);
     s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n\r\n")

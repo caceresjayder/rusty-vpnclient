@@ -594,34 +594,36 @@ pub(crate) async fn handle_dns_query_internal(
     if !q.qname.is_empty() && !q.qname.contains('.') && !q.qname.eq_ignore_ascii_case("localhost") {
         if let Some(suffix) = cfg.dns_suffix.as_deref().filter(|s| !s.is_empty()) {
             let expanded = format!("{}.{}", q.qname, suffix.trim_start_matches('.'));
-            let expanded_q: Arc<[u8]> = rewrite_query_name(query, &q, &expanded).into();
-            match forward_to_upstreams_hedged(expanded_q, cfg, use_tcp, state, targets).await {
-                Ok(resp) => {
-                    let rcode = resp.get(3).map(|b| b & 0x0f).unwrap_or(2);
-                    let ancount = if resp.len() >= 8 {
-                        u16::from_be_bytes([resp[6], resp[7]])
-                    } else {
-                        0
-                    };
-                    if rcode == 0 && ancount > 0 {
-                        let max_udp = if use_tcp {
-                            None
+            if let Some(expanded_bytes) = rewrite_query_name(query, &q, &expanded) {
+                let expanded_q: Arc<[u8]> = expanded_bytes.into();
+                match forward_to_upstreams_hedged(expanded_q, cfg, use_tcp, state, targets).await {
+                    Ok(resp) => {
+                        let rcode = resp.get(3).map(|b| b & 0x0f).unwrap_or(2);
+                        let ancount = if resp.len() >= 8 {
+                            u16::from_be_bytes([resp[6], resp[7]])
                         } else {
-                            Some(client_edns_udp_payload_size(query, q.question_end))
+                            0
                         };
-                        if let Some(rewritten) =
-                            rewrite_suffix_response_with_limit(query, &q, &expanded, &resp, max_udp)
-                        {
-                            return Ok(rewritten);
+                        if rcode == 0 && ancount > 0 {
+                            let max_udp = if use_tcp {
+                                None
+                            } else {
+                                Some(client_edns_udp_payload_size(query, q.question_end))
+                            };
+                            if let Some(rewritten) = rewrite_suffix_response_with_limit(
+                                query, &q, &expanded, &resp, max_udp,
+                            ) {
+                                return Ok(rewritten);
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    warn!(
-                        "upstream DNS forward failed for expanded {}: {e:#}",
-                        expanded
-                    );
-                    return Ok(synthesize_servfail_reply(query));
+                    Err(e) => {
+                        warn!(
+                            "upstream DNS forward failed for expanded {}: {e:#}",
+                            expanded
+                        );
+                        return Ok(synthesize_servfail_reply(query));
+                    }
                 }
             }
         }

@@ -1,12 +1,12 @@
 use std::future::Future;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{watch, Semaphore};
-use tokio::task::JoinSet;
+use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
 use crate::ipc::cgroup_auth::{
@@ -24,6 +24,8 @@ use crate::net::cgroup::{list_pids, list_procs};
 /// Shared Unix-socket accept loop used by both foreground and persistent daemons.
 /// Enforces `SO_PEERCRED`, caps concurrency via a semaphore, fast-drops unauthorized peers,
 /// reads bounded zeroized request lines, and drains in-flight client tasks on shutdown.
+/// Lifecycle handlers (`Connect`/`Disconnect`/`CancelAuth`) run in tracked tasks decoupled
+/// from the 3s socket-client abort so session teardown is never orphaned.
 pub async fn run_unix_ipc_loop<F, Fut>(
     listener: UnixListener,
     allowed_uid: u32,
@@ -36,6 +38,7 @@ pub async fn run_unix_ipc_loop<F, Fut>(
 {
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
     let handler = Arc::new(handler);
+    let lifecycle_tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
     let mut clients: JoinSet<()> = JoinSet::new();
 
     loop {
@@ -55,9 +58,10 @@ pub async fn run_unix_ipc_loop<F, Fut>(
                             continue;
                         };
                         let handler_c = Arc::clone(&handler);
+                        let lifecycle_c = Arc::clone(&lifecycle_tasks);
                         clients.spawn(async move {
                             let _permit = permit;
-                            if let Err(e) = handle_unix_client(stream, allowed_uid, handler_c).await {
+                            if let Err(e) = handle_unix_client(stream, allowed_uid, handler_c, lifecycle_c).await {
                                 debug!("{label} IPC client closed: {e:#}");
                             }
                         });
@@ -84,12 +88,32 @@ pub async fn run_unix_ipc_loop<F, Fut>(
             while clients.join_next().await.is_some() {}
         }
     }
+
+    // Finish draining decoupled lifecycle handlers outside the 3s socket client abort window.
+    let pending: Vec<JoinHandle<()>> = {
+        let mut guard = lifecycle_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .drain(..)
+            .filter(|h| !h.is_finished())
+            .collect()
+    };
+    if !pending.is_empty() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        for handle in pending {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() || tokio::time::timeout(rem, handle).await.is_err() {
+                warn!("{label} IPC lifecycle task did not complete within 12s during shutdown");
+                break;
+            }
+        }
+    }
 }
 
 async fn handle_unix_client<F, Fut>(
     stream: UnixStream,
     allowed_uid: u32,
     handler: Arc<F>,
+    lifecycle_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) -> Result<()>
 where
     F: Fn(IpcRequest, PeerCred) -> Fut + Send + Sync + 'static,
@@ -126,7 +150,28 @@ where
     let resp = match serde_json::from_str::<IpcRequest>(&line) {
         Ok(req) => {
             drop(line);
-            handler(req, cred).await
+            let is_lifecycle = matches!(
+                req,
+                IpcRequest::Connect { .. } | IpcRequest::Disconnect | IpcRequest::CancelAuth
+            );
+            if is_lifecycle {
+                let (tx, rx) = oneshot::channel();
+                let fut = handler(req, cred);
+                let handle = tokio::spawn(async move {
+                    let r = fut.await;
+                    let _ = tx.send(r);
+                });
+                {
+                    let mut guard = lifecycle_tasks.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.retain(|h| !h.is_finished());
+                    guard.push(handle);
+                }
+                rx.await.unwrap_or_else(|_| IpcResponse::Error {
+                    message: "IPC lifecycle handler failed".to_string(),
+                })
+            } else {
+                handler(req, cred).await
+            }
         }
         Err(e) => {
             drop(line);
@@ -220,6 +265,7 @@ fn dispatch_blocking(req: IpcRequest, cred: PeerCred, ctx: &IpcServerContext) ->
             ref target_cgroup,
         } => detach_pid_checked(
             &ctx.cgroup,
+            ctx.cgroup_ino,
             cred,
             pid,
             tree,

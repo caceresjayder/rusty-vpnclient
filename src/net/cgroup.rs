@@ -186,16 +186,14 @@ pub fn validate_relative_cgroup_path(rel_cgroup: &str) -> Result<PathBuf> {
 
 fn cgroup_path_matches_uid_scope(rel_path: &Path, allowed_uid: u32) -> bool {
     let mut comps = rel_path.components();
-    if let Some(Component::Normal(first)) = comps.next() {
-        if first == "user.slice" {
-            let expected = format!("user-{allowed_uid}.slice");
-            return match comps.next() {
-                Some(Component::Normal(second)) => second == expected.as_str(),
-                _ => false,
-            };
-        }
-    }
-    true
+    let expected_user_slice = format!("user-{allowed_uid}.slice");
+    matches!(
+        (comps.next(), comps.next()),
+        (
+            Some(Component::Normal(first)),
+            Some(Component::Normal(second)),
+        ) if first == "user.slice" && second == expected_user_slice.as_str()
+    )
 }
 
 pub fn cgroup_dir(name: &str) -> Result<PathBuf> {
@@ -362,10 +360,34 @@ pub fn tracked_procs_path_for_socket(socket_path: &Path) -> PathBuf {
         .join("tracked-procs.json")
 }
 
+const MAX_TRACKED_PROCS_BYTES: usize = 1024 * 1024;
+
+fn read_tracked_procs_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_TRACKED_PROCS_BYTES as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_TRACKED_PROCS_BYTES));
+    file.take((MAX_TRACKED_PROCS_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_TRACKED_PROCS_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
 pub fn load_tracked_procs(path: &Path) -> TrackedProcStore {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<TrackedProcStore>(&s).ok())
+    read_tracked_procs_file(path)
+        .and_then(|bytes| serde_json::from_slice::<TrackedProcStore>(&bytes).ok())
         .unwrap_or_default()
 }
 
@@ -399,6 +421,22 @@ pub fn snapshot_cgroup_tracked_procs(cgroup: &str, allowed_uid: u32) -> Vec<Trac
     out
 }
 
+fn filter_surviving_verified_procs(
+    tracked: &[TrackedProc],
+    allowed_uid: u32,
+) -> Vec<(TrackedProc, VerifiedProc)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tp in tracked {
+        if let Some(vp) = verify_live_proc(tp.pid, allowed_uid, Some(tp.start_ticks)) {
+            if vp.is_still_alive() && seen.insert(tp.clone()) {
+                out.push((tp.clone(), vp));
+            }
+        }
+    }
+    out
+}
+
 /// Keeps only remembered `(pid, start_ticks)` entries whose live process still exists,
 /// matches the recorded start time (preventing PID reuse collisions), and is strictly
 /// owned by `allowed_uid`.
@@ -406,27 +444,49 @@ pub fn filter_surviving_tracked_procs(
     tracked: &[TrackedProc],
     allowed_uid: u32,
 ) -> Vec<TrackedProc> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for tp in tracked {
-        if let Some(vp) = verify_live_proc(tp.pid, allowed_uid, Some(tp.start_ticks)) {
-            if vp.is_still_alive() && seen.insert(tp.clone()) {
-                out.push(tp.clone());
-            }
-        }
-    }
-    out
+    filter_surviving_verified_procs(tracked, allowed_uid)
+        .into_iter()
+        .map(|(tp, _)| tp)
+        .collect()
 }
 
-/// Re-attaches surviving remembered processes (and their live child trees) into `cgroup`,
-/// deduplicating overlapping subtrees and verifying PID identity via `pidfd_open` + single
-/// `/proc` reads. Returns `(newly_reattached_count, surviving_entries)`.
-pub fn reattach_tracked_procs(
-    cgroup: &str,
+fn collect_verified_root_tree<F>(
+    root: &TrackedProc,
+    root_vp: &VerifiedProc,
+    walked_pids: &mut HashSet<u32>,
+    cached_ppid_children: &mut Option<HashMap<u32, Vec<u32>>>,
+    collect_fn: F,
+) -> Option<Vec<u32>>
+where
+    F: FnOnce(u32, &mut HashSet<u32>, &mut Vec<u32>, &mut Option<HashMap<u32, Vec<u32>>>),
+{
+    if !root_vp.is_still_alive() {
+        return None;
+    }
+    let mut tree = Vec::new();
+    collect_fn(root.pid, walked_pids, &mut tree, cached_ppid_children);
+    // Reject the entire subtree if the pinned root exited during traversal, preventing
+    // PID reuse from pulling an unrelated process tree into the VPN cgroup.
+    if !root_vp.is_still_alive() {
+        for p in &tree {
+            walked_pids.remove(p);
+        }
+        return None;
+    }
+    Some(tree)
+}
+
+fn reattach_tracked_procs_with<F, A>(
     allowed_uid: u32,
+    mut already_in: HashSet<u32>,
     tracked: &[TrackedProc],
-) -> (usize, Vec<TrackedProc>) {
-    let mut already_in: HashSet<u32> = list_pids(cgroup).unwrap_or_default().into_iter().collect();
+    mut collect_fn: F,
+    mut attach_fn: A,
+) -> (usize, Vec<TrackedProc>)
+where
+    F: FnMut(u32, &mut HashSet<u32>, &mut Vec<u32>, &mut Option<HashMap<u32, Vec<u32>>>),
+    A: FnMut(u32) -> Result<()>,
+{
     let mut surviving_seen = HashSet::new();
     let mut surviving = Vec::new();
     let mut reattached = 0usize;
@@ -449,17 +509,29 @@ pub fn reattach_tracked_procs(
     let mut tgid_seen = HashSet::new();
     let mut cached_ppid_children: Option<HashMap<u32, Vec<u32>>> = None;
 
-    for root in filter_surviving_tracked_procs(tracked, allowed_uid) {
-        let mut tree = Vec::new();
-        collect_process_tree_into(
-            root.pid,
+    for (root, root_vp) in filter_surviving_verified_procs(tracked, allowed_uid) {
+        let Some(tree) = collect_verified_root_tree(
+            &root,
+            &root_vp,
             &mut walked_pids,
-            &mut tree,
             &mut cached_ppid_children,
-        );
+            &mut collect_fn,
+        ) else {
+            continue;
+        };
         for p in tree {
-            let Some(vp) = verify_live_proc(p, allowed_uid, None) else {
-                continue;
+            let owned_vp;
+            let vp = if p == root.pid {
+                if !root_vp.is_still_alive() {
+                    break;
+                }
+                &root_vp
+            } else {
+                let Some(v) = verify_live_proc(p, allowed_uid, None) else {
+                    continue;
+                };
+                owned_vp = v;
+                &owned_vp
             };
             let tgid = vp.tgid;
             if !tgid_seen.insert(tgid) {
@@ -480,7 +552,7 @@ pub fn reattach_tracked_procs(
             if !vp.is_still_alive() {
                 continue;
             }
-            if add_pid(cgroup, tgid).is_ok() && vp.is_still_alive() {
+            if attach_fn(tgid).is_ok() && vp.is_still_alive() {
                 if already_in.insert(tgid) {
                     reattached += 1;
                 }
@@ -496,6 +568,24 @@ pub fn reattach_tracked_procs(
     }
 
     (reattached, surviving)
+}
+
+/// Re-attaches surviving remembered processes (and their live child trees) into `cgroup`,
+/// deduplicating overlapping subtrees and verifying PID identity via `pidfd_open` + single
+/// `/proc` reads. Returns `(newly_reattached_count, surviving_entries)`.
+pub fn reattach_tracked_procs(
+    cgroup: &str,
+    allowed_uid: u32,
+    tracked: &[TrackedProc],
+) -> (usize, Vec<TrackedProc>) {
+    let already_in: HashSet<u32> = list_pids(cgroup).unwrap_or_default().into_iter().collect();
+    reattach_tracked_procs_with(
+        allowed_uid,
+        already_in,
+        tracked,
+        collect_process_tree_into,
+        |tgid| add_pid(cgroup, tgid),
+    )
 }
 
 pub fn pid_uids(pid: u32) -> Result<PidUids> {
@@ -939,8 +1029,26 @@ mod tests {
 
         let other = Path::new("user.slice/user-2000.slice/session-1.scope");
         let own = Path::new("user.slice/user-1000.slice/session-1.scope");
+        let own_app =
+            Path::new("user.slice/user-1000.slice/user@1000.service/app.slice/snap.foo.scope");
         assert!(!cgroup_path_matches_uid_scope(other, 1000));
         assert!(cgroup_path_matches_uid_scope(own, 1000));
+        assert!(cgroup_path_matches_uid_scope(own_app, 1000));
+
+        // Fail closed outside user.slice/user-<uid>.slice.
+        for outside in [
+            "user.slice",
+            "system.slice/sshd.service",
+            "machine.slice/vm.scope",
+            "init.scope",
+            "rusty-vpnclient-other",
+            "",
+        ] {
+            assert!(
+                !cgroup_path_matches_uid_scope(Path::new(outside), 1000),
+                "expected '{outside}' to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -1115,6 +1223,108 @@ mod tests {
                 start_ticks: st1,
             }]
         );
+
+        // Symlinks and oversized files must be rejected cleanly.
+        let link_path = dir.join("tracked-link.json");
+        std::os::unix::fs::symlink(&path, &link_path).unwrap();
+        assert!(load_tracked_procs(&link_path).by_cgroup.is_empty());
+
+        let big_path = dir.join("tracked-big.json");
+        fs::write(&big_path, vec![b' '; MAX_TRACKED_PROCS_BYTES + 1]).unwrap();
+        assert!(load_tracked_procs(&big_path).by_cgroup.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reattach_tracked_procs_retains_root_pin_and_dedups() {
+        let me = std::process::id();
+        let my_uid = unsafe { libc::getuid() };
+        let my_start = pid_start_ticks(me).unwrap();
+
+        // 1. Wrong root start_ticks must skip collection and attachment entirely.
+        let mut collected = false;
+        let mut attached = Vec::new();
+        let (re, surv) = reattach_tracked_procs_with(
+            my_uid,
+            HashSet::new(),
+            &[TrackedProc {
+                pid: me,
+                start_ticks: my_start.wrapping_add(1),
+            }],
+            |_, _, _, _| collected = true,
+            |pid| {
+                attached.push(pid);
+                Ok(())
+            },
+        );
+        assert_eq!(re, 0);
+        assert!(surv.is_empty());
+        assert!(!collected);
+        assert!(attached.is_empty());
+
+        // 2. If the pinned root exits during tree collection, the entire subtree is rejected
+        //    and walked_pids is rolled back.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let child_start = pid_start_ticks(child_pid).unwrap();
+        let child_vp = verify_live_proc(child_pid, my_uid, Some(child_start)).unwrap();
+        let mut walked = HashSet::new();
+        let mut cache = None;
+        let tree_res = collect_verified_root_tree(
+            &TrackedProc {
+                pid: child_pid,
+                start_ticks: child_start,
+            },
+            &child_vp,
+            &mut walked,
+            &mut cache,
+            |root_pid, visited, order, _| {
+                visited.insert(root_pid);
+                order.push(root_pid);
+                let _ = child.kill();
+                let _ = child.wait();
+            },
+        );
+        assert!(tree_res.is_none());
+        assert!(walked.is_empty());
+
+        // 3. Valid live root is reattached once even when listed multiple times / overlapping.
+        let mut attached_live = Vec::new();
+        let (re_live, surv_live) = reattach_tracked_procs_with(
+            my_uid,
+            HashSet::new(),
+            &[
+                TrackedProc {
+                    pid: me,
+                    start_ticks: my_start,
+                },
+                TrackedProc {
+                    pid: me,
+                    start_ticks: my_start,
+                },
+            ],
+            |root_pid, visited, order, _| {
+                if visited.insert(root_pid) {
+                    order.push(root_pid);
+                }
+            },
+            |pid| {
+                attached_live.push(pid);
+                Ok(())
+            },
+        );
+        assert_eq!(re_live, 1);
+        assert_eq!(attached_live, vec![me]);
+        assert_eq!(
+            surv_live,
+            vec![TrackedProc {
+                pid: me,
+                start_ticks: my_start,
+            }]
+        );
     }
 }

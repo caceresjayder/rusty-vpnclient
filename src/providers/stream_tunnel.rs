@@ -119,6 +119,7 @@ fn promote_queued_writes(
     write_offset: &mut usize,
     need_flush: &mut bool,
     write_deadline: &mut Option<tokio::time::Instant>,
+    write_timeout: Duration,
 ) {
     if *write_offset < in_flight.len() {
         return;
@@ -136,7 +137,7 @@ fn promote_queued_writes(
     if !in_flight.is_empty() {
         *need_flush = true;
         if write_deadline.is_none() {
-            *write_deadline = Some(tokio::time::Instant::now() + WRITE_TIMEOUT);
+            *write_deadline = Some(tokio::time::Instant::now() + write_timeout);
         }
     }
 }
@@ -179,6 +180,37 @@ where
     T: PacketIo,
     H: StreamTunnelHandler,
 {
+    run_stream_tunnel_with_write_timeout(
+        stream,
+        tun,
+        metrics,
+        disconnect_rx,
+        tun_mtu,
+        initial_rx,
+        keepalive_interval,
+        WRITE_TIMEOUT,
+        handler,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stream_tunnel_with_write_timeout<S, T, H>(
+    stream: &mut S,
+    tun: Arc<T>,
+    metrics: Arc<DaemonMetrics>,
+    disconnect_rx: &mut watch::Receiver<bool>,
+    tun_mtu: u16,
+    initial_rx: Vec<u8>,
+    keepalive_interval: Duration,
+    write_timeout: Duration,
+    handler: &mut H,
+) -> String
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: PacketIo,
+    H: StreamTunnelHandler,
+{
     let (mut tls_rx, mut tls_tx) = tokio::io::split(stream);
     let mut rx_buf = RxBuffer::with_initial(initial_rx);
     let mut rx_pkt = Vec::with_capacity(usize::from(tun_mtu).max(2048));
@@ -191,6 +223,7 @@ where
     let mut write_deadline: Option<tokio::time::Instant> = None;
 
     let mut keepalive = tokio::time::interval(keepalive_interval);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await;
 
     // Drain any frames that arrived pipelined with the HTTP upgrade response.
@@ -234,6 +267,7 @@ where
         &mut write_offset,
         &mut need_flush,
         &mut write_deadline,
+        write_timeout,
     );
 
     let reason = loop {
@@ -254,7 +288,7 @@ where
                     std::future::pending::<()>().await;
                 }
             }, if write_deadline.is_some() => {
-                break format!("{} tunnel write timed out after {}s", handler.label(), WRITE_TIMEOUT.as_secs());
+                break format!("{} tunnel write timed out after {}s", handler.label(), write_timeout.as_secs());
             }
             tx_res = async {
                 if has_in_flight {
@@ -269,6 +303,7 @@ where
                     }
                     Ok(Some(n)) => {
                         write_offset += n;
+                        write_deadline = Some(tokio::time::Instant::now() + write_timeout);
                         if write_offset >= in_flight.len() {
                             promote_queued_writes(
                                 &mut ctrl_buf,
@@ -277,6 +312,7 @@ where
                                 &mut write_offset,
                                 &mut need_flush,
                                 &mut write_deadline,
+                                write_timeout,
                             );
                         }
                     }
@@ -334,6 +370,7 @@ where
                             &mut write_offset,
                             &mut need_flush,
                             &mut write_deadline,
+                            write_timeout,
                         );
                         if let Some(reason) = term_reason {
                             flush_disconnect(&mut tls_tx, &mut in_flight, &mut write_offset, &ctrl_buf).await;
@@ -362,6 +399,7 @@ where
                                     &mut write_offset,
                                     &mut need_flush,
                                     &mut write_deadline,
+                                    write_timeout,
                                 );
                             }
                             Ok(false) => {}
@@ -391,6 +429,7 @@ where
                     &mut write_offset,
                     &mut need_flush,
                     &mut write_deadline,
+                    write_timeout,
                 );
             }
         }
@@ -400,4 +439,198 @@ where
         warn!("{} VPN session interrupted: {reason}", handler.label());
     }
     reason
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::sync::{mpsc, Mutex, Notify};
+
+    struct SlowPartialStream {
+        chunk_limit: usize,
+        delay: Duration,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        written: usize,
+        target: usize,
+        done: Arc<Notify>,
+        stall: bool,
+    }
+
+    impl AsyncRead for SlowPartialStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for SlowPartialStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.stall {
+                return Poll::Pending;
+            }
+            if self.sleep.is_none() {
+                self.sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
+            }
+            if let Some(ref mut s) = self.sleep {
+                if s.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+            self.sleep = None;
+            let n = buf.len().min(self.chunk_limit);
+            self.written += n;
+            if self.written >= self.target {
+                self.done.notify_one();
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct QueueTun {
+        rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    }
+
+    impl PacketIo for QueueTun {
+        async fn read_packet<'a>(&'a self, buf: &'a mut [u8]) -> io::Result<usize> {
+            let mut rx = self.rx.lock().await;
+            match rx.recv().await {
+                Some(pkt) => {
+                    let n = pkt.len().min(buf.len());
+                    buf[..n].copy_from_slice(&pkt[..n]);
+                    Ok(n)
+                }
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn write_packet<'a>(&'a self, pkt: &'a [u8]) -> io::Result<usize> {
+            Ok(pkt.len())
+        }
+    }
+
+    struct PassthroughHandler;
+
+    impl StreamTunnelHandler for PassthroughHandler {
+        fn label(&self) -> &'static str {
+            "Test"
+        }
+
+        fn encode_tx_ip(&mut self, ip_pkt: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+            out.extend_from_slice(ip_pkt);
+            Ok(true)
+        }
+
+        fn try_decode_rx(
+            &mut self,
+            _rx_buf: &mut RxBuffer,
+            _rx_pkt: &mut Vec<u8>,
+            _ctrl_out: &mut Vec<u8>,
+        ) -> Result<Option<FrameAction>> {
+            Ok(None)
+        }
+
+        fn on_keepalive_tick(&mut self, _ctrl_out: &mut Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+
+        fn encode_disconnect(&mut self, _ctrl_out: &mut Vec<u8>) {}
+    }
+
+    #[tokio::test]
+    async fn test_sustained_partial_tx_resets_write_deadline() {
+        let (tx, rx) = mpsc::channel(16);
+        let pkt = vec![0x45u8; 20];
+        for _ in 0..8 {
+            tx.send(pkt.clone()).await.unwrap();
+        }
+        drop(tx);
+
+        let done = Arc::new(Notify::new());
+        let mut stream = SlowPartialStream {
+            chunk_limit: 8,
+            delay: Duration::from_millis(15),
+            sleep: None,
+            written: 0,
+            target: 160,
+            done: Arc::clone(&done),
+            stall: false,
+        };
+        let tun = Arc::new(QueueTun { rx: Mutex::new(rx) });
+        let metrics = Arc::new(DaemonMetrics::default());
+        let (disc_tx, mut disc_rx) = watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            let mut handler = PassthroughHandler;
+            run_stream_tunnel_with_write_timeout(
+                &mut stream,
+                tun,
+                metrics,
+                &mut disc_rx,
+                1400,
+                Vec::new(),
+                Duration::from_secs(60),
+                Duration::from_millis(80),
+                &mut handler,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), done.notified())
+            .await
+            .expect("sustained partial TX should finish without timing out");
+        disc_tx.send(true).unwrap();
+        assert_eq!(task.await.unwrap(), "disconnected by user");
+    }
+
+    #[tokio::test]
+    async fn test_stalled_tx_times_out() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(vec![0x45u8; 20]).await.unwrap();
+        drop(tx);
+
+        let mut stream = SlowPartialStream {
+            chunk_limit: 8,
+            delay: Duration::from_millis(15),
+            sleep: None,
+            written: 0,
+            target: 20,
+            done: Arc::new(Notify::new()),
+            stall: true,
+        };
+        let tun = Arc::new(QueueTun { rx: Mutex::new(rx) });
+        let metrics = Arc::new(DaemonMetrics::default());
+        let (_disc_tx, mut disc_rx) = watch::channel(false);
+        let mut handler = PassthroughHandler;
+
+        let reason = run_stream_tunnel_with_write_timeout(
+            &mut stream,
+            tun,
+            metrics,
+            &mut disc_rx,
+            1400,
+            Vec::new(),
+            Duration::from_secs(60),
+            Duration::from_millis(60),
+            &mut handler,
+        )
+        .await;
+        assert!(reason.contains("write timed out"), "unexpected: {reason}");
+    }
 }

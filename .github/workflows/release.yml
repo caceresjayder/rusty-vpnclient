@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -50,6 +49,8 @@ jobs:
         run: cargo test --locked
 
       - name: Build release binary
+        env:
+          RUSTY_VPNCLIENT_RELEASE_PUBKEY: ${{ vars.RELEASE_SIGNING_PUBKEY }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package raw binary, tarball, .deb, and checksums
@@ -59,8 +60,8 @@ jobs:
             echo "Failed to parse version from Cargo.toml" >&2
             exit 1
           fi
-          if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ] && [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${VERSION}" >&2
+          if [ "${GITHUB_REF}" != "refs/tags/v${VERSION}" ]; then
+            echo "Release builds require tag ref refs/tags/v${VERSION} (got ${GITHUB_REF})" >&2
             exit 1
           fi
 
@@ -131,11 +132,24 @@ jobs:
           rm -f release-assets/SHA256SUMS-*.txt
           ls -la release-assets
 
+      - name: Verify release tag matches Cargo.toml
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$VERSION" ] || [ "${GITHUB_REF}" != "refs/tags/v${VERSION}" ]; then
+            echo "Refusing release/attestation: GITHUB_REF (${GITHUB_REF}) != refs/tags/v${VERSION}" >&2
+            exit 1
+          fi
+
       - name: Sign SHA256SUMS.txt (optional Ed25519)
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_SIGNING_PUBKEY: ${{ vars.RELEASE_SIGNING_PUBKEY }}
         run: |
           if [ -n "$RELEASE_SIGNING_KEY" ]; then
+            if [ -z "$RELEASE_SIGNING_PUBKEY" ]; then
+              echo "RELEASE_SIGNING_KEY is set, but vars.RELEASE_SIGNING_PUBKEY is unset (binaries would lack embedded Ed25519 pubkey)." >&2
+              exit 1
+            fi
             KEY_FILE="$(mktemp)"
             trap 'rm -f "$KEY_FILE"' EXIT INT TERM HUP
             chmod 0600 "$KEY_FILE"

@@ -15,8 +15,8 @@ use crate::config::{invoking_user_identity, username_for_uid};
 use crate::net::cgroup::pid_owner_uid;
 use crate::ui::apps::current_exe_sanitized;
 use crate::ui::common::{
-    ensure_dir_chain_nofollow, fstat_fd, open_existing_dir_chain_nofollow, resolve_system_bin,
-    validate_bare_filename,
+    ensure_dir_chain_with_anchor, fstat_fd, open_existing_dir_chain_with_anchor,
+    resolve_system_bin, validate_bare_filename,
 };
 
 const SVG_ICON: &str = include_str!("../../assets/logo.svg");
@@ -40,7 +40,7 @@ fn create_dir_all_owned(dir: &Path, stop_at: &Path, uid: u32, gid: u32) -> Resul
             stop_at.display()
         )
     })?;
-    ensure_dir_chain_nofollow(stop_at, rel, 0o755, Some((uid, gid)))
+    ensure_dir_chain_with_anchor(stop_at, rel, 0o755, Some((uid, gid)))
 }
 
 fn write_file_owned_in_dir(
@@ -129,7 +129,7 @@ fn write_file_owned_in_dir(
 }
 
 fn unlink_in_dir_nofollow(base: &Path, rel_dir: &str, filename: &str) -> Result<bool> {
-    let Some(dirfd) = open_existing_dir_chain_nofollow(base, Path::new(rel_dir))? else {
+    let Some(dirfd) = open_existing_dir_chain_with_anchor(base, Path::new(rel_dir))? else {
         return Ok(false);
     };
     let c_name = validate_bare_filename(filename)?;
@@ -312,7 +312,7 @@ fn read_autostart_hidden_in_dir(dirfd: &OwnedFd, filename: &str) -> Result<Optio
 }
 
 pub fn is_tray_autostart_enabled_in(home: &Path, system_autostart_exists: bool) -> bool {
-    if let Ok(Some(dirfd)) = open_existing_dir_chain_nofollow(home, Path::new(AUTOSTART_REL_DIR)) {
+    if let Ok(Some(dirfd)) = open_existing_dir_chain_with_anchor(home, Path::new(AUTOSTART_REL_DIR)) {
         if let Ok(Some(hidden)) = read_autostart_hidden_in_dir(&dirfd, TRAY_AUTOSTART_NAME) {
             return !hidden;
         }
@@ -371,7 +371,7 @@ pub fn uninstall_tray_autostart_in(
     system_autostart_exists: bool,
 ) -> Result<bool> {
     if system_autostart_exists {
-        if let Some(dirfd) = open_existing_dir_chain_nofollow(home, Path::new(AUTOSTART_REL_DIR))? {
+        if let Some(dirfd) = open_existing_dir_chain_with_anchor(home, Path::new(AUTOSTART_REL_DIR))? {
             if read_autostart_hidden_in_dir(&dirfd, TRAY_AUTOSTART_NAME)? == Some(true) {
                 return Ok(false);
             }
@@ -565,12 +565,16 @@ struct ProcTarget {
     pidfd: Option<OwnedFd>,
 }
 
-fn try_open_pidfd(pid: u32) -> Option<OwnedFd> {
+fn pidfd_open_allows_kill_fallback(raw_os_error: Option<i32>) -> bool {
+    raw_os_error == Some(libc::ENOSYS)
+}
+
+fn try_open_pidfd(pid: u32) -> io::Result<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
     if fd < 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
-    Some(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
 fn capture_proc_target(pid: u32) -> Option<ProcTarget> {
@@ -578,14 +582,18 @@ fn capture_proc_target(pid: u32) -> Option<ProcTarget> {
     if matches!(state, 'Z' | 'X') {
         return None;
     }
-    let pidfd = try_open_pidfd(pid);
-    if pidfd.is_some() {
-        // Re-verify starttime after pidfd_open to avoid PID reuse between stat and open.
-        let (state2, _, starttime2) = proc_stat_info(pid)?;
-        if matches!(state2, 'Z' | 'X') || starttime2 != starttime {
-            return None;
+    let pidfd = match try_open_pidfd(pid) {
+        Ok(fd) => {
+            // Re-verify starttime after pidfd_open to avoid PID reuse between stat and open.
+            let (state2, _, starttime2) = proc_stat_info(pid)?;
+            if matches!(state2, 'Z' | 'X') || starttime2 != starttime {
+                return None;
+            }
+            Some(fd)
         }
-    }
+        Err(e) if pidfd_open_allows_kill_fallback(e.raw_os_error()) => None,
+        Err(_) => return None,
+    };
     Some(ProcTarget {
         pid,
         starttime,
@@ -626,7 +634,21 @@ fn send_signal_to_target(target: &ProcTarget, sig: i32) {
     }
 }
 
-fn verify_exe_is_rusty(pid: u32, uid_filter: Option<u32>) -> bool {
+fn verify_root_exe_fallback(
+    euid: u32,
+    uid_filter: Option<u32>,
+    owner_uid: Option<u32>,
+    comm: &str,
+    is_daemon_cmd: bool,
+) -> bool {
+    euid != 0
+        && uid_filter.is_none()
+        && owner_uid == Some(0)
+        && is_daemon_cmd
+        && comm.trim() == "rusty-vpnclient"
+}
+
+fn verify_exe_is_rusty(pid: u32, uid_filter: Option<u32>, args: &[String]) -> bool {
     match fs::read_link(format!("/proc/{pid}/exe")) {
         Ok(exe_path) => {
             let raw = exe_path.to_string_lossy();
@@ -637,9 +659,13 @@ fn verify_exe_is_rusty(pid: u32, uid_filter: Option<u32>) -> bool {
                 .map(|n| n == "rusty-vpnclient")
                 .unwrap_or(false)
         }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && uid_filter.is_none() => {
-            // Non-root tray checking whether a root daemon exists cannot read /proc/<pid>/exe.
-            pid_owner_uid(pid).ok() == Some(0)
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // Non-root tray checking whether a root daemon exists cannot read /proc/<pid>/exe;
+            // require root owner, daemon argv, and exact /proc/<pid>/comm match.
+            let euid = unsafe { libc::geteuid() };
+            let owner_uid = pid_owner_uid(pid).ok();
+            let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            verify_root_exe_fallback(euid, uid_filter, owner_uid, &comm, is_daemon_cmdline(args))
         }
         Err(_) => false,
     }
@@ -695,6 +721,17 @@ pub fn terminate_pids_gracefully(pids: &[u32], grace: Duration) -> usize {
     terminate_targets(&targets, grace, true)
 }
 
+fn read_proc_cmdline(proc_path: &Path) -> Option<Vec<String>> {
+    let bytes = fs::read(proc_path.join("cmdline")).ok()?;
+    Some(
+        bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect(),
+    )
+}
+
 fn find_rusty_matches(
     uid_filter: Option<u32>,
     matcher: fn(&[String]) -> bool,
@@ -719,17 +756,65 @@ fn find_rusty_matches(
                 continue;
             }
         }
-        let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
+        let Some(args) = read_proc_cmdline(&entry.path()) else {
             continue;
         };
-        let args: Vec<String> = bytes
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect();
-        if matcher(&args) && verify_exe_is_rusty(pid, uid_filter) {
+        if matcher(&args) && verify_exe_is_rusty(pid, uid_filter, &args) {
             out.push((pid, args));
         }
+    }
+    out
+}
+
+fn find_rusty_targets(
+    uid_filter: Option<u32>,
+    matcher: fn(&[String]) -> bool,
+) -> Vec<(ProcTarget, Vec<String>)> {
+    let excluded = ancestor_pids(std::process::id());
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(pid_s) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(pid) = pid_s.parse::<u32>() else {
+            continue;
+        };
+        if excluded.contains(&pid) {
+            continue;
+        }
+        if let Some(uid) = uid_filter {
+            if pid_owner_uid(pid).ok() != Some(uid) {
+                continue;
+            }
+        }
+        let Some(args) = read_proc_cmdline(&entry.path()) else {
+            continue;
+        };
+        if !matcher(&args) {
+            continue;
+        }
+        let Some(target) = capture_proc_target(pid) else {
+            continue;
+        };
+        // Re-verify identity while holding pidfd to eliminate PID-reuse TOCTOU.
+        if let Some(uid) = uid_filter {
+            if pid_owner_uid(pid).ok() != Some(uid) {
+                continue;
+            }
+        }
+        let Some(args2) = read_proc_cmdline(&entry.path()) else {
+            continue;
+        };
+        if !matcher(&args2)
+            || !verify_exe_is_rusty(pid, uid_filter, &args2)
+            || !target_is_alive(&target)
+        {
+            continue;
+        }
+        out.push((target, args2));
     }
     out
 }
@@ -775,16 +860,14 @@ pub fn is_user_tray_running(uid: u32) -> bool {
 /// caller and its ancestors. Sends `SIGTERM` without `SIGKILL` to `run` wrappers so active child
 /// apps are not violently severed while busy shutting down.
 pub fn stop_user_app_processes_for_quit(uid: u32) -> usize {
-    let matches = find_rusty_matches(Some(uid), is_user_app_quit_cmdline);
+    let matches = find_rusty_targets(Some(uid), is_user_app_quit_cmdline);
     let mut ui_tray_targets = Vec::new();
     let mut run_targets = Vec::new();
-    for (pid, args) in matches {
-        if let Some(target) = capture_proc_target(pid) {
-            if is_run_cmdline(&args) {
-                run_targets.push(target);
-            } else {
-                ui_tray_targets.push(target);
-            }
+    for (target, args) in matches {
+        if is_run_cmdline(&args) {
+            run_targets.push(target);
+        } else {
+            ui_tray_targets.push(target);
         }
     }
     let count_ui_tray = terminate_targets(&ui_tray_targets, Duration::from_millis(1500), true);
@@ -1187,5 +1270,90 @@ mod tests {
             .any(|(k, v)| k == "HOME" && v == "/home/alice"));
         assert!(!envs.iter().any(|(k, _)| k.starts_with("SUDO_")));
         assert_eq!(cmd.get_program(), "/usr/bin/systemctl");
+    }
+
+    #[test]
+    fn test_pidfd_open_fallback_only_allows_enosys() {
+        assert!(pidfd_open_allows_kill_fallback(Some(libc::ENOSYS)));
+        assert!(!pidfd_open_allows_kill_fallback(Some(libc::ESRCH)));
+        assert!(!pidfd_open_allows_kill_fallback(Some(libc::EPERM)));
+        assert!(!pidfd_open_allows_kill_fallback(Some(libc::EMFILE)));
+        assert!(!pidfd_open_allows_kill_fallback(Some(libc::EINVAL)));
+        assert!(!pidfd_open_allows_kill_fallback(None));
+    }
+
+    #[test]
+    fn test_verify_root_exe_fallback_is_tightened() {
+        assert!(verify_root_exe_fallback(
+            1000,
+            None,
+            Some(0),
+            "rusty-vpnclient\n",
+            true
+        ));
+        assert!(!verify_root_exe_fallback(
+            0,
+            None,
+            Some(0),
+            "rusty-vpnclient",
+            true
+        ));
+        assert!(!verify_root_exe_fallback(
+            1000,
+            Some(1000),
+            Some(0),
+            "rusty-vpnclient",
+            true
+        ));
+        assert!(!verify_root_exe_fallback(
+            1000,
+            None,
+            Some(1000),
+            "rusty-vpnclient",
+            true
+        ));
+        assert!(!verify_root_exe_fallback(
+            1000,
+            None,
+            Some(0),
+            "python3",
+            true
+        ));
+        assert!(!verify_root_exe_fallback(
+            1000,
+            None,
+            Some(0),
+            "rusty-vpnclient",
+            false
+        ));
+    }
+
+    #[test]
+    fn test_desktop_and_autostart_support_symlinked_home() {
+        let tmp = TestTempDir::new("desktop-symlink-home");
+        let real_home = tmp.0.join("real-home");
+        fs::create_dir(&real_home).unwrap();
+        let sym_home = tmp.0.join("sym-home");
+        std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let bin = Path::new("/usr/local/bin/rusty-vpnclient");
+
+        let (desktop_path, icon_path) = install_desktop_entry_for(&sym_home, uid, gid, bin).unwrap();
+        assert!(desktop_path.exists() && icon_path.exists());
+        let autostart_path = install_tray_autostart_for(&sym_home, uid, gid, bin).unwrap();
+        assert!(autostart_path.exists());
+        assert!(is_tray_autostart_enabled_in(&sym_home, false));
+        assert!(uninstall_tray_autostart_in(&sym_home, uid, gid, false).unwrap());
+        assert!(uninstall_desktop_entry_for(&sym_home).unwrap());
+
+        // Child symlink below symlinked home must still be rejected.
+        let victim = TestTempDir::new("desktop-symlink-home-victim");
+        let apps_dir = real_home.join(".local/share/applications");
+        let _ = fs::remove_dir_all(&apps_dir);
+        fs::create_dir_all(real_home.join(".local/share")).unwrap();
+        std::os::unix::fs::symlink(&victim.0, &apps_dir).unwrap();
+        assert!(install_desktop_entry_for(&sym_home, uid, gid, bin).is_err());
+        assert!(!victim.0.join(DESKTOP_ENTRY_NAME).exists());
     }
 }

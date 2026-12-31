@@ -18,12 +18,13 @@ pub use http::{
 };
 pub use install::{
     apply_staged_update, apply_staged_update_with_options, apply_staged_with_privilege,
-    default_target_user_ids, detect_install_method, parse_systemd_exec_binary, ApplyOptions,
+    apply_staged_with_privilege_options, default_target_user_ids, detect_install_method,
+    parse_systemd_exec_binary, ApplyOptions,
 };
 pub use manifest::{
     decode_ed25519_pubkey, decode_ed25519_signature, parse_sha256sums,
-    validate_attestation_response, verify_ed25519_signature, ReleaseVerification,
-    RELEASE_PUBKEY_ENV, RELEASE_SIGNER_WORKFLOW_PATH,
+    validate_attestation_bundles, validate_attestation_response, verify_ed25519_signature,
+    ReleaseVerification, RELEASE_PUBKEY_ENV, RELEASE_SIGNER_WORKFLOW_PATH,
 };
 pub use semver::{ensure_not_downgrade, validate_tag_name, SemVer};
 
@@ -40,6 +41,7 @@ pub const GITHUB_API_BASE: &str = "https://api.github.com";
 pub const GITHUB_WEB_BASE: &str = "https://github.com";
 
 const RELEASE_NOTES_MAX_CHARS: usize = 4096;
+const MAX_SIG_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchTarget {
@@ -488,31 +490,29 @@ async fn stage_update_with_policy_and_options(
     };
 
     let mut ed25519_verified = false;
-    let mut ed25519_note = String::from("no release Ed25519 public key configured");
+    let ed25519_note = String::from("no release Ed25519 public key configured");
     if let Some(ref pubkey) = configured_pubkey {
         let sig_url = format!("{base_dl}/SHA256SUMS.txt.sig");
-        match https_get_bytes_with_policy(
+        let sig_resp = https_get_bytes_with_policy(
             &sig_url,
             &endpoints.tls_mode,
             &[],
             true,
-            MAX_API_BYTES,
+            MAX_SIG_BYTES,
             policy,
         )
         .await
-        {
-            Ok(sig_resp) if (200..300).contains(&sig_resp.status) => {
-                // Present signature MUST verify validly; never fall back on invalid signature.
-                verify_ed25519_signature(&sums_resp.body, &sig_resp.body, pubkey)?;
-                ed25519_verified = true;
-            }
-            Ok(sig_resp) => {
-                ed25519_note = format!("SHA256SUMS.txt.sig unavailable (HTTP {})", sig_resp.status);
-            }
-            Err(e) => {
-                ed25519_note = format!("failed fetching SHA256SUMS.txt.sig: {e:#}");
-            }
+        .with_context(|| {
+            format!("failed fetching required detached signature SHA256SUMS.txt.sig for {tag}")
+        })?;
+        if !(200..300).contains(&sig_resp.status) {
+            bail!(
+                "refusing update {tag} ({asset_name}): Ed25519 release public key is configured, but SHA256SUMS.txt.sig returned HTTP {}",
+                sig_resp.status
+            );
         }
+        verify_ed25519_signature(&sums_resp.body, &sig_resp.body, pubkey)?;
+        ed25519_verified = true;
     }
 
     // 3. Stage artifact into a private 0700 directory (streaming SHA-256 during download)
@@ -549,87 +549,123 @@ async fn stage_update_with_policy_and_options(
         return Err(e);
     }
 
-    // 4. Require Ed25519 signature OR GitHub build-provenance attestation (fail closed by default)
+    // 4. Require cryptographically verified Ed25519 signature OR `gh attestation verify`
+    //    (never accept unverified GitHub Attestations API JSON on its own).
     let verification = if ed25519_verified {
         ReleaseVerification::Ed25519Signature
     } else {
-        let att_url = format!("{api_base}/repos/{repo}/attestations/sha256:{actual_sha256}");
-        let api_headers = [
-            ("Accept", "application/vnd.github+json"),
-            ("X-GitHub-Api-Version", "2022-11-28"),
-        ];
+        let source_ref = format!("refs/tags/{tag}");
         let mut verified = None;
         let mut att_note = String::new();
+        let mut gh_rejected_errors: Vec<String> = Vec::new();
 
-        match https_get_bytes_with_policy(
-            &att_url,
-            &endpoints.tls_mode,
-            &api_headers,
-            true,
-            MAX_API_BYTES,
-            policy,
-        )
-        .await
-        {
-            Ok(att_resp) if (200..300).contains(&att_resp.status) => {
-                match validate_attestation_response(
-                    &att_resp.body,
-                    &actual_sha256,
-                    repo,
-                    RELEASE_SIGNER_WORKFLOW_PATH,
-                ) {
-                    Ok(Some(bundle_json)) => {
-                        if options.use_gh_cli {
-                            match verify_with_gh_attestation(
-                                &staged_path,
-                                Some(&bundle_json),
-                                repo,
-                                &temp_dir.path,
-                            ) {
-                                GhVerifyOutcome::Verified => {
-                                    verified = Some(ReleaseVerification::GhAttestation);
-                                }
-                                GhVerifyOutcome::Unsupported | GhVerifyOutcome::NotFound => {
-                                    warn!("gh attestation verify unavailable; accepted validated GitHub Attestations API provenance for {actual_sha256}");
-                                    verified = Some(ReleaseVerification::GithubAttestationApi);
-                                }
-                                GhVerifyOutcome::Failed(reason) => {
-                                    let _ = fs::remove_file(&staged_path);
-                                    bail!("GitHub CLI attestation verification failed: {reason}");
+        if options.use_gh_cli {
+            let att_url = format!("{api_base}/repos/{repo}/attestations/sha256:{actual_sha256}");
+            let api_headers = [
+                ("Accept", "application/vnd.github+json"),
+                ("X-GitHub-Api-Version", "2022-11-28"),
+            ];
+
+            match https_get_bytes_with_policy(
+                &att_url,
+                &endpoints.tls_mode,
+                &api_headers,
+                true,
+                MAX_API_BYTES,
+                policy,
+            )
+            .await
+            {
+                Ok(att_resp) if (200..300).contains(&att_resp.status) => {
+                    match validate_attestation_bundles(
+                        &att_resp.body,
+                        &actual_sha256,
+                        repo,
+                        RELEASE_SIGNER_WORKFLOW_PATH,
+                        Some(&asset_name),
+                        Some(&tag),
+                    ) {
+                        Ok(bundles) if !bundles.is_empty() => {
+                            let mut gh_unavailable = None;
+                            for (idx, bundle_json) in bundles.iter().enumerate() {
+                                match verify_with_gh_attestation(
+                                    &staged_path,
+                                    Some(bundle_json),
+                                    repo,
+                                    &source_ref,
+                                    &temp_dir.path,
+                                ) {
+                                    GhVerifyOutcome::Verified => {
+                                        verified = Some(ReleaseVerification::GhAttestation);
+                                        break;
+                                    }
+                                    GhVerifyOutcome::Unsupported => {
+                                        gh_unavailable =
+                                            Some("gh CLI lacks 'attestation verify' subcommand");
+                                        break;
+                                    }
+                                    GhVerifyOutcome::NotFound => {
+                                        gh_unavailable = Some(
+                                            "trusted gh binary (/usr/bin/gh or /usr/local/bin/gh) not found",
+                                        );
+                                        break;
+                                    }
+                                    GhVerifyOutcome::Failed(reason) => {
+                                        gh_rejected_errors
+                                            .push(format!("bundle #{}: {reason}", idx + 1));
+                                    }
                                 }
                             }
-                        } else {
-                            verified = Some(ReleaseVerification::GithubAttestationApi);
+                            if verified.is_none() {
+                                if let Some(msg) = gh_unavailable {
+                                    att_note = msg.to_string();
+                                } else if !gh_rejected_errors.is_empty() {
+                                    let _ = fs::remove_file(&staged_path);
+                                    bail!(
+                                        "GitHub CLI attestation verification failed for all {} matching bundle(s): {}",
+                                        gh_rejected_errors.len(),
+                                        gh_rejected_errors.join("; ")
+                                    );
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            att_note = format!(
+                                "no matching build-provenance attestation for {repo}/{RELEASE_SIGNER_WORKFLOW_PATH} ({asset_name} @ {source_ref})"
+                            );
+                        }
+                        Err(e) => {
+                            att_note = format!("invalid Attestations API payload: {e:#}");
                         }
                     }
-                    Ok(None) => {
-                        att_note = format!(
-                            "no matching build-provenance attestation for {repo}/{RELEASE_SIGNER_WORKFLOW_PATH}"
-                        );
-                    }
-                    Err(e) => {
-                        att_note = format!("invalid Attestations API payload: {e:#}");
-                    }
+                }
+                Ok(att_resp) => {
+                    att_note = format!("Attestations API returned HTTP {}", att_resp.status);
+                }
+                Err(e) => {
+                    att_note = format!("Attestations API lookup failed: {e:#}");
                 }
             }
-            Ok(att_resp) => {
-                att_note = format!("Attestations API returned HTTP {}", att_resp.status);
-            }
-            Err(e) => {
-                att_note = format!("Attestations API lookup failed: {e:#}");
-            }
-        }
 
-        if verified.is_none() && options.use_gh_cli {
-            match verify_with_gh_attestation(&staged_path, None, repo, &temp_dir.path) {
-                GhVerifyOutcome::Verified => {
-                    verified = Some(ReleaseVerification::GhAttestation);
+            if verified.is_none() {
+                match verify_with_gh_attestation(
+                    &staged_path,
+                    None,
+                    repo,
+                    &source_ref,
+                    &temp_dir.path,
+                ) {
+                    GhVerifyOutcome::Verified => {
+                        verified = Some(ReleaseVerification::GhAttestation);
+                    }
+                    GhVerifyOutcome::Failed(reason) => {
+                        att_note = format!("{att_note}; gh attestation verify failed: {reason}");
+                    }
+                    GhVerifyOutcome::Unsupported | GhVerifyOutcome::NotFound => {}
                 }
-                GhVerifyOutcome::Failed(reason) => {
-                    att_note = format!("{att_note}; gh attestation verify failed: {reason}");
-                }
-                GhVerifyOutcome::Unsupported | GhVerifyOutcome::NotFound => {}
             }
+        } else {
+            att_note = "gh CLI verification disabled; unverified Attestations API JSON is not trusted".to_string();
         }
 
         match verified {
@@ -862,7 +898,11 @@ mod tests {
 
         assert!(is_allowed_github_host("github.com"));
         assert!(is_allowed_github_host("api.github.com"));
-        assert!(is_allowed_github_host("sub.cdn.githubusercontent.com"));
+        assert!(is_allowed_github_host("objects.githubusercontent.com"));
+        assert!(is_allowed_github_host("release-assets.githubusercontent.com"));
+        assert!(!is_allowed_github_host("raw.githubusercontent.com"));
+        assert!(!is_allowed_github_host("gist.githubusercontent.com"));
+        assert!(!is_allowed_github_host("sub.cdn.githubusercontent.com"));
         assert!(!is_allowed_github_host("127.0.0.1"));
         assert!(!is_allowed_github_host("notgithub.com"));
         assert!(!is_allowed_github_host("bad..githubusercontent.com"));
@@ -874,13 +914,24 @@ mod tests {
         assert!(is_disallowed_ip("192.168.1.1".parse::<IpAddr>().unwrap()));
         assert!(is_disallowed_ip("100.64.0.1".parse::<IpAddr>().unwrap()));
         assert!(is_disallowed_ip("169.254.1.1".parse::<IpAddr>().unwrap()));
+        assert!(is_disallowed_ip("192.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(is_disallowed_ip("240.0.0.1".parse::<IpAddr>().unwrap()));
         assert!(is_disallowed_ip("::1".parse::<IpAddr>().unwrap()));
+        assert!(is_disallowed_ip("::127.0.0.1".parse::<IpAddr>().unwrap()));
         assert!(is_disallowed_ip("fc00::1".parse::<IpAddr>().unwrap()));
+        assert!(is_disallowed_ip("64:ff9b::1".parse::<IpAddr>().unwrap()));
+        assert!(is_disallowed_ip("64:ff9b:1::1".parse::<IpAddr>().unwrap()));
+        assert!(is_disallowed_ip("2002:c000:0201::".parse::<IpAddr>().unwrap()));
+        assert!(is_disallowed_ip("2001::1".parse::<IpAddr>().unwrap()));
+        assert!(is_disallowed_ip("100::1".parse::<IpAddr>().unwrap()));
         assert!(is_disallowed_ip(
             "::ffff:127.0.0.1".parse::<IpAddr>().unwrap()
         ));
         assert!(!is_disallowed_ip(
             "140.82.121.4".parse::<IpAddr>().unwrap()
+        ));
+        assert!(!is_disallowed_ip(
+            "2606:4700:4700::1111".parse::<IpAddr>().unwrap()
         ));
 
         // html_url validation
@@ -915,6 +966,18 @@ mod tests {
         assert!(http::parse_chunk_size_line("-1").is_err());
         assert!(http::parse_chunk_size_line("").is_err());
         assert!(http::parse_chunk_size_line("0x10").is_err());
+
+        // Strict Content-Length, Transfer-Encoding, and Content-Encoding checks
+        assert!(http::parse_content_length(&[("Content-Length".into(), "+10".into())]).is_err());
+        assert_eq!(
+            http::parse_content_length(&[("Content-Length".into(), "42".into())]).unwrap(),
+            Some(42)
+        );
+        assert!(http::is_chunked_encoding(&[("Transfer-Encoding".into(), "chunked".into())]).unwrap());
+        assert!(http::is_chunked_encoding(&[("Transfer-Encoding".into(), "gzip, chunked".into())]).is_err());
+        assert!(http::is_chunked_encoding(&[("Transfer-Encoding".into(), "xchunked".into())]).is_err());
+        assert!(http::is_chunked_encoding(&[("Content-Encoding".into(), "gzip".into())]).is_err());
+        assert!(!http::is_chunked_encoding(&[("Content-Encoding".into(), "identity".into())]).unwrap());
 
         let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let sums = format!(
@@ -1022,6 +1085,92 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
             validate_attestation_response(&no_sig, &digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH)
                 .unwrap()
                 .is_none()
+        );
+
+        // Strict pre-validation: empty verificationMaterial, wrong artifact name, wrong tag ref, multi-bundle
+        let empty_vm = serde_json::to_vec(&serde_json::json!({
+            "attestations": [{
+                "bundle": {
+                    "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                    "verificationMaterial": {},
+                    "dsseEnvelope": {
+                        "payloadType": "application/vnd.in-toto+json",
+                        "payload": base64::engine::general_purpose::STANDARD.encode(
+                            serde_json::to_vec(&serde_json::json!({
+                                "_type": "https://in-toto.io/Statement/v1",
+                                "predicateType": "https://slsa.dev/provenance/v1",
+                                "subject": [{
+                                    "name": "rusty-vpnclient-x86_64-unknown-linux-gnu",
+                                    "digest": { "sha256": digest }
+                                }],
+                                "predicate": {
+                                    "buildDefinition": {
+                                        "externalParameters": {
+                                            "workflow": {
+                                                "repository": format!("https://github.com/{GITHUB_REPO}"),
+                                                "path": RELEASE_SIGNER_WORKFLOW_PATH,
+                                                "ref": "refs/tags/v9.9.9"
+                                            }
+                                        }
+                                    }
+                                }
+                            })).unwrap()
+                        ),
+                        "signatures": [{ "sig": "bW9ja3NpZw==" }]
+                    }
+                }
+            }]
+        })).unwrap();
+        assert!(validate_attestation_bundles(
+            &empty_vm,
+            &digest,
+            GITHUB_REPO,
+            RELEASE_SIGNER_WORKFLOW_PATH,
+            Some("rusty-vpnclient-x86_64-unknown-linux-gnu"),
+            Some("v9.9.9")
+        )
+        .unwrap()
+        .is_empty());
+
+        assert!(validate_attestation_bundles(
+            &ok_json,
+            &digest,
+            GITHUB_REPO,
+            RELEASE_SIGNER_WORKFLOW_PATH,
+            Some("wrong-asset-name"),
+            Some("v9.9.9")
+        )
+        .unwrap()
+        .is_empty());
+        assert!(validate_attestation_bundles(
+            &ok_json,
+            &digest,
+            GITHUB_REPO,
+            RELEASE_SIGNER_WORKFLOW_PATH,
+            Some("rusty-vpnclient-x86_64-unknown-linux-gnu"),
+            Some("v9.9.10")
+        )
+        .unwrap()
+        .is_empty());
+
+        let one_ok: serde_json::Value = serde_json::from_slice(&ok_json).unwrap();
+        let entry = one_ok["attestations"][0].clone();
+        let multi = serde_json::to_vec(&serde_json::json!({
+            "attestations": [entry.clone(), entry]
+        }))
+        .unwrap();
+        assert_eq!(
+            validate_attestation_bundles(
+                &multi,
+                &digest,
+                GITHUB_REPO,
+                RELEASE_SIGNER_WORKFLOW_PATH,
+                Some("rusty-vpnclient-x86_64-unknown-linux-gnu"),
+                Some("v9.9.9")
+            )
+            .unwrap()
+            .len(),
+            2
         );
     }
 
@@ -1364,14 +1513,6 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
                 r2.extend_from_slice(&fake_elf);
                 tls.write_all(&r2).await.unwrap();
                 tls.shutdown().await.ok();
-
-                // attestations -> 404
-                let (tcp, _) = listener.accept().await.unwrap();
-                let mut tls = acceptor.accept(tcp).await.unwrap();
-                let _ = read_http_req_target(&mut tls).await;
-                let r3 = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                tls.write_all(r3.as_bytes()).await.unwrap();
-                tls.shutdown().await.ok();
             }
         });
 
@@ -1438,6 +1579,115 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
         .await
         .unwrap();
         assert_eq!(staged.verification, ReleaseVerification::UnsignedAllowed);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_ed25519_missing_sig_fails_closed_and_unverified_api_rejected() {
+        let (acceptor, tls_mode) = make_pinned_tls_server();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let policy = RedirectPolicy::AllowExactOrigin {
+            host: "localhost".to_string(),
+            port,
+        };
+
+        let (_kp, pubkey) = make_ed25519_keypair();
+        let fake_elf = b"\x7fELF-binary-for-sig-test".to_vec();
+        let digest = hex::encode(Sha256::digest(&fake_elf));
+        let asset_name = ArchTarget::X86_64.binary_asset_name();
+        let sums_body = format!("{digest}  {asset_name}\n");
+
+        let server = tokio::spawn(async move {
+            // Case 1: Ed25519 configured, SHA256SUMS.txt.sig returns 404 -> must fail closed
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let _ = read_http_req_target(&mut tls).await;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sums_body.len(),
+                sums_body
+            );
+            tls.write_all(r1.as_bytes()).await.unwrap();
+            tls.shutdown().await.ok();
+
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let _ = read_http_req_target(&mut tls).await;
+            let r_sig = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            tls.write_all(r_sig.as_bytes()).await.unwrap();
+            tls.shutdown().await.ok();
+
+            // Case 2: No Ed25519 key, use_gh_cli = false -> API JSON must NOT be accepted
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let _ = read_http_req_target(&mut tls).await;
+            tls.write_all(r1.as_bytes()).await.unwrap();
+            tls.shutdown().await.ok();
+
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let _ = read_http_req_target(&mut tls).await;
+            let mut r_bin = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                fake_elf.len()
+            )
+            .into_bytes();
+            r_bin.extend_from_slice(&fake_elf);
+            tls.write_all(&r_bin).await.unwrap();
+            tls.shutdown().await.ok();
+        });
+
+        let endpoints = UpdaterEndpoints {
+            api_base: format!("https://localhost:{port}"),
+            web_base: format!("https://localhost:{port}"),
+            repo: GITHUB_REPO.to_string(),
+            tls_mode,
+        };
+        let method = InstallMethod::UserBinary {
+            binary_path: PathBuf::from("/home/test/.local/bin/rusty-vpnclient"),
+        };
+
+        let err_missing_sig = stage_update_with_policy_and_options(
+            &endpoints,
+            "v9.9.9",
+            method.clone(),
+            ArchTarget::X86_64,
+            &policy,
+            &StageOptions {
+                allow_unsigned: true,
+                allow_downgrade: false,
+                ed25519_pubkey: Some(pubkey),
+                use_gh_cli: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err_missing_sig:#}").contains("SHA256SUMS.txt.sig returned HTTP 404"),
+            "unexpected error: {err_missing_sig:#}"
+        );
+
+        let err_no_gh = stage_update_with_policy_and_options(
+            &endpoints,
+            "v9.9.9",
+            method,
+            ArchTarget::X86_64,
+            &policy,
+            &StageOptions {
+                allow_unsigned: false,
+                allow_downgrade: false,
+                ed25519_pubkey: None,
+                use_gh_cli: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err_no_gh:#}").contains("refusing unverified update"),
+            "unexpected error: {err_no_gh:#}"
+        );
 
         server.await.unwrap();
     }

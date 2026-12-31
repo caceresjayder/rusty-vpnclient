@@ -142,14 +142,13 @@ pub fn try_decode_f5_frame(
                 idx += 1;
             }
             if idx >= raw.len() {
-                // No flag seen yet; discard garbage up to raw.len()
+                // No flag seen yet; wait for an opening flag.
                 return Ok(None);
             }
             // Skip repeated 0x7e flags
             while idx < raw.len() && raw[idx] == 0x7e {
                 idx += 1;
             }
-            let start_flag = idx - 1;
             let mut escaped = false;
             out.clear();
             while idx < raw.len() {
@@ -161,7 +160,9 @@ pub fn try_decode_f5_frame(
                     }
                     // Reject short or bad-FCS frames instead of forwarding corrupted bytes.
                     if out.len() < 4 {
-                        bail!("F5 HDLC PPP frame too short ({} bytes)", out.len());
+                        let len = out.len();
+                        out.clear();
+                        bail!("F5 HDLC PPP frame too short ({len} bytes)");
                     }
                     let split = out.len() - 2;
                     let got_fcs = u16::from_le_bytes([out[split], out[split + 1]]);
@@ -194,14 +195,25 @@ pub fn try_decode_f5_frame(
                     bail!("F5 HDLC PPP frame exceeded maximum size");
                 }
             }
-            // Frame started at start_flag is incomplete; consume any garbage before start_flag.
+            // Frame is incomplete; wait for more bytes.
             out.clear();
-            if start_flag > 0 {
-                let _ = start_flag;
-            }
             Ok(None)
         }
     }
+}
+
+fn hdlc_error_recovery_offset(raw: &[u8]) -> Option<usize> {
+    // Find opening 0x7e, skip repeated 0x7e flags (matching try_decode_f5_frame),
+    // then advance to the closing 0x7e while keeping it unread as the next frame's opener.
+    let first = raw.iter().position(|&b| b == 0x7e)?;
+    let mut idx = first;
+    while idx < raw.len() && raw[idx] == 0x7e {
+        idx += 1;
+    }
+    raw[idx..]
+        .iter()
+        .position(|&b| b == 0x7e)
+        .map(|rel| idx + rel)
 }
 
 /// Buffered reader wrapper for standalone/negotiation F5 frame reads (avoids 1-byte async reads
@@ -258,19 +270,10 @@ impl<R: AsyncRead + Unpin> F5BufferedReader<R> {
                     }
                 }
                 Err(e) => {
-                    // Advance past the corrupt frame delimiter on HDLC errors if possible.
+                    // Advance to the corrupt frame's closing 0x7e delimiter, keeping it unread
+                    // so back-to-back frames sharing a single RFC 1662 delimiter decode cleanly.
                     if mode == F5FramingMode::Hdlc {
-                        if let Some(rel) = self.buf[self.pos..]
-                            .iter()
-                            .position(|&b| b == 0x7e)
-                            .and_then(|first| {
-                                let after = first + 1;
-                                self.buf[self.pos + after..]
-                                    .iter()
-                                    .position(|&b| b == 0x7e)
-                                    .map(|end| after + end + 1)
-                            })
-                        {
+                        if let Some(rel) = hdlc_error_recovery_offset(&self.buf[self.pos..]) {
                             self.pos += rel;
                         }
                     }
@@ -441,5 +444,50 @@ mod tests {
         assert!(read_f5_frame(&mut c3, F5FramingMode::Hdlc, &mut out2)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_buffered_reader_hdlc_error_recovery_preserves_shared_delimiter() {
+        let good_payload = vec![0x00, 0x21, 0x45, 0x00, 0x7e, 0x7d, 0x0a, 0x01, 0x02, 0x03];
+        let good_frame = encode_f5_frame(F5FramingMode::Hdlc, &good_payload).unwrap();
+
+        let mut bad_frame = encode_f5_frame(F5FramingMode::Hdlc, &good_payload).unwrap();
+        let blen = bad_frame.len();
+        bad_frame[blen - 2] ^= 0xff;
+
+        // 1. Single opening 0x7e + bad FCS + shared closing 0x7e + good frame
+        let mut wire1 = bad_frame.clone();
+        wire1.extend_from_slice(&good_frame[1..]); // share single 0x7e delimiter
+        let mut reader1 = F5BufferedReader::with_initial(tokio::io::empty(), wire1);
+        let mut out = Vec::new();
+        assert!(reader1.read_frame(F5FramingMode::Hdlc, &mut out).await.is_err());
+        reader1
+            .read_frame(F5FramingMode::Hdlc, &mut out)
+            .await
+            .expect("good frame after shared 0x7e must decode");
+        assert_eq!(out, good_payload);
+
+        // 2. Repeated opening 0x7e flags + bad FCS + shared closing 0x7e + good frame
+        let mut wire2 = vec![0x7e];
+        wire2.extend_from_slice(&bad_frame);
+        wire2.extend_from_slice(&good_frame[1..]);
+        let mut reader2 = F5BufferedReader::with_initial(tokio::io::empty(), wire2);
+        assert!(reader2.read_frame(F5FramingMode::Hdlc, &mut out).await.is_err());
+        reader2
+            .read_frame(F5FramingMode::Hdlc, &mut out)
+            .await
+            .expect("good frame after repeated opener + shared 0x7e must decode");
+        assert_eq!(out, good_payload);
+
+        // 3. Short frame + shared closing 0x7e + good frame
+        let mut wire3 = vec![0x7e, 0x01, 0x02];
+        wire3.extend_from_slice(&good_frame);
+        let mut reader3 = F5BufferedReader::with_initial(tokio::io::empty(), wire3);
+        assert!(reader3.read_frame(F5FramingMode::Hdlc, &mut out).await.is_err());
+        reader3
+            .read_frame(F5FramingMode::Hdlc, &mut out)
+            .await
+            .expect("good frame after short frame sharing 0x7e must decode");
+        assert_eq!(out, good_payload);
     }
 }

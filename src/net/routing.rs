@@ -704,35 +704,52 @@ pub fn has_policy_rule_for_table(fwmark: u32, iface: &str, table_id: u32) -> boo
     has_policy_rule_in_output(&text, fwmark, iface, table_id)
 }
 
+fn build_teardown_rule_del_commands(
+    ip_rule_output: Option<&str>,
+    table_id: u32,
+    fwmark: u32,
+    iface: &str,
+) -> Vec<String> {
+    let table_str = table_id.to_string();
+    let mut del_cmds = Vec::new();
+    if let Some(text) = ip_rule_output {
+        for r in collect_existing_table_rules(text, table_id, fwmark, iface) {
+            let pref_part = r.pref.map(|p| format!("pref {p} ")).unwrap_or_default();
+            if let Some(raw_fwmark) = r.fwmark_raw {
+                del_cmds.push(format!(
+                    "rule del {pref_part}fwmark {raw_fwmark} lookup {table_str}"
+                ));
+            } else if r.oif.as_deref() == Some(iface) {
+                del_cmds.push(format!("rule del {pref_part}oif {iface} lookup {table_str}"));
+            }
+        }
+    } else {
+        // Fallback only when `ip -4 rule show` failed: emit a single best-effort delete per form.
+        let masked = fwmark_rule_spec(fwmark);
+        let legacy = format!("0x{fwmark:x}");
+        del_cmds.push(format!("rule del fwmark {masked} lookup {table_str}"));
+        if legacy != masked {
+            del_cmds.push(format!("rule del fwmark {legacy} lookup {table_str}"));
+        }
+        del_cmds.push(format!("rule del oif {iface} lookup {table_str}"));
+    }
+    del_cmds
+}
+
 pub fn teardown_routing(table_id: u32, fwmark: u32, iface: &str) {
     if validate_iface_name(iface).is_err() {
         warn!("skipping teardown_routing for invalid interface name '{iface}'");
         return;
     }
     let table_str = table_id.to_string();
-    let masked = fwmark_rule_spec(fwmark);
-    let legacy = format!("0x{fwmark:x}");
-    let mut del_cmds = Vec::new();
-    for spec in [masked.as_str(), legacy.as_str()] {
-        for _ in 0..16 {
-            del_cmds.push(format!("rule del fwmark {spec} lookup {table_str}"));
-        }
-    }
-    if let Ok(out) = Command::new(ip_bin()).args(["-4", "rule", "show"]).output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for r in collect_existing_table_rules(&text, table_id, fwmark, iface) {
-                let pref_part = r.pref.map(|p| format!("pref {p} ")).unwrap_or_default();
-                if let Some(raw_fwmark) = r.fwmark_raw {
-                    del_cmds.push(format!(
-                        "rule del {pref_part}fwmark {raw_fwmark} lookup {table_str}"
-                    ));
-                } else if r.oif.as_deref() == Some(iface) {
-                    del_cmds.push(format!("rule del {pref_part}oif {iface} lookup {table_str}"));
-                }
-            }
-        }
-    }
+    let rule_output = Command::new(ip_bin())
+        .args(["-4", "rule", "show"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let del_cmds =
+        build_teardown_rule_del_commands(rule_output.as_deref(), table_id, fwmark, iface);
     let _ = run_ip_batch(&del_cmds, true);
 
     if let TableRouteOwnership::ForeignDevice(other) = inspect_table_routes(table_id, iface) {
@@ -1028,6 +1045,39 @@ default via 192.168.50.1 dev enp5s0 proto dhcp src 192.168.50.100 metric 100
         assert_eq!(
             classify_table_routes("100.64.0.1 dev tailscale0 scope link\n", "rvpn0"),
             TableRouteOwnership::ForeignDevice("tailscale0".into())
+        );
+    }
+
+    #[test]
+    fn test_build_teardown_rule_del_commands_no_redundant_blind_deletes() {
+        let rules = "\
+0:\tfrom all lookup local
+100:\tfrom all fwmark 0x5650/0xffff lookup 200
+101:\tfrom all oif rvpn0 lookup 200
+102:\tfrom all fwmark 0x5650 lookup 200
+103:\tfrom all fwmark 0x5651/0xffff lookup 200
+104:\tfrom all oif rvpn01 lookup 200
+105:\tfrom all fwmark 0x5650/0xffff lookup 201
+32766:\tfrom all lookup main
+";
+        assert_eq!(
+            build_teardown_rule_del_commands(Some(rules), 200, 0x5650, "rvpn0"),
+            vec![
+                "rule del pref 100 fwmark 0x5650/0xffff lookup 200",
+                "rule del pref 101 oif rvpn0 lookup 200",
+                "rule del pref 102 fwmark 0x5650 lookup 200",
+            ]
+        );
+        assert!(build_teardown_rule_del_commands(Some(""), 200, 0x5650, "rvpn0").is_empty());
+
+        // Only emit single best-effort deletes when `ip -4 rule show` was unavailable.
+        assert_eq!(
+            build_teardown_rule_del_commands(None, 200, 0x5650, "rvpn0"),
+            vec![
+                "rule del fwmark 0x5650/0x0000ffff lookup 200",
+                "rule del fwmark 0x5650 lookup 200",
+                "rule del oif rvpn0 lookup 200",
+            ]
         );
     }
 }

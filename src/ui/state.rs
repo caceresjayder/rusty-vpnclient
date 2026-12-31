@@ -790,8 +790,13 @@ impl RustyVpnClientApp {
                             self.conn_state = ConnectionUiState::Connected(Box::new(s));
                         }
                         None => {
-                            if matches!(self.conn_state, ConnectionUiState::Connected(_)) {
+                            if matches!(
+                                self.conn_state,
+                                ConnectionUiState::Connected(_)
+                                    | ConnectionUiState::Connecting { .. }
+                            ) {
                                 self.conn_state = ConnectionUiState::Disconnected;
+                                self.otp_modal = None;
                                 self.tx_kbps = 0.0;
                                 self.rx_kbps = 0.0;
                                 self.prev_sample_at = None;
@@ -812,10 +817,6 @@ impl RustyVpnClientApp {
                     self.logs.push_back(line);
                 }
                 UiEvent::Notice { is_error, text } => {
-                    if is_error && matches!(self.conn_state, ConnectionUiState::Connecting { .. }) {
-                        self.conn_state = ConnectionUiState::Disconnected;
-                        self.otp_modal = None;
-                    }
                     self.notice = Some((is_error, text));
                 }
                 UiEvent::UpdateCheckResult(res) => {
@@ -1237,5 +1238,53 @@ mod tests {
         );
         assert!(cmd_rx.try_recv().is_err());
         assert!(matches!(app.notice, Some((true, _))));
+    }
+
+    #[test]
+    fn test_unrelated_error_notice_preserves_connecting_and_otp_modal() {
+        let (mut app, ev_tx, _rx) = test_app();
+        app.conn_state = ConnectionUiState::Connecting {
+            gateway: "vpn.example.com:443".into(),
+        };
+        app.otp_modal = Some(OtpModalState {
+            prompt: "Enter OTP".into(),
+            tokeninfo: "alice".into(),
+            code: "1234".into(),
+            focused_once: true,
+        });
+
+        for msg in [
+            "Update failed: network timeout",
+            "Desktop install failed: permission denied",
+            "Autostart update failed: read-only fs",
+            "Failed saving favorite apps: disk full",
+            "Failed reading config.toml: parse error",
+        ] {
+            ev_tx
+                .send(UiEvent::Notice {
+                    is_error: true,
+                    text: msg.into(),
+                })
+                .unwrap();
+        }
+        app.drain_events();
+
+        assert!(matches!(app.conn_state, ConnectionUiState::Connecting { .. }));
+        assert!(app.otp_modal.is_some());
+        assert_eq!(
+            app.notice.as_ref().map(|(e, t)| (*e, t.as_str())),
+            Some((true, "Failed reading config.toml: parse error"))
+        );
+
+        // Connection termination signals via StatusUpdated(None) still reset cleanly.
+        ev_tx
+            .send(UiEvent::StatusUpdated {
+                status: None,
+                procs: Vec::new(),
+            })
+            .unwrap();
+        app.drain_events();
+        assert!(matches!(app.conn_state, ConnectionUiState::Disconnected));
+        assert!(app.otp_modal.is_none());
     }
 }

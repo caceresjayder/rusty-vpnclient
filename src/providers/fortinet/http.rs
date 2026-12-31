@@ -145,11 +145,10 @@ pub fn parse_logincheck_fields(body: &str) -> HashMap<String, String> {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
                 let accept = valid_ident
                     && match current_key.as_deref() {
-                        None => true,
                         Some(prev) if is_free_text_logincheck_key(prev) => {
                             is_known_logincheck_key(k)
                         }
-                        Some(_) => is_known_logincheck_key(k),
+                        _ => true,
                     };
                 if accept {
                     Some((k.to_string(), v_raw.trim().to_string()))
@@ -175,13 +174,13 @@ pub fn parse_logincheck_fields(body: &str) -> HashMap<String, String> {
 }
 
 fn extract_svpn_cookie(cookies: &[(String, String)]) -> Option<String> {
-    let mut found = None;
-    for (k, v) in cookies {
-        if k == "SVPNCOOKIE" && !v.is_empty() && v != "\"\"" && v != "null" && v != "deleted" {
-            found = Some(v.clone());
-        }
-    }
-    found
+    let (_, val) = cookies.iter().rev().find(|(k, _)| k == "SVPNCOOKIE")?;
+    let trimmed = val.trim();
+    (!trimmed.is_empty()
+        && trimmed != "\"\""
+        && !trimmed.eq_ignore_ascii_case("null")
+        && !trimmed.eq_ignore_ascii_case("deleted"))
+    .then(|| val.clone())
 }
 
 fn format_fortigate_http_error(stage: &str, status: u16, body: &[u8]) -> String {
@@ -466,6 +465,21 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_logincheck_unknown_key_after_ret_preserves_ret() {
+        let body = "ret=3,new_flag=1,reqid=99,chal_msg=Enter OTP, approve=yes,magic=3-abcd";
+        let fields = parse_logincheck_fields(body);
+        assert_eq!(fields.get("ret").unwrap(), "3");
+        assert_eq!(fields.get("new_flag").unwrap(), "1");
+        assert_eq!(fields.get("reqid").unwrap(), "99");
+        assert_eq!(
+            fields.get("chal_msg").unwrap(),
+            "Enter OTP, approve=yes"
+        );
+        assert!(!fields.contains_key("approve"));
+        assert_eq!(fields.get("magic").unwrap(), "3-abcd");
+    }
+
+    #[test]
     fn test_extract_svpn_cookie_ignores_empty_and_deleted() {
         let cookies = vec![
             ("SVPNCOOKIE".into(), "".into()),
@@ -480,6 +494,18 @@ mod tests {
 
         let only_deleted = vec![("SVPNCOOKIE".into(), "deleted".into())];
         assert_eq!(extract_svpn_cookie(&only_deleted), None);
+
+        for clearing in ["", "\"\"", "null", "NULL", "deleted", "DELETED"] {
+            let valid_then_cleared = vec![
+                ("SVPNCOOKIE".into(), "abc123token".into()),
+                ("SVPNCOOKIE".into(), clearing.into()),
+            ];
+            assert_eq!(
+                extract_svpn_cookie(&valid_then_cleared),
+                None,
+                "expected SVPNCOOKIE cleared by {clearing:?} to be rejected"
+            );
+        }
     }
 
     #[test]

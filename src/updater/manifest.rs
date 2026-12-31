@@ -19,7 +19,6 @@ const GH_CANDIDATE_PATHS: &[&str] = &["/usr/bin/gh", "/usr/local/bin/gh"];
 pub enum ReleaseVerification {
     Ed25519Signature,
     GhAttestation,
-    GithubAttestationApi,
     UnsignedAllowed,
 }
 
@@ -28,7 +27,6 @@ impl ReleaseVerification {
         match self {
             Self::Ed25519Signature => "Ed25519 detached signature",
             Self::GhAttestation => "GitHub CLI Sigstore build-provenance attestation",
-            Self::GithubAttestationApi => "GitHub Attestations API build provenance",
             Self::UnsignedAllowed => "unsigned (explicitly allowed)",
         }
     }
@@ -166,6 +164,7 @@ struct InTotoStatement {
 
 #[derive(Debug, Deserialize)]
 struct InTotoSubject {
+    name: Option<String>,
     digest: Option<InTotoDigest>,
 }
 
@@ -174,19 +173,28 @@ struct InTotoDigest {
     sha256: Option<String>,
 }
 
-/// Validates a GitHub Attestations API response JSON for `expected_sha256`, `repo`, and
-/// `signer_workflow_path`, returning the first matching Sigstore bundle serialized as JSON.
-pub fn validate_attestation_response(
+/// Pre-validates a GitHub Attestations API response JSON for `expected_sha256`, `repo`,
+/// `signer_workflow_path`, optional `expected_artifact_name`, and optional `expected_tag`,
+/// returning all structurally matching Sigstore bundles serialized as JSON for cryptographic
+/// verification via `gh attestation verify`.
+///
+/// NOTE: This function performs NO cryptographic verification on its own; callers MUST verify
+/// returned bundles with `verify_with_gh_attestation` (never trust the API JSON directly).
+pub fn validate_attestation_bundles(
     body: &[u8],
     expected_sha256: &str,
     repo: &str,
     signer_workflow_path: &str,
-) -> Result<Option<String>> {
+    expected_artifact_name: Option<&str>,
+    expected_tag: Option<&str>,
+) -> Result<Vec<String>> {
     let expected_hex = validate_expected_sha256(expected_sha256)?;
     let expected_repo_url = format!("https://github.com/{}", repo.trim_matches('/'));
+    let expected_ref = expected_tag.map(|t| format!("refs/tags/{t}"));
     let parsed: AttestationsApiResponse =
         serde_json::from_slice(body).context("invalid JSON from GitHub Attestations API")?;
 
+    let mut matches = Vec::new();
     for entry in parsed.attestations {
         let Some(bundle) = entry.bundle else {
             continue;
@@ -198,7 +206,12 @@ pub fn validate_attestation_response(
         if !media_type.starts_with("application/vnd.dev.sigstore.bundle.") {
             continue;
         }
-        if bundle.get("verificationMaterial").is_none_or(|v| !v.is_object()) {
+        // Reject empty verificationMaterial objects (`{}`).
+        if bundle
+            .get("verificationMaterial")
+            .and_then(|v| v.as_object())
+            .is_none_or(|m| m.is_empty())
+        {
             continue;
         }
         let Some(dsse) = bundle.get("dsseEnvelope").and_then(|v| v.as_object()) else {
@@ -236,13 +249,19 @@ pub fn validate_attestation_response(
         {
             continue;
         }
-        let digest_matches = stmt.subject.iter().any(|s| {
-            s.digest
+        let subject_matches = stmt.subject.iter().any(|s| {
+            let digest_ok = s
+                .digest
                 .as_ref()
                 .and_then(|d| d.sha256.as_deref())
-                .is_some_and(|h| h.eq_ignore_ascii_case(&expected_hex))
+                .is_some_and(|h| h.eq_ignore_ascii_case(&expected_hex));
+            let name_ok = match expected_artifact_name {
+                Some(expected_name) => s.name.as_deref() == Some(expected_name),
+                None => true,
+            };
+            digest_ok && name_ok
         });
-        if !digest_matches {
+        if !subject_matches {
             continue;
         }
         let Some(workflow) = stmt
@@ -258,13 +277,39 @@ pub fn validate_attestation_response(
             .map(|s| s.trim_end_matches('/').trim_end_matches(".git"))
             .unwrap_or("");
         let wf_path = workflow.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        if wf_repo.eq_ignore_ascii_case(&expected_repo_url) && wf_path == signer_workflow_path {
-            let serialized = serde_json::to_string(&bundle)?;
-            return Ok(Some(serialized));
+        let ref_ok = match expected_ref.as_deref() {
+            Some(want_ref) => workflow.get("ref").and_then(|v| v.as_str()) == Some(want_ref),
+            None => true,
+        };
+        if wf_repo.eq_ignore_ascii_case(&expected_repo_url)
+            && wf_path == signer_workflow_path
+            && ref_ok
+        {
+            matches.push(serde_json::to_string(&bundle)?);
         }
     }
 
-    Ok(None)
+    Ok(matches)
+}
+
+/// Pre-validates a GitHub Attestations API response JSON and returns the first structurally
+/// matching Sigstore bundle (not cryptographically verified on its own).
+pub fn validate_attestation_response(
+    body: &[u8],
+    expected_sha256: &str,
+    repo: &str,
+    signer_workflow_path: &str,
+) -> Result<Option<String>> {
+    Ok(validate_attestation_bundles(
+        body,
+        expected_sha256,
+        repo,
+        signer_workflow_path,
+        None,
+        None,
+    )?
+    .into_iter()
+    .next())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,11 +320,13 @@ pub enum GhVerifyOutcome {
     Failed(String),
 }
 
-/// Runs `/usr/bin/gh` or `/usr/local/bin/gh` `attestation verify` against `staged_path`.
+/// Runs `/usr/bin/gh` or `/usr/local/bin/gh` `attestation verify` against `staged_path`,
+/// binding repository, signer workflow, and `--source-ref`.
 pub fn verify_with_gh_attestation(
     staged_path: &Path,
     bundle_json: Option<&str>,
     repo: &str,
+    source_ref: &str,
     temp_dir: &Path,
 ) -> GhVerifyOutcome {
     let Some(gh_bin) = find_gh_binary() else {
@@ -287,10 +334,16 @@ pub fn verify_with_gh_attestation(
     };
     let signer_workflow = format!("{}/{RELEASE_SIGNER_WORKFLOW_PATH}", repo.trim_matches('/'));
     let mut cmd = Command::new(gh_bin);
+    cmd.env_remove("GH_HOST")
+        .env_remove("SIGSTORE_TUF_ROOT");
+    if unsafe { libc::geteuid() } == 0 {
+        cmd.env_remove("GH_CONFIG_DIR");
+    }
     cmd.args(["attestation", "verify"])
         .arg(staged_path)
         .args(["--repo", repo.trim_matches('/')])
         .args(["--signer-workflow", &signer_workflow])
+        .args(["--source-ref", source_ref])
         .stdin(Stdio::null());
 
     let mut bundle_path_guard = None;
