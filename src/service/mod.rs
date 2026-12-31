@@ -190,7 +190,10 @@ impl ServiceManager {
         let (otp_tx, disc_tx) = {
             let mut guard = self.state.lock().await;
             if let Some(ref mut active) = guard.active_session {
-                (active.pending_otp.take(), Some(active.disconnect_tx.clone()))
+                (
+                    active.pending_otp.take(),
+                    Some(active.disconnect_tx.clone()),
+                )
             } else {
                 (None, None)
             }
@@ -594,7 +597,10 @@ pub async fn run_persistent_daemon(opts: ServiceOptions) -> Result<()> {
     let sock_rm = opts.socket_path.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Err(e) = remove_socket_if_socket(&sock_rm) {
-            warn!("failed removing control socket {}: {e:#}", sock_rm.display());
+            warn!(
+                "failed removing control socket {}: {e:#}",
+                sock_rm.display()
+            );
         }
     })
     .await;
@@ -706,19 +712,34 @@ mod tests {
 
         // Drops before 60s escalate backoff instead of resetting to 2s.
         st.mark_connected(t0);
-        assert_eq!(st.next_delay_after_drop(t0 + Duration::from_secs(5), false), (1, 2));
+        assert_eq!(
+            st.next_delay_after_drop(t0 + Duration::from_secs(5), false),
+            (1, 2)
+        );
         st.mark_connected(t0 + Duration::from_secs(10));
-        assert_eq!(st.next_delay_after_drop(t0 + Duration::from_secs(20), false), (2, 4));
+        assert_eq!(
+            st.next_delay_after_drop(t0 + Duration::from_secs(20), false),
+            (2, 4)
+        );
         st.mark_connected(t0 + Duration::from_secs(25));
-        assert_eq!(st.next_delay_after_drop(t0 + Duration::from_secs(35), false), (3, 8));
+        assert_eq!(
+            st.next_delay_after_drop(t0 + Duration::from_secs(35), false),
+            (3, 8)
+        );
 
         // Stable connection >= 60s resets attempt back to 1 (2s).
         st.mark_connected(t0 + Duration::from_secs(40));
-        assert_eq!(st.next_delay_after_drop(t0 + Duration::from_secs(105), false), (1, 2));
+        assert_eq!(
+            st.next_delay_after_drop(t0 + Duration::from_secs(105), false),
+            (1, 2)
+        );
 
         // First rapid route-flip is immediate (0s); repeated ones enforce a backoff floor.
         st.mark_connected(t0 + Duration::from_secs(110));
-        assert_eq!(st.next_delay_after_drop(t0 + Duration::from_secs(112), true), (2, 0));
+        assert_eq!(
+            st.next_delay_after_drop(t0 + Duration::from_secs(112), true),
+            (2, 0)
+        );
         st.mark_connected(t0 + Duration::from_secs(115));
         let (att, delay) = st.next_delay_after_drop(t0 + Duration::from_secs(117), true);
         assert_eq!(att, 3);
@@ -1065,8 +1086,8 @@ mod tests {
                 pending_otp: None,
             });
         }
-        assert!(!mgr
-            .register_managed_tuple_if_current(
+        assert!(
+            !mgr.register_managed_tuple_if_current(
                 999,
                 ManagedTuple {
                     iface: "rvpn1".into(),
@@ -1075,9 +1096,10 @@ mod tests {
                     fwmark: 0x1111,
                 }
             )
-            .await);
-        assert!(mgr
-            .register_managed_tuple_if_current(
+            .await
+        );
+        assert!(
+            mgr.register_managed_tuple_if_current(
                 1,
                 ManagedTuple {
                     iface: "rvpn1".into(),
@@ -1086,9 +1108,10 @@ mod tests {
                     fwmark: 0x1111,
                 }
             )
-            .await);
-        assert!(mgr
-            .register_managed_tuple_if_current(
+            .await
+        );
+        assert!(
+            mgr.register_managed_tuple_if_current(
                 1,
                 ManagedTuple {
                     iface: "rvpn2".into(),
@@ -1097,7 +1120,8 @@ mod tests {
                     fwmark: 0x2222,
                 }
             )
-            .await);
+            .await
+        );
 
         let cred = crate::ipc::PeerCred {
             pid: std::process::id(),

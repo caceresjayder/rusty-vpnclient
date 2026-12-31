@@ -71,10 +71,7 @@ pub struct NetGuard {
     torn_down: bool,
 }
 
-fn teardown_state_sync(
-    params: &NetSetupParams,
-    resolved_configured: bool,
-) {
+fn teardown_state_sync(params: &NetSetupParams, resolved_configured: bool) {
     // Tear down fail-closed: revert resolved -> detach/remove cgroup -> tear down routing
     // -> delete nftables table LAST so the kill-switch covers the entire teardown sequence.
     if resolved_configured {
@@ -153,15 +150,16 @@ impl NetGuard {
         let tunnel_local_ip = tunnel.local_ip;
 
         // 1. Ensure cgroup v2 exists & compute initial MTU/tailscale state off the runtime worker.
-        let (cgroup_ino, effective_mtu, tailscale_active) = tokio::task::spawn_blocking(move || {
-            cgroup::ensure_cgroup(&params_for_init.cgroup)?;
-            let ino = cgroup::cgroup_inode(&params_for_init.cgroup)?;
-            let eff_mtu = Self::compute_effective_mtu(&params_for_init, tunnel_mtu);
-            let ts = Self::compute_tailscale_active(&params_for_init, tunnel_local_ip);
-            Ok::<_, anyhow::Error>((ino, eff_mtu, ts))
-        })
-        .await
-        .context("network init task panicked")??;
+        let (cgroup_ino, effective_mtu, tailscale_active) =
+            tokio::task::spawn_blocking(move || {
+                cgroup::ensure_cgroup(&params_for_init.cgroup)?;
+                let ino = cgroup::cgroup_inode(&params_for_init.cgroup)?;
+                let eff_mtu = Self::compute_effective_mtu(&params_for_init, tunnel_mtu);
+                let ts = Self::compute_tailscale_active(&params_for_init, tunnel_local_ip);
+                Ok::<_, anyhow::Error>((ino, eff_mtu, ts))
+            })
+            .await
+            .context("network init task panicked")??;
 
         info!(
             "cgroup v2 ready at /sys/fs/cgroup/{} (ino={})",
@@ -209,9 +207,10 @@ impl NetGuard {
         };
         let rp_clone = routing_params.clone();
         let gw_ip = params.gateway_ip;
-        let route_res = tokio::task::spawn_blocking(move || setup_routing_with_gateway(&rp_clone, gw_ip))
-            .await
-            .context("routing setup task panicked")?;
+        let route_res =
+            tokio::task::spawn_blocking(move || setup_routing_with_gateway(&rp_clone, gw_ip))
+                .await
+                .context("routing setup task panicked")?;
         if let Err(e) = route_res {
             guard.shutdown().await;
             return Err(e);
@@ -235,7 +234,8 @@ impl NetGuard {
             fallback_bypass_mark: Some(bypass_fwmark(params.fwmark)),
             tailscale_dns,
         };
-        let dns_handle = match start_dns_forwarder_with_domains(dns_cfg, all_domains.clone()).await {
+        let dns_handle = match start_dns_forwarder_with_domains(dns_cfg, all_domains.clone()).await
+        {
             Ok(h) => h,
             Err(e) => {
                 guard.shutdown().await;
@@ -349,22 +349,27 @@ impl NetGuard {
         // Stage cgroup + MTU + Tailscale + captured DNS + LAN CIDRs off the runtime thread.
         let stage_params = candidate_params.clone();
         let stage_iface = iface_name.clone();
-        let (new_cgroup_ino, new_effective_mtu, new_tailscale_active, new_captured_dns, new_local_lans) =
-            tokio::task::spawn_blocking(move || {
-                cgroup::ensure_cgroup(&stage_params.cgroup)?;
-                let ino = cgroup::cgroup_inode(&stage_params.cgroup)?;
-                let eff_mtu = Self::compute_effective_mtu(&stage_params, tunnel_mtu);
-                let ts = Self::compute_tailscale_active(&stage_params, tunnel_local_ip);
-                let cap_dns = collect_captured_dns_ips(stage_params.dns_capture, "/etc/resolv.conf");
-                let lans = if stage_params.route_all_host || !stage_params.mapped_cidrs.is_empty() {
-                    routing::collect_local_lan_cidrs(&stage_iface)
-                } else {
-                    Vec::new()
-                };
-                Ok::<_, anyhow::Error>((ino, eff_mtu, ts, cap_dns, lans))
-            })
-            .await
-            .context("update_tunnel staging task panicked")??;
+        let (
+            new_cgroup_ino,
+            new_effective_mtu,
+            new_tailscale_active,
+            new_captured_dns,
+            new_local_lans,
+        ) = tokio::task::spawn_blocking(move || {
+            cgroup::ensure_cgroup(&stage_params.cgroup)?;
+            let ino = cgroup::cgroup_inode(&stage_params.cgroup)?;
+            let eff_mtu = Self::compute_effective_mtu(&stage_params, tunnel_mtu);
+            let ts = Self::compute_tailscale_active(&stage_params, tunnel_local_ip);
+            let cap_dns = collect_captured_dns_ips(stage_params.dns_capture, "/etc/resolv.conf");
+            let lans = if stage_params.route_all_host || !stage_params.mapped_cidrs.is_empty() {
+                routing::collect_local_lan_cidrs(&stage_iface)
+            } else {
+                Vec::new()
+            };
+            Ok::<_, anyhow::Error>((ino, eff_mtu, ts, cap_dns, lans))
+        })
+        .await
+        .context("update_tunnel staging task panicked")??;
 
         let effective_upstreams = effective_dns_upstreams(&tunnel.dns_servers);
         let new_routing_params = RoutingParams {

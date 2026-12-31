@@ -76,7 +76,11 @@ pub fn is_flatpak_command(argv: &[String]) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("");
     if raw_name == "flatpak" {
-        return argv.iter().skip(1).take_while(|a| a.as_str() != "--").any(|a| a == "run");
+        return argv
+            .iter()
+            .skip(1)
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "run");
     }
     let Some(resolved) = resolve_executable_path(first) else {
         return false;
@@ -519,11 +523,26 @@ mod tests {
         std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
 
         // Refuse $HOME and $HOME/.config via symlinked or canonical paths.
-        assert!(!ensure_dir_0700_nofollow_with_home(&sym_home, Some(&sym_home)));
-        assert!(!ensure_dir_0700_nofollow_with_home(&sym_home.join(".config"), Some(&sym_home)));
-        assert!(!ensure_dir_0700_nofollow_with_home(&real_home, Some(&sym_home)));
-        assert!(!ensure_dir_0700_nofollow_with_home(&dot_config, Some(&sym_home)));
-        assert!(!ensure_dir_0700_nofollow_with_home(Path::new("/"), Some(&sym_home)));
+        assert!(!ensure_dir_0700_nofollow_with_home(
+            &sym_home,
+            Some(&sym_home)
+        ));
+        assert!(!ensure_dir_0700_nofollow_with_home(
+            &sym_home.join(".config"),
+            Some(&sym_home)
+        ));
+        assert!(!ensure_dir_0700_nofollow_with_home(
+            &real_home,
+            Some(&sym_home)
+        ));
+        assert!(!ensure_dir_0700_nofollow_with_home(
+            &dot_config,
+            Some(&sym_home)
+        ));
+        assert!(!ensure_dir_0700_nofollow_with_home(
+            Path::new("/"),
+            Some(&sym_home)
+        ));
         assert_eq!(
             fs::metadata(&real_home).unwrap().permissions().mode() & 0o777,
             0o755

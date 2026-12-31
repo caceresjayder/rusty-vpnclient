@@ -155,8 +155,13 @@ pub(crate) fn migrate_legacy_saved_apps_for_home(
                 Some("sh -c 'curl -fsS --max-time 8 https://ifconfig.me && echo'".to_string())
             }
             "google-chrome --user-data-dir=/tmp/chrome-vpn" => {
-                isolated_chromium_profile_arg_for_home(home, "google-chrome", "chrome", "chrome-vpn")
-                    .map(|arg| format!("google-chrome {arg}"))
+                isolated_chromium_profile_arg_for_home(
+                    home,
+                    "google-chrome",
+                    "chrome",
+                    "chrome-vpn",
+                )
+                .map(|arg| format!("google-chrome {arg}"))
             }
             "chromium --user-data-dir=/tmp/chromium-vpn" => {
                 isolated_chromium_profile_arg_for_home(home, "chromium", "chromium", "chromium-vpn")
@@ -194,10 +199,13 @@ mod tests {
     #[test]
     fn test_no_tmp_fallback_when_home_missing() {
         assert!(isolated_firefox_command_for_home(None).is_none());
-        assert!(
-            isolated_chromium_profile_arg_for_home(None, "google-chrome", "chrome", "chrome-vpn")
-                .is_none()
-        );
+        assert!(isolated_chromium_profile_arg_for_home(
+            None,
+            "google-chrome",
+            "chrome",
+            "chrome-vpn"
+        )
+        .is_none());
         let apps = default_saved_apps_for_home(None);
         for app in &apps {
             assert!(!app.command.contains("/tmp/"));

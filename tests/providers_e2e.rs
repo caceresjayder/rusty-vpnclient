@@ -239,8 +239,9 @@ async fn test_wireguard_e2e_pump_and_keepalive_default_and_ipv6_allowed_ips() {
     to_tun_tx.send(dummy_ipv4).await.unwrap();
 
     let metrics_c = Arc::clone(&metrics);
-    let pump_task =
-        tokio::spawn(async move { WireGuardSession::pump_io(&mut wg, tun, metrics_c, &mut disc_rx).await });
+    let pump_task = tokio::spawn(async move {
+        WireGuardSession::pump_io(&mut wg, tun, metrics_c, &mut disc_rx).await
+    });
 
     let echoed = tokio::time::timeout(std::time::Duration::from_secs(5), from_tun_rx.recv())
         .await
@@ -929,8 +930,9 @@ async fn test_f5_e2e_hdlc_pump_bad_fcs_and_2fa_stale_cookie() {
                             continue;
                         };
                         if proto == PPP_IP {
-                            let _ = write_f5_frame(&mut tls, mode, &encode_ppp_frame(PPP_IP, payload))
-                                .await;
+                            let _ =
+                                write_f5_frame(&mut tls, mode, &encode_ppp_frame(PPP_IP, payload))
+                                    .await;
                         } else if proto == PPP_LCP && payload.first() == Some(&5) {
                             let tack = build_ctrl(PPP_LCP, 6, payload[1], &[]);
                             let _ = write_f5_frame(&mut tls, mode, &tack).await;

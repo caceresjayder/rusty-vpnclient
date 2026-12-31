@@ -252,8 +252,9 @@ fn ensure_parent_dir_nofollow_with_home(
                 comps.next();
                 open_dir_nofollow(Path::new("/")).context("failed opening root directory '/'")?
             }
-            _ => open_dir_nofollow(Path::new("."))
-                .context("failed opening current directory '.'")?,
+            _ => {
+                open_dir_nofollow(Path::new(".")).context("failed opening current directory '.'")?
+            }
         };
         let parts = comps
             .filter_map(|c| match c {
@@ -399,7 +400,11 @@ fn write_private_atomic_with_home(
                 libc::openat(
                     dir_fd,
                     c_name.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
                     0o600 as libc::c_uint,
                 )
             };
@@ -726,7 +731,9 @@ mod tests {
         let err = write_private_atomic(&link_dir.join("config.toml"), b"secret", None).unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("without following symlinks") || msg.contains("ELOOP") || msg.contains("Too many levels"),
+            msg.contains("without following symlinks")
+                || msg.contains("ELOOP")
+                || msg.contains("Too many levels"),
             "unexpected error: {msg}"
         );
         assert!(!real_dir.join("config.toml").exists());

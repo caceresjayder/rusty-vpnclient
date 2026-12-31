@@ -439,7 +439,10 @@ mod tests {
             "/run/bad\0sock",
             "/run/bad\tsock",
         ] {
-            assert!(validate_socket_path(bad).is_err(), "expected err for {bad:?}");
+            assert!(
+                validate_socket_path(bad).is_err(),
+                "expected err for {bad:?}"
+            );
         }
 
         assert!(validate_http_header_value("session=abc123; path=/", "cookie").is_ok());

@@ -199,9 +199,7 @@ fn parse_ip_records(resp: &[u8], expected_id: u16, want_v6: bool) -> Result<Vec<
     let mut ips = Vec::new();
     for _ in 0..ancount {
         let next = skip_dns_name(resp, cursor).context("malformed DNS answer owner")?;
-        let rdata_start = next
-            .checked_add(10)
-            .context("DNS answer header overflow")?;
+        let rdata_start = next.checked_add(10).context("DNS answer header overflow")?;
         if rdata_start > resp.len() {
             break;
         }
@@ -351,8 +349,7 @@ async fn resolve_via_dns_servers_qtype(
     let mut errors = Vec::new();
     let mut saw_nxdomain = false;
 
-    let spawn_srv = |join_set: &mut JoinSet<(SocketAddr, Result<Vec<IpAddr>>)>,
-                     srv: SocketAddr| {
+    let spawn_srv = |join_set: &mut JoinSet<(SocketAddr, Result<Vec<IpAddr>>)>, srv: SocketAddr| {
         let q = query.clone();
         join_set.spawn(async move {
             let res = query_server_records(&q, query_id, want_v6, srv, so_mark, deadline).await;
@@ -754,15 +751,9 @@ fe80::1 vpn.example.local
         }
 
         // Only when no host resolvers are configured should public fallback be used.
-        let got = resolve_marked_with_host_policy(
-            "gw.corp.internal",
-            443,
-            &[],
-            &[pub_addr],
-            None,
-        )
-        .await
-        .unwrap();
+        let got = resolve_marked_with_host_policy("gw.corp.internal", 443, &[], &[pub_addr], None)
+            .await
+            .unwrap();
         assert_eq!(got, SocketAddr::from(([203, 0, 113, 55], 443)));
         assert!(saw_public.load(Ordering::SeqCst));
 

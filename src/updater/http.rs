@@ -348,8 +348,7 @@ pub fn validate_release_html_url(
         );
     }
     let expected_prefix = format!("/{}/releases/", repo.trim_matches('/'));
-    if !parsed.path_and_query.starts_with(&expected_prefix)
-        || parsed.path_and_query.contains("..")
+    if !parsed.path_and_query.starts_with(&expected_prefix) || parsed.path_and_query.contains("..")
     {
         bail!(
             "release URL path '{}' does not start with '{expected_prefix}'",
@@ -361,10 +360,7 @@ pub fn validate_release_html_url(
 
 fn validate_extra_headers(extra_headers: &[(&str, &str)]) -> Result<()> {
     for (k, v) in extra_headers {
-        if k.is_empty()
-            || k.bytes()
-                .any(|b| b <= 0x20 || b >= 0x7f || b == b':')
-        {
+        if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b':') {
             bail!("invalid HTTP header name '{k}'");
         }
         if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -510,7 +506,9 @@ pub(crate) fn is_chunked_encoding(headers: &[(String, String)]) -> Result<bool> 
             if v.trim().eq_ignore_ascii_case("chunked") {
                 found_chunked = true;
             } else {
-                bail!("unsupported Transfer-Encoding header '{v}' (only exact 'chunked' is allowed)");
+                bail!(
+                    "unsupported Transfer-Encoding header '{v}' (only exact 'chunked' is allowed)"
+                );
             }
         } else if k.eq_ignore_ascii_case("content-encoding")
             && !v.trim().is_empty()
@@ -868,10 +866,9 @@ pub(crate) async fn https_get_to_file_with_policy(
             };
             let n =
                 read_body_to_sink(&headers, stream, initial_body, max_bytes, &mut writer).await?;
-            writer
-                .file
-                .sync_all()
-                .with_context(|| format!("failed fsyncing staged download {}", dest_path.display()))?;
+            writer.file.sync_all().with_context(|| {
+                format!("failed fsyncing staged download {}", dest_path.display())
+            })?;
             let digest = hex::encode(writer.hasher.finalize());
             return Ok((n, digest));
         }

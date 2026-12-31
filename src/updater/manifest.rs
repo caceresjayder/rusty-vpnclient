@@ -122,11 +122,7 @@ pub fn decode_ed25519_signature(raw: &[u8]) -> Result<[u8; 64]> {
 }
 
 /// Verifies a detached Ed25519 signature over `message` using `ring::signature::ED25519`.
-pub fn verify_ed25519_signature(
-    message: &[u8],
-    sig_bytes: &[u8],
-    pubkey: &[u8; 32],
-) -> Result<()> {
+pub fn verify_ed25519_signature(message: &[u8], sig_bytes: &[u8], pubkey: &[u8; 32]) -> Result<()> {
     let sig = decode_ed25519_signature(sig_bytes)?;
     UnparsedPublicKey::new(&ED25519, pubkey)
         .verify(message, &sig)
@@ -217,7 +213,8 @@ pub fn validate_attestation_bundles(
         let Some(dsse) = bundle.get("dsseEnvelope").and_then(|v| v.as_object()) else {
             continue;
         };
-        if dsse.get("payloadType").and_then(|v| v.as_str()) != Some("application/vnd.in-toto+json") {
+        if dsse.get("payloadType").and_then(|v| v.as_str()) != Some("application/vnd.in-toto+json")
+        {
             continue;
         }
         let valid_sigs = dsse
@@ -237,7 +234,8 @@ pub fn validate_attestation_bundles(
         let Some(payload_b64) = dsse.get("payload").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Ok(payload_bytes) = base64::engine::general_purpose::STANDARD.decode(payload_b64.trim())
+        let Ok(payload_bytes) =
+            base64::engine::general_purpose::STANDARD.decode(payload_b64.trim())
         else {
             continue;
         };
@@ -245,7 +243,9 @@ pub fn validate_attestation_bundles(
             continue;
         };
         if stmt.statement_type != "https://in-toto.io/Statement/v1"
-            || !stmt.predicate_type.starts_with("https://slsa.dev/provenance/")
+            || !stmt
+                .predicate_type
+                .starts_with("https://slsa.dev/provenance/")
         {
             continue;
         }
@@ -334,8 +334,7 @@ pub fn verify_with_gh_attestation(
     };
     let signer_workflow = format!("{}/{RELEASE_SIGNER_WORKFLOW_PATH}", repo.trim_matches('/'));
     let mut cmd = Command::new(gh_bin);
-    cmd.env_remove("GH_HOST")
-        .env_remove("SIGSTORE_TUF_ROOT");
+    cmd.env_remove("GH_HOST").env_remove("SIGSTORE_TUF_ROOT");
     if unsafe { libc::geteuid() } == 0 {
         cmd.env_remove("GH_CONFIG_DIR");
     }
@@ -387,7 +386,10 @@ pub fn verify_with_gh_attestation(
             } else {
                 let detail = stderr.trim();
                 if detail.is_empty() {
-                    GhVerifyOutcome::Failed(format!("`{gh_bin} attestation verify` exited with {}", o.status))
+                    GhVerifyOutcome::Failed(format!(
+                        "`{gh_bin} attestation verify` exited with {}",
+                        o.status
+                    ))
                 } else {
                     GhVerifyOutcome::Failed(detail.to_string())
                 }

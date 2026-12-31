@@ -310,13 +310,8 @@ pub async fn check_for_updates_with(
     install_method: InstallMethod,
     arch: ArchTarget,
 ) -> Result<UpdateCheckResult> {
-    check_for_updates_with_policy(
-        endpoints,
-        install_method,
-        arch,
-        &RedirectPolicy::GithubOnly,
-    )
-    .await
+    check_for_updates_with_policy(endpoints, install_method, arch, &RedirectPolicy::GithubOnly)
+        .await
 }
 
 async fn check_for_updates_with_policy(
@@ -372,10 +367,10 @@ async fn check_for_updates_with_policy(
             .await?;
             if !matches!(web_resp.status, 301 | 302 | 303 | 307 | 308) {
                 bail!(
-                    "GitHub API rate-limited (HTTP {}) and fallback release lookup returned HTTP {}",
-                    resp.status,
-                    web_resp.status
-                );
+                "GitHub API rate-limited (HTTP {}) and fallback release lookup returned HTTP {}",
+                resp.status,
+                web_resp.status
+            );
             }
             let loc = header_value(&web_resp.headers, "location")
                 .context("GitHub /releases/latest redirect missing Location header")?;
@@ -707,7 +702,9 @@ async fn stage_update_with_policy_and_options(
                 }
             }
         } else {
-            att_note = "gh CLI verification disabled; unverified Attestations API JSON is not trusted".to_string();
+            att_note =
+                "gh CLI verification disabled; unverified Attestations API JSON is not trusted"
+                    .to_string();
         }
 
         match verified {
@@ -790,7 +787,12 @@ mod tests {
         (kp, pubkey)
     }
 
-    fn make_attestation_json(sha256: &str, repo: &str, wf_path: &str, include_sig: bool) -> Vec<u8> {
+    fn make_attestation_json(
+        sha256: &str,
+        repo: &str,
+        wf_path: &str,
+        include_sig: bool,
+    ) -> Vec<u8> {
         let statement = serde_json::json!({
             "_type": "https://in-toto.io/Statement/v1",
             "predicateType": "https://slsa.dev/provenance/v1",
@@ -946,7 +948,9 @@ mod tests {
         assert!(is_allowed_github_host("github.com"));
         assert!(is_allowed_github_host("api.github.com"));
         assert!(is_allowed_github_host("objects.githubusercontent.com"));
-        assert!(is_allowed_github_host("release-assets.githubusercontent.com"));
+        assert!(is_allowed_github_host(
+            "release-assets.githubusercontent.com"
+        ));
         assert!(!is_allowed_github_host("raw.githubusercontent.com"));
         assert!(!is_allowed_github_host("gist.githubusercontent.com"));
         assert!(!is_allowed_github_host("sub.cdn.githubusercontent.com"));
@@ -968,15 +972,15 @@ mod tests {
         assert!(is_disallowed_ip("fc00::1".parse::<IpAddr>().unwrap()));
         assert!(is_disallowed_ip("64:ff9b::1".parse::<IpAddr>().unwrap()));
         assert!(is_disallowed_ip("64:ff9b:1::1".parse::<IpAddr>().unwrap()));
-        assert!(is_disallowed_ip("2002:c000:0201::".parse::<IpAddr>().unwrap()));
+        assert!(is_disallowed_ip(
+            "2002:c000:0201::".parse::<IpAddr>().unwrap()
+        ));
         assert!(is_disallowed_ip("2001::1".parse::<IpAddr>().unwrap()));
         assert!(is_disallowed_ip("100::1".parse::<IpAddr>().unwrap()));
         assert!(is_disallowed_ip(
             "::ffff:127.0.0.1".parse::<IpAddr>().unwrap()
         ));
-        assert!(!is_disallowed_ip(
-            "140.82.121.4".parse::<IpAddr>().unwrap()
-        ));
+        assert!(!is_disallowed_ip("140.82.121.4".parse::<IpAddr>().unwrap()));
         assert!(!is_disallowed_ip(
             "2606:4700:4700::1111".parse::<IpAddr>().unwrap()
         ));
@@ -1020,11 +1024,20 @@ mod tests {
             http::parse_content_length(&[("Content-Length".into(), "42".into())]).unwrap(),
             Some(42)
         );
-        assert!(http::is_chunked_encoding(&[("Transfer-Encoding".into(), "chunked".into())]).unwrap());
-        assert!(http::is_chunked_encoding(&[("Transfer-Encoding".into(), "gzip, chunked".into())]).is_err());
-        assert!(http::is_chunked_encoding(&[("Transfer-Encoding".into(), "xchunked".into())]).is_err());
+        assert!(
+            http::is_chunked_encoding(&[("Transfer-Encoding".into(), "chunked".into())]).unwrap()
+        );
+        assert!(
+            http::is_chunked_encoding(&[("Transfer-Encoding".into(), "gzip, chunked".into())])
+                .is_err()
+        );
+        assert!(
+            http::is_chunked_encoding(&[("Transfer-Encoding".into(), "xchunked".into())]).is_err()
+        );
         assert!(http::is_chunked_encoding(&[("Content-Encoding".into(), "gzip".into())]).is_err());
-        assert!(!http::is_chunked_encoding(&[("Content-Encoding".into(), "identity".into())]).unwrap());
+        assert!(
+            !http::is_chunked_encoding(&[("Content-Encoding".into(), "identity".into())]).unwrap()
+        );
 
         let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let sums = format!(
@@ -1103,36 +1116,60 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
 
         // Attestation JSON validation
         let digest = "ab".repeat(32);
-        let ok_json = make_attestation_json(&digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH, true);
-        assert!(
-            validate_attestation_response(&ok_json, &digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH)
-                .unwrap()
-                .is_some()
+        let ok_json =
+            make_attestation_json(&digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH, true);
+        assert!(validate_attestation_response(
+            &ok_json,
+            &digest,
+            GITHUB_REPO,
+            RELEASE_SIGNER_WORKFLOW_PATH
+        )
+        .unwrap()
+        .is_some());
+        let wrong_digest = make_attestation_json(
+            &"cd".repeat(32),
+            GITHUB_REPO,
+            RELEASE_SIGNER_WORKFLOW_PATH,
+            true,
         );
-        let wrong_digest = make_attestation_json(&"cd".repeat(32), GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH, true);
-        assert!(
-            validate_attestation_response(&wrong_digest, &digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH)
-                .unwrap()
-                .is_none()
-        );
-        let wrong_repo = make_attestation_json(&digest, "evil/fork", RELEASE_SIGNER_WORKFLOW_PATH, true);
-        assert!(
-            validate_attestation_response(&wrong_repo, &digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH)
-                .unwrap()
-                .is_none()
-        );
-        let wrong_wf = make_attestation_json(&digest, GITHUB_REPO, ".github/workflows/evil.yml", true);
-        assert!(
-            validate_attestation_response(&wrong_wf, &digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH)
-                .unwrap()
-                .is_none()
-        );
-        let no_sig = make_attestation_json(&digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH, false);
-        assert!(
-            validate_attestation_response(&no_sig, &digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH)
-                .unwrap()
-                .is_none()
-        );
+        assert!(validate_attestation_response(
+            &wrong_digest,
+            &digest,
+            GITHUB_REPO,
+            RELEASE_SIGNER_WORKFLOW_PATH
+        )
+        .unwrap()
+        .is_none());
+        let wrong_repo =
+            make_attestation_json(&digest, "evil/fork", RELEASE_SIGNER_WORKFLOW_PATH, true);
+        assert!(validate_attestation_response(
+            &wrong_repo,
+            &digest,
+            GITHUB_REPO,
+            RELEASE_SIGNER_WORKFLOW_PATH
+        )
+        .unwrap()
+        .is_none());
+        let wrong_wf =
+            make_attestation_json(&digest, GITHUB_REPO, ".github/workflows/evil.yml", true);
+        assert!(validate_attestation_response(
+            &wrong_wf,
+            &digest,
+            GITHUB_REPO,
+            RELEASE_SIGNER_WORKFLOW_PATH
+        )
+        .unwrap()
+        .is_none());
+        let no_sig =
+            make_attestation_json(&digest, GITHUB_REPO, RELEASE_SIGNER_WORKFLOW_PATH, false);
+        assert!(validate_attestation_response(
+            &no_sig,
+            &digest,
+            GITHUB_REPO,
+            RELEASE_SIGNER_WORKFLOW_PATH
+        )
+        .unwrap()
+        .is_none());
 
         // Strict pre-validation: empty verificationMaterial, wrong artifact name, wrong tag ref, multi-bundle
         let empty_vm = serde_json::to_vec(&serde_json::json!({
@@ -1284,7 +1321,9 @@ ExecStart=/usr/local/bin/rusty-vpnclient daemon --allowed-uid 1000
         let bad_arch = install::parse_deb_control_fields(
             "Package: rusty-vpnclient\nArchitecture: arm64\nVersion: 2.0.0\n",
         );
-        assert!(install::validate_deb_control_info(&bad_arch, "amd64", &current_sv, false).is_err());
+        assert!(
+            install::validate_deb_control_info(&bad_arch, "amd64", &current_sv, false).is_err()
+        );
         let downgrade = install::parse_deb_control_fields(
             "Package: rusty-vpnclient\nArchitecture: amd64\nVersion: 1.2.2\n",
         );

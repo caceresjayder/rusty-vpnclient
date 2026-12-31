@@ -103,9 +103,7 @@ pub async fn consume_start_tunnel_preamble<R: AsyncRead + Unpin>(
     loop {
         let n = reader.read(&mut tmp).await?;
         if n == 0 {
-            bail!(
-                "unexpected EOF waiting for GlobalProtect START_TUNNEL preamble"
-            );
+            bail!("unexpected EOF waiting for GlobalProtect START_TUNNEL preamble");
         }
         seen.extend_from_slice(&tmp[..n]);
 
@@ -165,7 +163,10 @@ mod tests {
         let leftover = consume_start_tunnel_preamble(&mut client).await.unwrap();
         let mut combined = leftover;
         let mut frame_buf = Vec::new();
-        while try_decode_gp_frame(&combined, &mut frame_buf).unwrap().is_none() {
+        while try_decode_gp_frame(&combined, &mut frame_buf)
+            .unwrap()
+            .is_none()
+        {
             let mut tmp = [0u8; 256];
             let n = client.read(&mut tmp).await.unwrap();
             assert!(n > 0);
@@ -178,7 +179,10 @@ mod tests {
         assert_eq!(frame_buf, pkt);
         combined.drain(..consumed);
 
-        while try_decode_gp_frame(&combined, &mut frame_buf).unwrap().is_none() {
+        while try_decode_gp_frame(&combined, &mut frame_buf)
+            .unwrap()
+            .is_none()
+        {
             let mut tmp = [0u8; 256];
             let n = client.read(&mut tmp).await.unwrap();
             assert!(n > 0);
@@ -196,9 +200,7 @@ mod tests {
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 12\r\n\r\nSTART_TUNNEL")
             .await
             .unwrap();
-        let err = consume_start_tunnel_preamble(&mut c_err)
-            .await
-            .unwrap_err();
+        let err = consume_start_tunnel_preamble(&mut c_err).await.unwrap_err();
         assert!(format!("{err:#}").contains("HTTP 403"));
     }
 }

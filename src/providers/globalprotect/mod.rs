@@ -79,8 +79,7 @@ impl StreamTunnelHandler for GpHandler {
         rx_pkt: &mut Vec<u8>,
         _ctrl_out: &mut Vec<u8>,
     ) -> Result<Option<FrameAction>> {
-        let Some((consumed, ethertype)) =
-            framing::try_decode_gp_frame(rx_buf.unread(), rx_pkt)?
+        let Some((consumed, ethertype)) = framing::try_decode_gp_frame(rx_buf.unread(), rx_pkt)?
         else {
             return Ok(None);
         };
@@ -554,10 +553,7 @@ impl GlobalProtectSession {
         let tunnel_config = TunnelConfig {
             local_ip,
             peer_ip,
-            mtu: gp_cfg
-                .mtu
-                .map(|m| clamp_mtu_safe(m, mtu))
-                .unwrap_or(mtu),
+            mtu: gp_cfg.mtu.map(|m| clamp_mtu_safe(m, mtu)).unwrap_or(mtu),
             dns_servers: gp_cfg.dns_servers,
             dns_domains: gp_cfg.dns_suffix.iter().cloned().collect(),
             dns_suffix: gp_cfg.dns_suffix,

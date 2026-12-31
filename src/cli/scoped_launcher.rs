@@ -146,7 +146,12 @@ pub async fn run_scoped_command_in_cgroup(
     let my_uid = unsafe { libc::geteuid() };
     let started = Instant::now();
     let caller_cg_norm = caller_initial_cgroup
-        .map(|s| s.trim().trim_start_matches('/').trim_end_matches('/').to_string())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .to_string()
+        })
         .filter(|s| !s.is_empty());
 
     let mut observed_scopes: Vec<String> = Vec::new();
@@ -220,7 +225,9 @@ pub async fn run_scoped_command_in_cgroup(
                         last_scope_attach = Some(Instant::now());
                     }
                     Ok(IpcResponse::Error { message }) => {
-                        eprintln!("warning: failed attaching app scope '{scope}' to VPN: {message}");
+                        eprintln!(
+                            "warning: failed attaching app scope '{scope}' to VPN: {message}"
+                        );
                     }
                     Ok(other) => {
                         eprintln!(
@@ -277,10 +284,7 @@ pub async fn run_scoped_command_in_cgroup(
             && last_scope_attach.is_some_and(|t| t.elapsed() >= SETTLED_QUIET_WINDOW);
 
         if let Some((status, exit_at)) = child_exit {
-            if observed_scopes.is_empty()
-                || settled
-                || exit_at.elapsed() >= FAST_EXIT_GRACE
-            {
+            if observed_scopes.is_empty() || settled || exit_at.elapsed() >= FAST_EXIT_GRACE {
                 if !status.success() {
                     bail!("'{prog}' exited with {status}");
                 }
@@ -341,8 +345,14 @@ mod tests {
             Duration::from_millis(100)
         );
 
-        assert!(!should_attempt_scope_attach(true, Duration::from_millis(100)));
-        assert!(should_attempt_scope_attach(false, Duration::from_millis(100)));
+        assert!(!should_attempt_scope_attach(
+            true,
+            Duration::from_millis(100)
+        ));
+        assert!(should_attempt_scope_attach(
+            false,
+            Duration::from_millis(100)
+        ));
         assert!(should_attempt_scope_attach(true, BOOTSTRAP_HOLDOFF));
 
         assert!(ipc_is_disconnected_error(&IpcResponse::Error {

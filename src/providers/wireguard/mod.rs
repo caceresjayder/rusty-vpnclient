@@ -120,7 +120,11 @@ impl WireGuardSession {
         let udp = UdpSocket::from_std(std_sock)
             .context("failed registering WireGuard UDP socket with tokio")?;
 
-        let keepalive = ctx.profile.wireguard.persistent_keepalive.filter(|&s| s > 0);
+        let keepalive = ctx
+            .profile
+            .wireguard
+            .persistent_keepalive
+            .filter(|&s| s > 0);
         let persistent_keepalive = keepalive.unwrap_or(0);
         let rand_idx: u32 = rand::random();
         let mut tunn = Tunn::new(

@@ -58,10 +58,7 @@ pub fn is_allowed_release_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix(ALLOWED_RELEASE_URL_PREFIX) else {
         return false;
     };
-    rest.is_empty()
-        || rest.starts_with('/')
-        || rest.starts_with('?')
-        || rest.starts_with('#')
+    rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
 }
 
 /// Validates a control socket path via `crate::config::validate_socket_path`.
@@ -160,20 +157,15 @@ fn open_existing_dir_chain_impl(
     let mut cur = match open_dir_nofollow(base) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e)
-            if is_symlink_open_err(&e, base)
-                && (trust_anchor || is_invoking_home(base)) =>
-        {
+        Err(e) if is_symlink_open_err(&e, base) && (trust_anchor || is_invoking_home(base)) => {
             open_canonical_anchor_dir(base).with_context(|| {
-                format!(
-                    "failed opening trusted anchor directory {}",
-                    base.display()
-                )
+                format!("failed opening trusted anchor directory {}", base.display())
             })?
         }
         Err(e) => {
-            return Err(e)
-                .with_context(|| format!("failed opening directory {} (O_NOFOLLOW)", base.display()))
+            return Err(e).with_context(|| {
+                format!("failed opening directory {} (O_NOFOLLOW)", base.display())
+            })
         }
     };
 
@@ -364,15 +356,9 @@ fn ensure_dir_chain_impl(
     let is_root = unsafe { libc::geteuid() } == 0;
     let mut cur = match open_dir_nofollow(base) {
         Ok(fd) => fd,
-        Err(e)
-            if is_symlink_open_err(&e, base)
-                && (trust_anchor || is_invoking_home(base)) =>
-        {
+        Err(e) if is_symlink_open_err(&e, base) && (trust_anchor || is_invoking_home(base)) => {
             open_canonical_anchor_dir(base).with_context(|| {
-                format!(
-                    "failed opening trusted anchor directory {}",
-                    base.display()
-                )
+                format!("failed opening trusted anchor directory {}", base.display())
             })?
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -437,8 +423,7 @@ pub fn read_file_capped_nofollow(path: &Path, max_bytes: usize) -> Result<String
             .with_context(|| format!("failed opening {} (O_NOFOLLOW)", path.display()));
     }
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let st = fstat_fd(&owned)
-        .with_context(|| format!("failed stating {}", path.display()))?;
+    let st = fstat_fd(&owned).with_context(|| format!("failed stating {}", path.display()))?;
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         bail!("{} is not a regular file", path.display());
     }
@@ -789,19 +774,28 @@ pub(crate) mod tests {
 
         // Trailing slash on anchor is still rejected.
         let sym_home_slash = PathBuf::from(format!("{}/", sym_home.display()));
-        assert!(ensure_dir_chain_with_anchor(&sym_home_slash, Path::new("ok"), 0o700, None).is_err());
+        assert!(
+            ensure_dir_chain_with_anchor(&sym_home_slash, Path::new("ok"), 0o700, None).is_err()
+        );
 
         // Symlinked anchor succeeds and opens/creates real child directory.
-        assert!(ensure_dir_chain_with_anchor(&sym_home, Path::new(".local/state"), 0o700, None).is_ok());
+        assert!(
+            ensure_dir_chain_with_anchor(&sym_home, Path::new(".local/state"), 0o700, None).is_ok()
+        );
         assert!(real_home.join(".local/state").is_dir());
-        assert!(open_existing_dir_chain_with_anchor(&sym_home, Path::new(".local/state"))
-            .unwrap()
-            .is_some());
+        assert!(
+            open_existing_dir_chain_with_anchor(&sym_home, Path::new(".local/state"))
+                .unwrap()
+                .is_some()
+        );
 
         // Symlinked child below symlinked anchor is still refused.
         let victim = TestTempDir::new("dir-chain-anchor-victim");
         std::os::unix::fs::symlink(&victim.0, real_home.join(".local/evil")).unwrap();
-        assert!(ensure_dir_chain_with_anchor(&sym_home, Path::new(".local/evil/sub"), 0o700, None).is_err());
+        assert!(
+            ensure_dir_chain_with_anchor(&sym_home, Path::new(".local/evil/sub"), 0o700, None)
+                .is_err()
+        );
         assert!(open_existing_dir_chain_with_anchor(&sym_home, Path::new(".local/evil")).is_err());
         assert!(!victim.0.join("sub").exists());
 

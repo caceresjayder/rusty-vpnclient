@@ -233,7 +233,10 @@ mod tests {
 
         assert!(!command_exists_in_path("custom-vpn-tool"));
         let env_vars = vec![("PATH".to_string(), tmp.0.to_string_lossy().into_owned())];
-        assert!(command_exists_in_path_with_env("custom-vpn-tool", &env_vars));
+        assert!(command_exists_in_path_with_env(
+            "custom-vpn-tool",
+            &env_vars
+        ));
         assert_eq!(
             resolve_executable_path_with_env("custom-vpn-tool", &env_vars),
             Some(bin)

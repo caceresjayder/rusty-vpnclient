@@ -7,7 +7,9 @@ use tracing::{debug, warn};
 
 use crate::config::{DnsCaptureMode, DEFAULT_IFACE};
 
-use super::policy::{cidr_is_strictly_inside, nft_table_name, NftConfig, NftPolicy, TAILSCALE_MARK_MATCH};
+use super::policy::{
+    cidr_is_strictly_inside, nft_table_name, NftConfig, NftPolicy, TAILSCALE_MARK_MATCH,
+};
 
 pub fn render_ruleset(cfg: &NftConfig) -> Result<String> {
     render_ruleset_with_options(cfg, true)

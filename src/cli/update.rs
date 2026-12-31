@@ -155,7 +155,9 @@ pub async fn run_self_update(args: &SelfUpdateArgs) -> Result<()> {
             ..
         } | InstallMethod::DebianPackage { .. }
     ) {
-        println!("  Note           : Active VPN sessions will disconnect while the daemon restarts.");
+        println!(
+            "  Note           : Active VPN sessions will disconnect while the daemon restarts."
+        );
     }
 
     if !args.yes {

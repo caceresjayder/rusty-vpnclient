@@ -77,7 +77,10 @@ async fn read_line_capped<R: AsyncBufRead + Unpin>(
     if !truncated && buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    Ok(Some((String::from_utf8_lossy(&buf).into_owned(), truncated)))
+    Ok(Some((
+        String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+    )))
 }
 
 async fn reap_child_with_timeout(
@@ -375,7 +378,10 @@ pub(crate) async fn connect_via_pkexec(
     };
 
     let mut creds_msg = UiBridgeInbound::Credentials {
-        password: creds.password.as_ref().map(|s| s.expose_secret().to_string()),
+        password: creds
+            .password
+            .as_ref()
+            .map(|s| s.expose_secret().to_string()),
         otp: None,
         cookie: None,
         wg_private_key: creds
@@ -406,7 +412,10 @@ pub(crate) async fn connect_via_pkexec(
             .write_all(line.as_bytes())
             .await
             .context("failed writing credentials to UI bridge stdin")?;
-        stdin.flush().await.context("failed flushing bridge stdin")?;
+        stdin
+            .flush()
+            .await
+            .context("failed flushing bridge stdin")?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -666,7 +675,8 @@ pub(crate) async fn connect_via_pkexec(
                     &ctx_out,
                     UiEvent::Notice {
                         is_error: false,
-                        text: "pkexec helper did not finish exiting within timeout (detached).".to_string(),
+                        text: "pkexec helper did not finish exiting within timeout (detached)."
+                            .to_string(),
                     },
                 );
                 if saw_connected || !saw_terminal_error {
@@ -824,9 +834,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_cancel_active_bridge_noop_after_connected() {
+        use crate::config::{AppConfig, DEFAULT_SOCKET_PATH};
         use std::sync::atomic::AtomicU64;
         use tokio::sync::{Mutex, RwLock};
-        use crate::config::{AppConfig, DEFAULT_SOCKET_PATH};
 
         let state = ControllerState {
             config_path: RwLock::new(std::path::PathBuf::new()),

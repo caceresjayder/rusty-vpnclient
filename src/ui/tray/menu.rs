@@ -156,7 +156,10 @@ pub(crate) struct TrayVisualSnapshot {
     update_busy: bool,
 }
 
-fn effective_saved_apps_for(cfg: &AppConfig, cached_defaults: &[SavedApp]) -> Vec<(String, String)> {
+fn effective_saved_apps_for(
+    cfg: &AppConfig,
+    cached_defaults: &[SavedApp],
+) -> Vec<(String, String)> {
     let apps = if cfg.saved_apps.is_empty() {
         cached_defaults
     } else {
@@ -836,7 +839,9 @@ mod tests {
             profiles,
             saved_apps: vec![SavedApp {
                 name: "Chrome_VPN".into(),
-                command: "google-chrome --user-data-dir=/home/user/.config/rusty-vpnclient/chrome-vpn".into(),
+                command:
+                    "google-chrome --user-data-dir=/home/user/.config/rusty-vpnclient/chrome-vpn"
+                        .into(),
             }],
             ..Default::default()
         };

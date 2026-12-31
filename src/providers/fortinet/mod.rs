@@ -55,7 +55,10 @@ impl fmt::Debug for FortiConnectOptions {
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
             .field("realm", &self.realm)
-            .field("pre_cookie", &self.pre_cookie.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "pre_cookie",
+                &self.pre_cookie.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("requested_mtu", &self.requested_mtu)
             .field("bypass_mark", &self.bypass_mark)
             .field("fallback_addr", &self.fallback_addr)
@@ -202,10 +205,7 @@ impl StreamTunnelHandler for FortiStreamHandler<'_> {
 }
 
 impl FortiSession {
-    pub async fn connect<F, Fut>(
-        mut opts: FortiConnectOptions,
-        mut otp_provider: F,
-    ) -> Result<Self>
+    pub async fn connect<F, Fut>(mut opts: FortiConnectOptions, mut otp_provider: F) -> Result<Self>
     where
         F: FnMut(OtpChallenge) -> Fut,
         Fut: std::future::Future<Output = Result<String>>,
@@ -288,9 +288,13 @@ impl FortiSession {
                 reader: FortiBufferedReader::with_initial(rx, Vec::new()),
                 writer: tx,
             };
-            let params =
-                negotiate_ppp(&mut transport, &mut ppp, "FortiGate", Duration::from_secs(30))
-                    .await?;
+            let params = negotiate_ppp(
+                &mut transport,
+                &mut ppp,
+                "FortiGate",
+                Duration::from_secs(30),
+            )
+            .await?;
             let (_, rem) = transport.reader.into_parts();
             (params, rem)
         };

@@ -112,7 +112,10 @@ pub fn is_public_fallback_eligible_with_exclusions(
         return false;
     }
     let name = qname.trim_end_matches('.').to_ascii_lowercase();
-    for raw in vpn_suffix.into_iter().chain(vpn_domains.iter().map(String::as_str)) {
+    for raw in vpn_suffix
+        .into_iter()
+        .chain(vpn_domains.iter().map(String::as_str))
+    {
         if let Some(sfx) = normalize_domain_suffix(raw) {
             if domain_matches_suffix(&name, &sfx) {
                 return false;

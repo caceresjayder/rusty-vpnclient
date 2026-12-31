@@ -306,7 +306,10 @@ fn test_serialized_controller_command_ordering() {
                 UiEvent::ProfileSaved { profile, .. } => {
                     saved_hosts.push(profile.host.unwrap_or_default());
                 }
-                UiEvent::Notice { is_error: true, text } if text.contains("port") || text.contains("Port") => {
+                UiEvent::Notice {
+                    is_error: true,
+                    text,
+                } if text.contains("port") || text.contains("Port") => {
                     saw_port_error = true;
                 }
                 _ => {}

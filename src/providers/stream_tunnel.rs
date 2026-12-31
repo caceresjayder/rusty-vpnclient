@@ -24,10 +24,8 @@ pub trait PacketIo {
     fn iface_name(&self) -> Option<&str> {
         None
     }
-    fn read_packet<'a>(
-        &'a self,
-        buf: &'a mut [u8],
-    ) -> impl Future<Output = io::Result<usize>> + 'a;
+    fn read_packet<'a>(&'a self, buf: &'a mut [u8])
+        -> impl Future<Output = io::Result<usize>> + 'a;
     fn write_packet<'a>(&'a self, pkt: &'a [u8]) -> impl Future<Output = io::Result<usize>> + 'a;
 }
 

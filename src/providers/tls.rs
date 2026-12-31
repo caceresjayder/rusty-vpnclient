@@ -4,7 +4,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use std::hint::black_box;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
@@ -13,6 +12,7 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
 };
 use sha2::{Digest, Sha256};
+use std::hint::black_box;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -70,10 +70,9 @@ fn system_root_verifier(provider: &Arc<CryptoProvider>) -> Result<Arc<WebPkiServ
         let _ = roots.add(cert);
     }
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let webpki =
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
-            .build()
-            .context("failed building WebPkiServerVerifier")?;
+    let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+        .build()
+        .context("failed building WebPkiServerVerifier")?;
     Ok(Arc::clone(SYSTEM_ROOT_VERIFIER.get_or_init(|| webpki)))
 }
 

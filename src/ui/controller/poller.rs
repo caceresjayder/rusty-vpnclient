@@ -188,10 +188,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_reloaded_config_rejects_stale_generation_and_mtime() {
+        use crate::config::{ProfileConfig, DEFAULT_SOCKET_PATH};
         use std::path::PathBuf;
         use std::sync::atomic::AtomicU64;
         use tokio::sync::{Mutex, RwLock};
-        use crate::config::{ProfileConfig, DEFAULT_SOCKET_PATH};
 
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(20);

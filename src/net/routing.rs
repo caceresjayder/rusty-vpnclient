@@ -240,7 +240,12 @@ struct ExistingTableRule {
     oif: Option<String>,
 }
 
-fn collect_existing_table_rules(ip_rule_output: &str, table_id: u32, fwmark: u32, iface: &str) -> Vec<ExistingTableRule> {
+fn collect_existing_table_rules(
+    ip_rule_output: &str,
+    table_id: u32,
+    fwmark: u32,
+    iface: &str,
+) -> Vec<ExistingTableRule> {
     let table_str = table_id.to_string();
     let mut out = Vec::new();
     for line in ip_rule_output.lines() {
@@ -542,10 +547,7 @@ pub fn setup_routing_with_gateway(
         if is_desired_fwmark || is_desired_oif {
             continue;
         }
-        let pref_part = r
-            .pref
-            .map(|p| format!("pref {p} "))
-            .unwrap_or_default();
+        let pref_part = r.pref.map(|p| format!("pref {p} ")).unwrap_or_default();
         if let Some(ref raw_fwmark) = r.fwmark_raw {
             del_rule_cmds.push(format!(
                 "rule del {pref_part}fwmark {raw_fwmark} lookup {table_str}"
@@ -678,9 +680,7 @@ pub fn has_policy_rule_in_output(
         if !has_lookup {
             continue;
         }
-        let has_oif = tokens
-            .windows(2)
-            .any(|w| w[0] == "oif" && w[1] == iface);
+        let has_oif = tokens.windows(2).any(|w| w[0] == "oif" && w[1] == iface);
         let has_fwmark = tokens
             .windows(2)
             .any(|w| w[0] == "fwmark" && parse_fwmark_spec(w[1]).is_some_and(|(m, _)| m == fwmark));
@@ -720,7 +720,9 @@ fn build_teardown_rule_del_commands(
                     "rule del {pref_part}fwmark {raw_fwmark} lookup {table_str}"
                 ));
             } else if r.oif.as_deref() == Some(iface) {
-                del_cmds.push(format!("rule del {pref_part}oif {iface} lookup {table_str}"));
+                del_cmds.push(format!(
+                    "rule del {pref_part}oif {iface} lookup {table_str}"
+                ));
             }
         }
     } else {

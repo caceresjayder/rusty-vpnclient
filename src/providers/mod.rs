@@ -153,7 +153,10 @@ impl fmt::Debug for ConnectContext {
             .field("tls_mode", &self.tls_mode)
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
-            .field("pre_cookie", &self.pre_cookie.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "pre_cookie",
+                &self.pre_cookie.as_ref().map(|_| "[REDACTED]"),
+            )
             .field(
                 "wg_private_key",
                 &self.wg_private_key.as_ref().map(|_| "[REDACTED]"),

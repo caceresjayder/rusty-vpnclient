@@ -633,8 +633,7 @@ pub fn detach_pid_checked_with_pids(
 
     let preferred =
         sanitize_detach_target_for_peer(target_cgroup, vpn_cgroup, cred.uid).or(fallback_cgroup);
-    let res =
-        crate::net::cgroup::detach_pids_from(&pids, Some(vpn_cgroup), preferred, allowed_uid);
+    let res = crate::net::cgroup::detach_pids_from(&pids, Some(vpn_cgroup), preferred, allowed_uid);
     drop(pinned_targets);
     drop(root_pinned);
     match res {

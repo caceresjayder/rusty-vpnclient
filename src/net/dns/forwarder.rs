@@ -982,11 +982,7 @@ async fn forward_udp(
         let n = tokio::time::timeout_at(deadline, sock.recv(&mut buf))
             .await
             .with_context(|| format!("UDP DNS timeout talking to {target}"))??;
-        if n >= DNS_HEADER_LEN
-            && buf[0] == query[0]
-            && buf[1] == query[1]
-            && (buf[2] & 0x80) != 0
-        {
+        if n >= DNS_HEADER_LEN && buf[0] == query[0] && buf[1] == query[1] && (buf[2] & 0x80) != 0 {
             return Ok(buf[..n].to_vec());
         }
     }

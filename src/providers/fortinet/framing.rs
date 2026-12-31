@@ -91,11 +91,7 @@ impl<R> FortiBufferedReader<R> {
     pub fn with_initial(inner: R, initial: Vec<u8>) -> Self {
         let mut buf = initial;
         buf.reserve(8192);
-        Self {
-            inner,
-            buf,
-            pos: 0,
-        }
+        Self { inner, buf, pos: 0 }
     }
 
     pub fn into_parts(mut self) -> (R, Vec<u8>) {

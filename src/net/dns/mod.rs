@@ -138,14 +138,16 @@ mod tests {
         up[2] = 0x81;
         up[3] = 0x80;
         up[7] = 1; // ANCOUNT=1
-        // QNAME with raw 0xff byte label
+                   // QNAME with raw 0xff byte label
         up.extend_from_slice(&[4, b'h', b'o', 0xff, b't', 0, 0, 1, 0, 1]);
         // Answer with pointer to QNAME -> A 10.0.0.5
         up.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 5]);
         let rewritten =
             rewrite_suffix_response(&orig_q_pkt, &orig_q, "host.corp.internal", &up).unwrap();
         // Verify raw 0xff byte survived in the answer RR owner name.
-        assert!(rewritten.windows(6).any(|w| w == [4, b'h', b'o', 0xff, b't', 0]));
+        assert!(rewritten
+            .windows(6)
+            .any(|w| w == [4, b'h', b'o', 0xff, b't', 0]));
 
         // 6. Amplification past 65535-byte TCP cap returns None instead of expanding/truncating
         let mut amp = build_dns_query(0x8888, "a.b", 16);
@@ -176,7 +178,9 @@ mod tests {
             amp_pkt.extend_from_slice(&[0xc0, long_name_off as u8]); // target ptr
         }
         assert!(amp_pkt.len() < MAX_DNS_TCP_MSG_LEN);
-        assert!(rewrite_suffix_response(&orig_q_pkt, &orig_q, "host.corp.internal", &amp_pkt).is_none());
+        assert!(
+            rewrite_suffix_response(&orig_q_pkt, &orig_q, "host.corp.internal", &amp_pkt).is_none()
+        );
     }
 
     #[test]

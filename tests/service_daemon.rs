@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use rusty_vpnclient::config::{ProfileConfig, DEFAULT_CGROUP, DEFAULT_FWMARK, DEFAULT_IFACE, DEFAULT_TABLE};
+use rusty_vpnclient::config::{
+    ProfileConfig, DEFAULT_CGROUP, DEFAULT_FWMARK, DEFAULT_IFACE, DEFAULT_TABLE,
+};
 use rusty_vpnclient::ipc::{
     bind_control_socket, detach_pid_checked, is_authorized_server_uid, remove_socket_if_socket,
     send_ipc_request, ConnectionPhase, IpcRequest, IpcResponse, PeerCred,
@@ -318,11 +320,20 @@ fn test_retry_policy_backoff_and_systemd_unit() {
     let mut st = ReconnectState::default();
     let t0 = std::time::Instant::now();
     st.mark_connected(t0);
-    assert_eq!(st.next_delay_after_drop(t0 + Duration::from_secs(5), false), (1, 2));
+    assert_eq!(
+        st.next_delay_after_drop(t0 + Duration::from_secs(5), false),
+        (1, 2)
+    );
     st.mark_connected(t0 + Duration::from_secs(6));
-    assert_eq!(st.next_delay_after_drop(t0 + Duration::from_secs(10), false), (2, 4));
+    assert_eq!(
+        st.next_delay_after_drop(t0 + Duration::from_secs(10), false),
+        (2, 4)
+    );
     st.mark_connected(t0 + Duration::from_secs(12));
-    assert_eq!(st.next_delay_after_drop(t0 + Duration::from_secs(80), false), (1, 2));
+    assert_eq!(
+        st.next_delay_after_drop(t0 + Duration::from_secs(80), false),
+        (1, 2)
+    );
 
     let unit = render_systemd_unit(
         Path::new("/usr/local/bin/rusty-vpnclient"),
@@ -450,10 +461,34 @@ async fn test_cleanup_ipc_rejects_invalid_and_unmanaged_inputs() {
         // Non-root must also reject unmanaged cgroups, unmanaged rvpn* ifaces, unmanaged tables,
         // and unmanaged fwmarks even when syntactically valid.
         let unmanaged_cases = [
-            (DEFAULT_IFACE, "foreign-app", DEFAULT_TABLE, DEFAULT_FWMARK, "cgroup"),
-            ("rvpn99", DEFAULT_CGROUP, DEFAULT_TABLE, DEFAULT_FWMARK, "interface"),
-            (DEFAULT_IFACE, DEFAULT_CGROUP, 221, DEFAULT_FWMARK, "routing table"),
-            (DEFAULT_IFACE, DEFAULT_CGROUP, DEFAULT_TABLE, 0x9999, "fwmark"),
+            (
+                DEFAULT_IFACE,
+                "foreign-app",
+                DEFAULT_TABLE,
+                DEFAULT_FWMARK,
+                "cgroup",
+            ),
+            (
+                "rvpn99",
+                DEFAULT_CGROUP,
+                DEFAULT_TABLE,
+                DEFAULT_FWMARK,
+                "interface",
+            ),
+            (
+                DEFAULT_IFACE,
+                DEFAULT_CGROUP,
+                221,
+                DEFAULT_FWMARK,
+                "routing table",
+            ),
+            (
+                DEFAULT_IFACE,
+                DEFAULT_CGROUP,
+                DEFAULT_TABLE,
+                0x9999,
+                "fwmark",
+            ),
         ];
         for (iface, cgroup, table, fwmark, label) in unmanaged_cases {
             let resp = send_ipc_request(
@@ -567,7 +602,17 @@ fn test_detach_rejects_pid_outside_vpn_cgroup() {
         gid: my_gid,
     };
     let fake_vpn_cg = format!("rusty-vpnclient-nonexistent-cg-{}", my_pid);
-    let resp = detach_pid_checked(&fake_vpn_cg, None, cred, my_pid, false, "", None, my_uid, true);
+    let resp = detach_pid_checked(
+        &fake_vpn_cg,
+        None,
+        cred,
+        my_pid,
+        false,
+        "",
+        None,
+        my_uid,
+        true,
+    );
     match resp {
         IpcResponse::Error { message } => {
             assert!(
@@ -608,7 +653,12 @@ async fn test_bind_control_socket_preserves_parent_mode_and_refuses_non_socket()
     // Non-socket regular file must be refused and left intact.
     let regular = dir.path.join("not-a-socket");
     fs::write(&regular, b"keep-me").unwrap();
-    assert!(bind_control_socket(&regular, unsafe { libc::getuid() }, unsafe { libc::getgid() }).is_err());
+    assert!(
+        bind_control_socket(&regular, unsafe { libc::getuid() }, unsafe {
+            libc::getgid()
+        })
+        .is_err()
+    );
     assert!(regular.exists());
     assert_eq!(fs::read(&regular).unwrap(), b"keep-me");
     assert!(remove_socket_if_socket(&regular).is_err());
@@ -617,8 +667,13 @@ async fn test_bind_control_socket_preserves_parent_mode_and_refuses_non_socket()
     // Symlink must be refused and left intact.
     let link = dir.path.join("link-sock");
     std::os::unix::fs::symlink(&regular, &link).unwrap();
-    assert!(bind_control_socket(&link, unsafe { libc::getuid() }, unsafe { libc::getgid() }).is_err());
-    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(
+        bind_control_socket(&link, unsafe { libc::getuid() }, unsafe { libc::getgid() }).is_err()
+    );
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert!(regular.exists());
 
     // Symlinked parent directory must be refused.
@@ -626,22 +681,18 @@ async fn test_bind_control_socket_preserves_parent_mode_and_refuses_non_socket()
     fs::create_dir(&real_parent).unwrap();
     let sym_parent = dir.path.join("symparent");
     std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
-    assert!(
-        bind_control_socket(
-            &sym_parent.join("control.sock"),
-            unsafe { libc::getuid() },
-            unsafe { libc::getgid() }
-        )
-        .is_err()
-    );
+    assert!(bind_control_socket(
+        &sym_parent.join("control.sock"),
+        unsafe { libc::getuid() },
+        unsafe { libc::getgid() }
+    )
+    .is_err());
 
     // Valid socket bind creates 0600 socket without widening 0700 parent dir.
     let sock_path = dir.path.join("control.sock");
-    let listener = bind_control_socket(
-        &sock_path,
-        unsafe { libc::getuid() },
-        unsafe { libc::getgid() },
-    )
+    let listener = bind_control_socket(&sock_path, unsafe { libc::getuid() }, unsafe {
+        libc::getgid()
+    })
     .unwrap();
     assert_eq!(
         fs::metadata(&dir.path).unwrap().permissions().mode() & 0o777,
@@ -678,7 +729,9 @@ fn test_client_server_peer_cred_policy_and_ipc_redaction() {
         )
     };
     assert_eq!(rc, 0);
-    assert!(is_authorized_server_uid(ucred.uid, unsafe { libc::geteuid() }));
+    assert!(is_authorized_server_uid(ucred.uid, unsafe {
+        libc::geteuid()
+    }));
 
     let req = IpcRequest::Connect {
         profile_name: "corp".into(),

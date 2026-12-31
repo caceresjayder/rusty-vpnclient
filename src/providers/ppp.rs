@@ -616,10 +616,7 @@ impl PppEngine {
 }
 
 pub trait PppFrameIo {
-    fn read_frame<'a>(
-        &'a mut self,
-        buf: &'a mut Vec<u8>,
-    ) -> impl Future<Output = Result<()>> + 'a;
+    fn read_frame<'a>(&'a mut self, buf: &'a mut Vec<u8>) -> impl Future<Output = Result<()>> + 'a;
     fn write_frame<'a>(&'a mut self, frame: &'a [u8]) -> impl Future<Output = Result<()>> + 'a;
 }
 
@@ -971,7 +968,8 @@ mod tests {
         let _ = engine2.start();
         let mut saw_err = false;
         for _ in 0..=MAX_NEGOTIATION_RETRIES {
-            let nak = encode_ppp_control(PPP_LCP, CODE_CONF_NAK, engine2.lcp_id, &[1, 4, 0x05, 0x00]);
+            let nak =
+                encode_ppp_control(PPP_LCP, CODE_CONF_NAK, engine2.lcp_id, &[1, 4, 0x05, 0x00]);
             if engine2.handle_frame(&nak).is_err() {
                 saw_err = true;
                 break;

@@ -24,7 +24,11 @@ use crate::service::{is_cgroup_isolation_active, ActiveSession, ManagedTuple, Se
 fn request_blocked_during_shutdown(req: &IpcRequest) -> bool {
     !matches!(
         req,
-        IpcRequest::Ping | IpcRequest::DaemonState | IpcRequest::Status | IpcRequest::ListProcs | IpcRequest::Shutdown
+        IpcRequest::Ping
+            | IpcRequest::DaemonState
+            | IpcRequest::Status
+            | IpcRequest::ListProcs
+            | IpcRequest::Shutdown
     )
 }
 

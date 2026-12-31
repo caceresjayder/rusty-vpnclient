@@ -228,11 +228,7 @@ impl<R> F5BufferedReader<R> {
     pub fn with_initial(inner: R, initial: Vec<u8>) -> Self {
         let mut buf = initial;
         buf.reserve(8192);
-        Self {
-            inner,
-            buf,
-            pos: 0,
-        }
+        Self { inner, buf, pos: 0 }
     }
 
     pub fn into_parts(mut self) -> (R, Vec<u8>) {
@@ -428,9 +424,15 @@ mod tests {
             .unwrap();
         let mut reader = F5BufferedReader::with_initial(c2, Vec::new());
         let mut out2 = Vec::new();
-        reader.read_frame(F5FramingMode::Hdlc, &mut out2).await.unwrap();
+        reader
+            .read_frame(F5FramingMode::Hdlc, &mut out2)
+            .await
+            .unwrap();
         assert_eq!(out2, payload);
-        reader.read_frame(F5FramingMode::Hdlc, &mut out2).await.unwrap();
+        reader
+            .read_frame(F5FramingMode::Hdlc, &mut out2)
+            .await
+            .unwrap();
         assert_eq!(out2, payload);
 
         // Corrupt FCS must be rejected
@@ -460,7 +462,10 @@ mod tests {
         wire1.extend_from_slice(&good_frame[1..]); // share single 0x7e delimiter
         let mut reader1 = F5BufferedReader::with_initial(tokio::io::empty(), wire1);
         let mut out = Vec::new();
-        assert!(reader1.read_frame(F5FramingMode::Hdlc, &mut out).await.is_err());
+        assert!(reader1
+            .read_frame(F5FramingMode::Hdlc, &mut out)
+            .await
+            .is_err());
         reader1
             .read_frame(F5FramingMode::Hdlc, &mut out)
             .await
@@ -472,7 +477,10 @@ mod tests {
         wire2.extend_from_slice(&bad_frame);
         wire2.extend_from_slice(&good_frame[1..]);
         let mut reader2 = F5BufferedReader::with_initial(tokio::io::empty(), wire2);
-        assert!(reader2.read_frame(F5FramingMode::Hdlc, &mut out).await.is_err());
+        assert!(reader2
+            .read_frame(F5FramingMode::Hdlc, &mut out)
+            .await
+            .is_err());
         reader2
             .read_frame(F5FramingMode::Hdlc, &mut out)
             .await
@@ -483,7 +491,10 @@ mod tests {
         let mut wire3 = vec![0x7e, 0x01, 0x02];
         wire3.extend_from_slice(&good_frame);
         let mut reader3 = F5BufferedReader::with_initial(tokio::io::empty(), wire3);
-        assert!(reader3.read_frame(F5FramingMode::Hdlc, &mut out).await.is_err());
+        assert!(reader3
+            .read_frame(F5FramingMode::Hdlc, &mut out)
+            .await
+            .is_err());
         reader3
             .read_frame(F5FramingMode::Hdlc, &mut out)
             .await

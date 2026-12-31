@@ -61,8 +61,7 @@ fn warn_plaintext_secret_flags(args: &UpArgs) {
 }
 
 fn read_password_from_stdin_from<R: BufRead>(reader: R) -> Result<Zeroizing<String>> {
-    let Some(line) =
-        read_line_capped_zeroized(reader, MAX_PROMPT_LINE_BYTES, "--password-stdin")?
+    let Some(line) = read_line_capped_zeroized(reader, MAX_PROMPT_LINE_BYTES, "--password-stdin")?
     else {
         bail!("--password-stdin was passed, but stdin was empty");
     };

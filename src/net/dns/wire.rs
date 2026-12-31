@@ -360,7 +360,12 @@ pub fn rewrite_query_name(query: &[u8], q: &DnsQuestion, new_qname: &str) -> Opt
     Some(out)
 }
 
-fn build_truncated_reply(orig_query: &[u8], orig_q_wire: &[u8], orig_q: &DnsQuestion, up_flags: u8) -> Vec<u8> {
+fn build_truncated_reply(
+    orig_query: &[u8],
+    orig_q_wire: &[u8],
+    orig_q: &DnsQuestion,
+    up_flags: u8,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(DNS_HEADER_LEN + orig_q_wire.len() + 4);
     out.extend_from_slice(&orig_query[0..2]);
     out.push((up_flags & !0x04) | 0x02); // clear AA, set TC=1
@@ -441,9 +446,13 @@ pub(crate) fn rewrite_suffix_response_with_limit(
     out.extend_from_slice(&orig_q.qclass.to_be_bytes());
 
     // Synthetic CNAME: <orig_q_wire> -> <expanded_qname>
-    let synth_len = orig_q_wire.len().checked_add(10)?.checked_add(target_wire.len())?;
+    let synth_len = orig_q_wire
+        .len()
+        .checked_add(10)?
+        .checked_add(target_wire.len())?;
     if out.len().checked_add(synth_len)? > packet_cap {
-        return max_udp_size.map(|_| build_truncated_reply(orig_query, &orig_q_wire, orig_q, upstream_resp[2]));
+        return max_udp_size
+            .map(|_| build_truncated_reply(orig_query, &orig_q_wire, orig_q, upstream_resp[2]));
     }
     out.extend_from_slice(&orig_q_wire);
     out.extend_from_slice(&5u16.to_be_bytes()); // TYPE CNAME
@@ -556,7 +565,9 @@ mod tests {
     fn test_rewrite_query_name_preserves_raw_bytes_and_trailing_edns() {
         // Non-ASCII 0xff, embedded dot '.', and backslash '\\' survive round-trip verbatim.
         let mut q = raw_query(0x1122, b"a.\xff\\b", 1);
-        let opt = [0x00, 0x00, 41, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let opt = [
+            0x00, 0x00, 41, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
         q[11] = 1;
         q.extend_from_slice(&opt);
         let parsed = parse_first_question(&q).unwrap();

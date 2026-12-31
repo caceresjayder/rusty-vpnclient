@@ -283,12 +283,8 @@ fn parse_netlink_datagram(
     let mut off = 0usize;
     let mut saw_header = false;
     while off + NLMSG_HDRLEN <= data.len() {
-        let nlmsg_len = u32::from_ne_bytes([
-            data[off],
-            data[off + 1],
-            data[off + 2],
-            data[off + 3],
-        ]) as usize;
+        let nlmsg_len =
+            u32::from_ne_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
         let nlmsg_type = u16::from_ne_bytes([data[off + 4], data[off + 5]]);
         if nlmsg_len < NLMSG_HDRLEN || off + nlmsg_len > data.len() {
             if !saw_header {

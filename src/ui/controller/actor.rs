@@ -31,7 +31,9 @@ use crate::ui::controller::pkexec_bridge::{
     cancel_active_bridge, connect_via_pkexec, run_pkexec_cleanup, run_pkexec_install_daemon,
     submit_otp_to_bridge, ResolvedCredentials,
 };
-use crate::ui::controller::{emit, get_or_connect_keyring, ControllerState, SecretAction, UiCommand, UiEvent};
+use crate::ui::controller::{
+    emit, get_or_connect_keyring, ControllerState, SecretAction, UiCommand, UiEvent,
+};
 use crate::ui::desktop::{
     ensure_user_tray_started, install_desktop_entry, install_tray_autostart,
     is_tray_autostart_enabled, uninstall_tray_autostart,
@@ -309,7 +311,10 @@ async fn connect_via_daemon(
     let mut req = IpcRequest::Connect {
         profile_name: profile_name.to_string(),
         profile: Box::new(profile.clone()),
-        password: creds.password.as_ref().map(|s| s.expose_secret().to_string()),
+        password: creds
+            .password
+            .as_ref()
+            .map(|s| s.expose_secret().to_string()),
         otp: None,
         cookie: None,
         wg_private_key: creds
@@ -508,10 +513,8 @@ async fn handle_serialized_command(
                     match load_config(&load_path) {
                         Ok(c) => c,
                         Err(e) => {
-                            err_msg = Some(format!(
-                                "Failed reading {}: {e:#}",
-                                load_path.display()
-                            ));
+                            err_msg =
+                                Some(format!("Failed reading {}: {e:#}", load_path.display()));
                             AppConfig::default()
                         }
                     }
@@ -544,7 +547,14 @@ async fn handle_serialized_command(
             });
 
             if let Some(text) = load_err {
-                emit(ev_tx, ctx, UiEvent::Notice { is_error: true, text });
+                emit(
+                    ev_tx,
+                    ctx,
+                    UiEvent::Notice {
+                        is_error: true,
+                        text,
+                    },
+                );
             }
 
             if let Some(ref def_name) = cfg.default_profile {
@@ -690,7 +700,10 @@ async fn handle_serialized_command(
             let (cfg_snapshot, prev_default, prev_socket, prev_default_socket) = {
                 let mut cfg = state.config.write().await;
                 let prev_default = cfg.default_profile.clone();
-                let prev_socket = cfg.profiles.get(&name).map(|p| PathBuf::from(&p.socket_path));
+                let prev_socket = cfg
+                    .profiles
+                    .get(&name)
+                    .map(|p| PathBuf::from(&p.socket_path));
                 let prev_default_socket = prev_default
                     .as_deref()
                     .and_then(|d| cfg.profiles.get(d))
@@ -800,7 +813,10 @@ async fn handle_serialized_command(
                         }
                     };
                     let err_msg = (!errs.is_empty()).then(|| {
-                        format!("Profile saved, but keyring operation failed: {}", errs.join("; "))
+                        format!(
+                            "Profile saved, but keyring operation failed: {}",
+                            errs.join("; ")
+                        )
                     });
                     (prim_ok, psk_ok, err_msg)
                 }
@@ -836,14 +852,23 @@ async fn handle_serialized_command(
 
         UiCommand::DeleteProfile { name } => {
             let cfg_path = state.config_path.read().await.clone();
-            let (new_default, prev_default, prev_default_socket, deleted_socket, new_default_socket) = {
+            let (
+                new_default,
+                prev_default,
+                prev_default_socket,
+                deleted_socket,
+                new_default_socket,
+            ) = {
                 let mut cfg = state.config.write().await;
                 let prev_default = cfg.default_profile.clone();
                 let prev_default_socket = prev_default
                     .as_deref()
                     .and_then(|d| cfg.profiles.get(d))
                     .map(|p| PathBuf::from(&p.socket_path));
-                let deleted_socket = cfg.profiles.get(&name).map(|p| PathBuf::from(&p.socket_path));
+                let deleted_socket = cfg
+                    .profiles
+                    .get(&name)
+                    .map(|p| PathBuf::from(&p.socket_path));
                 let mut next = cfg.clone();
                 next.profiles.remove(&name);
                 if next.default_profile.as_deref() == Some(name.as_str()) {
@@ -859,7 +884,13 @@ async fn handle_serialized_command(
                         *cfg = next;
                         *state.last_config_mtime.lock().await = mtime;
                         super::poller::bump_config_gen();
-                        (def, prev_default, prev_default_socket, deleted_socket, def_sock)
+                        (
+                            def,
+                            prev_default,
+                            prev_default_socket,
+                            deleted_socket,
+                            def_sock,
+                        )
                     }
                     Err(e) => {
                         emit(
@@ -1146,10 +1177,14 @@ async fn handle_serialized_command(
         } => {
             let ev_bg = ev_tx.clone();
             let ctx_bg = ctx.clone();
-            let launch_res =
-                launch_monitored_app(&socket_path, command.clone(), &command, move |is_error, text| {
+            let launch_res = launch_monitored_app(
+                &socket_path,
+                command.clone(),
+                &command,
+                move |is_error, text| {
                     emit(&ev_bg, &ctx_bg, UiEvent::Notice { is_error, text });
-                });
+                },
+            );
             match launch_res {
                 Ok(()) => emit(
                     ev_tx,
@@ -1174,26 +1209,24 @@ async fn handle_serialized_command(
             socket_path,
             pid,
             tree,
-        } => {
-            match send_ipc_checked(&socket_path, &IpcRequest::Attach { pid, tree }).await {
-                Ok(()) => emit(
-                    ev_tx,
-                    ctx,
-                    UiEvent::Notice {
-                        is_error: false,
-                        text: format!("Attached PID {pid} to VPN cgroup."),
-                    },
-                ),
-                Err(e) => emit(
-                    ev_tx,
-                    ctx,
-                    UiEvent::Notice {
-                        is_error: true,
-                        text: format!("{e:#}"),
-                    },
-                ),
-            }
-        }
+        } => match send_ipc_checked(&socket_path, &IpcRequest::Attach { pid, tree }).await {
+            Ok(()) => emit(
+                ev_tx,
+                ctx,
+                UiEvent::Notice {
+                    is_error: false,
+                    text: format!("Attached PID {pid} to VPN cgroup."),
+                },
+            ),
+            Err(e) => emit(
+                ev_tx,
+                ctx,
+                UiEvent::Notice {
+                    is_error: true,
+                    text: format!("{e:#}"),
+                },
+            ),
+        },
 
         UiCommand::DetachPid {
             socket_path,
@@ -1384,10 +1417,7 @@ async fn handle_serialized_command(
             let res = tokio::task::spawn_blocking(move || {
                 if enable {
                     install_tray_autostart().map(|p| {
-                        format!(
-                            "Enabled top-bar widget login autostart ({}).",
-                            p.display()
-                        )
+                        format!("Enabled top-bar widget login autostart ({}).", p.display())
                     })
                 } else {
                     uninstall_tray_autostart()
@@ -1400,7 +1430,14 @@ async fn handle_serialized_command(
             match res {
                 Ok(msg) => {
                     emit(ev_tx, ctx, UiEvent::TrayAutostartStatus(enable));
-                    emit(ev_tx, ctx, UiEvent::Notice { is_error: false, text: msg });
+                    emit(
+                        ev_tx,
+                        ctx,
+                        UiEvent::Notice {
+                            is_error: false,
+                            text: msg,
+                        },
+                    );
                 }
                 Err(e) => {
                     let current = tokio::task::spawn_blocking(is_tray_autostart_enabled)
@@ -1432,8 +1469,12 @@ mod tests {
     #[test]
     fn test_action_mutates_keyring_ignores_empty_save() {
         assert!(!action_mutates_keyring(&SecretAction::KeepExisting));
-        assert!(!action_mutates_keyring(&SecretAction::Save(SecretString::from(""))));
-        assert!(action_mutates_keyring(&SecretAction::Save(SecretString::from("pw"))));
+        assert!(!action_mutates_keyring(&SecretAction::Save(
+            SecretString::from("")
+        )));
+        assert!(action_mutates_keyring(&SecretAction::Save(
+            SecretString::from("pw")
+        )));
         assert!(action_mutates_keyring(&SecretAction::Clear));
     }
 
@@ -1455,7 +1496,9 @@ mod tests {
         let shared = Path::new(DEFAULT_SOCKET_PATH);
 
         // First profile in empty config updates active_socket.
-        assert!(should_update_active_socket_on_save("work", None, true, None, None, shared));
+        assert!(should_update_active_socket_on_save(
+            "work", None, true, None, None, shared
+        ));
         // Saving a non-active profile preserves active_socket even if set_default is requested.
         assert!(!should_update_active_socket_on_save(
             "home",

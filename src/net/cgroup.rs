@@ -874,7 +874,8 @@ fn resolve_detach_candidates_under(
                 empty_sessions.push(procs);
             }
         }
-        active_sessions.sort_by(|a, b| session_scope_id(b).cmp(&session_scope_id(a)).then(a.cmp(b)));
+        active_sessions
+            .sort_by(|a, b| session_scope_id(b).cmp(&session_scope_id(a)).then(a.cmp(b)));
         empty_sessions.sort_by(|a, b| session_scope_id(b).cmp(&session_scope_id(a)).then(a.cmp(b)));
         for p in active_sessions.into_iter().chain(empty_sessions) {
             push_unique(p);
@@ -1127,12 +1128,7 @@ mod tests {
         let init_scope = user_slice.join("user@1000.service/init.scope");
         fs::create_dir_all(&init_scope).unwrap();
         fs::write(init_scope.join("cgroup.procs"), "101\n").unwrap();
-        let with_init = resolve_detach_candidates_under(
-            &root,
-            None,
-            Some("rusty-vpnclient"),
-            1000,
-        );
+        let with_init = resolve_detach_candidates_under(&root, None, Some("rusty-vpnclient"), 1000);
         assert_eq!(with_init[0], init_scope.join("cgroup.procs"));
 
         assert!(!is_valid_detach_dir_under(

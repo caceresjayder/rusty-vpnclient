@@ -173,15 +173,7 @@ pub fn remove_socket_if_socket(socket_path: &Path) -> Result<()> {
 fn chown_pinned_fd(fd: &OwnedFd, uid: u32, gid: u32) -> io::Result<()> {
     // `fchown()` always returns EBADF on O_PATH fds on Linux; `fchownat(..., AT_EMPTY_PATH)`
     // operates on the pinned inode without re-resolving a path.
-    let rc = unsafe {
-        libc::fchownat(
-            fd.as_raw_fd(),
-            c"".as_ptr(),
-            uid,
-            gid,
-            libc::AT_EMPTY_PATH,
-        )
-    };
+    let rc = unsafe { libc::fchownat(fd.as_raw_fd(), c"".as_ptr(), uid, gid, libc::AT_EMPTY_PATH) };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -243,9 +235,7 @@ pub fn bind_control_socket(
     unlink_socket_at(&dir_fd, &c_name, socket_path)?;
 
     let listener = {
-        let _guard = BIND_UMASK_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = BIND_UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Use 0o077 (never 0o177) so concurrent directory creations keep the owner +x bit,
         // while the socket is born owner-only (0o700) with zero group/other exposure window.
         let _umask = UmaskGuard::set(0o077);
@@ -323,9 +313,7 @@ pub fn bind_control_socket(
         let err = io::Error::last_os_error();
         drop(listener);
         let _ = unlink_socket_at(&dir_fd, &c_name, socket_path);
-        return Err(err).with_context(|| {
-            format!("failed chmod 0600 on {}", socket_path.display())
-        });
+        return Err(err).with_context(|| format!("failed chmod 0600 on {}", socket_path.display()));
     }
 
     if euid == 0 && allowed_uid != 0 {
@@ -373,13 +361,7 @@ async fn read_capped_line<R: AsyncRead + Unpin>(
 pub async fn read_ipc_request_line<R: AsyncRead + Unpin>(
     reader: R,
 ) -> Result<Option<Zeroizing<String>>> {
-    read_capped_line(
-        reader,
-        MAX_IPC_REQUEST_BYTES,
-        IPC_IO_TIMEOUT,
-        "IPC request",
-    )
-    .await
+    read_capped_line(reader, MAX_IPC_REQUEST_BYTES, IPC_IO_TIMEOUT, "IPC request").await
 }
 
 /// Reads a single newline-delimited IPC response capped at `MAX_IPC_RESPONSE_BYTES`
@@ -514,10 +496,7 @@ mod tests {
             unsafe { libc::fchown(op_fd.as_raw_fd(), st.st_uid, st.st_gid) },
             -1
         );
-        assert_eq!(
-            io::Error::last_os_error().raw_os_error(),
-            Some(libc::EBADF)
-        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
         chown_pinned_fd(&op_fd, st.st_uid, st.st_gid).unwrap();
 
         drop(op_fd);

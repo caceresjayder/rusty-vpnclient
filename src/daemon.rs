@@ -16,8 +16,8 @@ use crate::config::{
     parse_host_port, ProfileConfig, VpnProvider,
 };
 use crate::ipc::{
-    bind_control_socket, format_mode_label, remove_socket_if_socket, run_ipc_server,
-    DaemonMetrics, IpcServerContext, MAX_IPC_REQUEST_BYTES,
+    bind_control_socket, format_mode_label, remove_socket_if_socket, run_ipc_server, DaemonMetrics,
+    IpcServerContext, MAX_IPC_REQUEST_BYTES,
 };
 use crate::net::cgroup::{
     is_valid_detach_dir, load_tracked_procs, pid_cgroup_path, reattach_tracked_procs,
@@ -365,10 +365,22 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         .filter(|c| !c.expose_secret().trim().is_empty());
 
     let wg_private_key = bridge_wg_priv
-        .or_else(|| opts.profile.wireguard.private_key.take().map(SecretString::from))
+        .or_else(|| {
+            opts.profile
+                .wireguard
+                .private_key
+                .take()
+                .map(SecretString::from)
+        })
         .filter(|k| !k.expose_secret().trim().is_empty());
     let wg_preshared_key = bridge_wg_psk
-        .or_else(|| opts.profile.wireguard.preshared_key.take().map(SecretString::from))
+        .or_else(|| {
+            opts.profile
+                .wireguard
+                .preshared_key
+                .take()
+                .map(SecretString::from)
+        })
         .filter(|k| !k.expose_secret().trim().is_empty());
 
     let (username, password, wg_private_key) = if opts.profile.provider == VpnProvider::WireGuard {
@@ -774,7 +786,10 @@ async fn run_daemon_inner(mut opts: DaemonRunOptions) -> Result<()> {
         .await
         .unwrap_or_else(|e| Err(anyhow::anyhow!("socket cleanup task panicked: {e}")));
     if let Err(e) = &rm_res {
-        warn!("failed removing control socket {}: {e:#}", socket_path.display());
+        warn!(
+            "failed removing control socket {}: {e:#}",
+            socket_path.display()
+        );
     }
 
     if rm_res.is_ok() && !opts.profile.route_all_host {
@@ -811,7 +826,9 @@ fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let line = read_line_capped_zeroized(io::stdin().lock(), MAX_PROMPT_LINE_BYTES, "stdin line")?;
-    Ok(line.map(|mut s| std::mem::take(&mut *s)).unwrap_or_default())
+    Ok(line
+        .map(|mut s| std::mem::take(&mut *s))
+        .unwrap_or_default())
 }
 
 fn prompt_secret(prompt: &str) -> Result<String> {
@@ -863,7 +880,9 @@ mod tests {
     #[test]
     fn test_should_logout_after_pump() {
         assert!(!should_logout_after_pump("disconnected by user"));
-        assert!(should_logout_after_pump("TLS tunnel closed: unexpected EOF"));
+        assert!(should_logout_after_pump(
+            "TLS tunnel closed: unexpected EOF"
+        ));
         assert!(should_logout_after_pump(
             "Host route to VPN gateway changed (now dev=wlan0 src=None); reconnecting immediately..."
         ));

@@ -231,7 +231,14 @@ fn is_dir_writable_by_current_user(dir: &Path) -> bool {
     let Ok(c_path) = CString::new(dir.to_string_lossy().as_bytes()) else {
         return false;
     };
-    unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
+    unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::W_OK,
+            libc::AT_EACCESS,
+        ) == 0
+    }
 }
 
 fn is_dpkg_package_installed(pkg: &str) -> bool {
@@ -379,7 +386,12 @@ pub(crate) fn open_staged_regular_file(path: &Path, max_bytes: u64) -> Result<(F
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
-        .with_context(|| format!("failed opening {} without following symlinks", path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed opening {} without following symlinks",
+                path.display()
+            )
+        })?;
     let meta = file
         .metadata()
         .with_context(|| format!("failed inspecting metadata of {}", path.display()))?;
@@ -465,8 +477,10 @@ fn create_unique_sibling_file(dest: &Path, tag: &str, mode: u32) -> Result<(Path
     for _ in 0..16 {
         let mut rand_bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut rand_bytes);
-        let candidate =
-            parent.join(format!(".rusty-vpnclient.{tag}.{}", hex::encode(rand_bytes)));
+        let candidate = parent.join(format!(
+            ".rusty-vpnclient.{tag}.{}",
+            hex::encode(rand_bytes)
+        ));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -478,10 +492,7 @@ fn create_unique_sibling_file(dest: &Path, tag: &str, mode: u32) -> Result<(Path
                 if let Err(e) = file.set_permissions(fs::Permissions::from_mode(mode)) {
                     let _ = fs::remove_file(&candidate);
                     return Err(e).with_context(|| {
-                        format!(
-                            "failed setting mode {mode:o} on {}",
-                            candidate.display()
-                        )
+                        format!("failed setting mode {mode:o} on {}", candidate.display())
                     });
                 }
                 return Ok((candidate, file));
@@ -756,7 +767,11 @@ fn rollback_binary(backup_path: Option<&Path>, binary_path: &Path) -> Result<()>
     Ok(())
 }
 
-fn build_deb_install_command(apt_available: bool, deb_path: &Path, allow_downgrade: bool) -> Command {
+fn build_deb_install_command(
+    apt_available: bool,
+    deb_path: &Path,
+    allow_downgrade: bool,
+) -> Command {
     let mut cmd = if apt_available {
         let mut c = Command::new(APT_GET_BIN);
         c.env_clear()
@@ -900,7 +915,10 @@ pub fn apply_staged_update_with_options(
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&root_bin_copy)
                 .with_context(|| {
-                    format!("failed creating root stage copy {}", root_bin_copy.display())
+                    format!(
+                        "failed creating root stage copy {}",
+                        root_bin_copy.display()
+                    )
                 })?;
 
             let actual = copy_and_hash_from_fd(
@@ -972,10 +990,13 @@ pub fn apply_staged_update_with_options(
                     }
                     Ok(o) => {
                         let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                        let rollback_msg = match rollback_binary(backup_path.as_deref(), binary_path) {
-                            Ok(()) => "rolled back previous binary".to_string(),
-                            Err(rb_err) => format!("FAILED to roll back previous binary ({rb_err:#})"),
-                        };
+                        let rollback_msg =
+                            match rollback_binary(backup_path.as_deref(), binary_path) {
+                                Ok(()) => "rolled back previous binary".to_string(),
+                                Err(rb_err) => {
+                                    format!("FAILED to roll back previous binary ({rb_err:#})")
+                                }
+                            };
                         let daemon_restored = restart_daemon_best_effort(&daemon_socket);
                         let tray_restored =
                             restart_tray_best_effort(binary_path, target_uid, target_gid);
@@ -985,10 +1006,13 @@ pub fn apply_staged_update_with_options(
                         );
                     }
                     Err(e) => {
-                        let rollback_msg = match rollback_binary(backup_path.as_deref(), binary_path) {
-                            Ok(()) => "rolled back previous binary".to_string(),
-                            Err(rb_err) => format!("FAILED to roll back previous binary ({rb_err:#})"),
-                        };
+                        let rollback_msg =
+                            match rollback_binary(backup_path.as_deref(), binary_path) {
+                                Ok(()) => "rolled back previous binary".to_string(),
+                                Err(rb_err) => {
+                                    format!("FAILED to roll back previous binary ({rb_err:#})")
+                                }
+                            };
                         let daemon_restored = restart_daemon_best_effort(&daemon_socket);
                         let tray_restored =
                             restart_tray_best_effort(binary_path, target_uid, target_gid);
@@ -1052,7 +1076,10 @@ pub fn apply_staged_update_with_options(
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&root_deb_copy)
                 .with_context(|| {
-                    format!("failed creating root stage copy {}", root_deb_copy.display())
+                    format!(
+                        "failed creating root stage copy {}",
+                        root_deb_copy.display()
+                    )
                 })?;
 
             let actual = copy_and_hash_from_fd(
@@ -1098,19 +1125,16 @@ pub fn apply_staged_update_with_options(
                     .map(|s| s.success())
                     .unwrap_or(false);
 
-            let install_res = build_deb_install_command(
-                apt_available,
-                &root_deb_copy,
-                options.allow_downgrade,
-            )
-            .output()
-            .with_context(|| {
-                if apt_available {
-                    "failed executing `/usr/bin/apt-get install` for .deb update"
-                } else {
-                    "failed executing `/usr/bin/dpkg -i` for .deb update"
-                }
-            });
+            let install_res =
+                build_deb_install_command(apt_available, &root_deb_copy, options.allow_downgrade)
+                    .output()
+                    .with_context(|| {
+                        if apt_available {
+                            "failed executing `/usr/bin/apt-get install` for .deb update"
+                        } else {
+                            "failed executing `/usr/bin/dpkg -i` for .deb update"
+                        }
+                    });
 
             let install_out = match install_res {
                 Ok(out) => out,
@@ -1125,8 +1149,7 @@ pub fn apply_staged_update_with_options(
                 let stderr = String::from_utf8_lossy(&install_out.stderr);
                 let stdout = String::from_utf8_lossy(&install_out.stdout);
                 let daemon_restored = restart_daemon_best_effort(&daemon_socket);
-                let tray_restored =
-                    restart_tray_best_effort(binary_path, target_uid, target_gid);
+                let tray_restored = restart_tray_best_effort(binary_path, target_uid, target_gid);
                 bail!(
                     ".deb installation failed ({}; daemon restored: {daemon_restored}, tray restored: {tray_restored}): {} {}",
                     install_out.status,
@@ -1391,7 +1414,8 @@ mod tests {
         let err = backup_existing_binary(&link).unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            !msg.contains("is not a regular file") && msg.contains("failed opening existing target binary"),
+            !msg.contains("is not a regular file")
+                && msg.contains("failed opening existing target binary"),
             "unexpected error: {msg}"
         );
 
@@ -1538,7 +1562,10 @@ mod tests {
         );
         assert!(!eff_deny.allow_unsigned);
         assert_eq!(eff_deny.release_tag.as_deref(), Some("v9.9.9"));
-        assert_eq!(eff_deny.checksums_path.as_deref(), Some(sums_path.as_path()));
+        assert_eq!(
+            eff_deny.checksums_path.as_deref(),
+            Some(sums_path.as_path())
+        );
 
         let eff_allow = effective_apply_options(
             &staged,

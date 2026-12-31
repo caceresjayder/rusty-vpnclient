@@ -216,7 +216,9 @@ pub(crate) fn collect_shutdown_sockets(
 ) -> Vec<PathBuf> {
     let mut sockets = Vec::new();
     let mut push_unique = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && validate_ipc_socket_path(&p).is_ok() && !sockets.contains(&p)
+        if !p.as_os_str().is_empty()
+            && validate_ipc_socket_path(&p).is_ok()
+            && !sockets.contains(&p)
         {
             sockets.push(p);
         }

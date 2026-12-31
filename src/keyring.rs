@@ -116,10 +116,7 @@ pub trait SecretStore: Send + Sync {
     ) -> impl Future<Output = Result<()>> + Send;
 
     /// Attempts to delete every secret kind for `profile` and returns an aggregated error if any fail.
-    fn delete_all_profile_secrets(
-        &self,
-        profile: &str,
-    ) -> impl Future<Output = Result<()>> + Send {
+    fn delete_all_profile_secrets(&self, profile: &str) -> impl Future<Output = Result<()>> + Send {
         async move {
             let mut errors = Vec::new();
             for kind in ALL_SECRET_KINDS {
@@ -260,7 +257,10 @@ where
 trait BackendOp<B> {
     type Output;
 
-    fn call(&mut self, backend: &mut B) -> impl Future<Output = Result<RetryOutcome<Self::Output>>> + Send;
+    fn call(
+        &mut self,
+        backend: &mut B,
+    ) -> impl Future<Output = Result<RetryOutcome<Self::Output>>> + Send;
 }
 
 enum KeyringBackend {
@@ -484,10 +484,8 @@ async fn pick_latest_dbus_item(mut items: Vec<DbusItem>) -> Result<RetryOutcome<
         };
         meta.push((modified, created, item.path().to_string()));
     }
-    let refs: Vec<(Duration, Duration, &str)> = meta
-        .iter()
-        .map(|(m, c, p)| (*m, *c, p.as_str()))
-        .collect();
+    let refs: Vec<(Duration, Duration, &str)> =
+        meta.iter().map(|(m, c, p)| (*m, *c, p.as_str())).collect();
     let idx = pick_preferred_item_index(&refs).unwrap_or(0);
     Ok(RetryOutcome::Done(Some(items.swap_remove(idx))))
 }
@@ -517,10 +515,8 @@ async fn pick_latest_sandboxed_item(
         };
         meta.push((modified, created, label));
     }
-    let refs: Vec<(Duration, Duration, &str)> = meta
-        .iter()
-        .map(|(m, c, l)| (*m, *c, l.as_str()))
-        .collect();
+    let refs: Vec<(Duration, Duration, &str)> =
+        meta.iter().map(|(m, c, l)| (*m, *c, l.as_str())).collect();
     let idx = pick_preferred_item_index(&refs).unwrap_or(0);
     Ok(RetryOutcome::Done(Some(items.swap_remove(idx))))
 }
@@ -573,7 +569,13 @@ impl BackendOp<KeyringBackend> for SaveOp<'_> {
                     return Ok(RetryOutcome::Retry(reason));
                 }
                 match col
-                    .create_item(&self.label, &self.attrs, Secret::text(self.value), true, None)
+                    .create_item(
+                        &self.label,
+                        &self.attrs,
+                        Secret::text(self.value),
+                        true,
+                        None,
+                    )
                     .await
                 {
                     Ok(_) => Ok(RetryOutcome::Done(())),
@@ -610,7 +612,9 @@ impl BackendOp<KeyringBackend> for LoadOp<'_> {
                 }
                 let items = match inner.search_items(&self.attrs).await {
                     Ok(items) => items,
-                    Err(e) if is_stale_oo7_error(&e) => return Ok(RetryOutcome::Retry(e.to_string())),
+                    Err(e) if is_stale_oo7_error(&e) => {
+                        return Ok(RetryOutcome::Retry(e.to_string()))
+                    }
                     Err(e) => {
                         return Err(e).with_context(|| {
                             format!("failed searching keyring for profile '{}'", self.profile)
@@ -629,7 +633,9 @@ impl BackendOp<KeyringBackend> for LoadOp<'_> {
                 }
                 let secret = match item.secret().await {
                     Ok(s) => s,
-                    Err(e) if is_stale_oo7_error(&e) => return Ok(RetryOutcome::Retry(e.to_string())),
+                    Err(e) if is_stale_oo7_error(&e) => {
+                        return Ok(RetryOutcome::Retry(e.to_string()))
+                    }
                     Err(e) => {
                         return Err(e).with_context(|| {
                             format!("failed reading secret for '{}'", self.profile)
@@ -938,11 +944,7 @@ impl SecretStore for SystemKeyring {
         SystemKeyring::save_secret(self, profile, kind, username, host, value).await
     }
 
-    async fn load_secret(
-        &self,
-        profile: &str,
-        kind: SecretKind,
-    ) -> Result<Option<SecretString>> {
+    async fn load_secret(&self, profile: &str, kind: SecretKind) -> Result<Option<SecretString>> {
         SystemKeyring::load_secret_zeroized(self, profile, kind).await
     }
 
@@ -1068,11 +1070,7 @@ impl SecretStore for MemorySecretStore {
         MemorySecretStore::save_secret(self, profile, kind, value)
     }
 
-    async fn load_secret(
-        &self,
-        profile: &str,
-        kind: SecretKind,
-    ) -> Result<Option<SecretString>> {
+    async fn load_secret(&self, profile: &str, kind: SecretKind) -> Result<Option<SecretString>> {
         let map = self
             .entries
             .lock()
@@ -1263,10 +1261,7 @@ mod tests {
     impl BackendOp<FakeBackend> for FakeLockedOp {
         type Output = &'static str;
 
-        async fn call(
-            &mut self,
-            backend: &mut FakeBackend,
-        ) -> Result<RetryOutcome<&'static str>> {
+        async fn call(&mut self, backend: &mut FakeBackend) -> Result<RetryOutcome<&'static str>> {
             if backend.stale_before_reconnect {
                 return Ok(RetryOutcome::Retry("NoSuchObject".to_string()));
             }

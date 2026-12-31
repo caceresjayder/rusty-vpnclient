@@ -141,12 +141,7 @@ fn unlink_in_dir_nofollow(base: &Path, rel_dir: &str, filename: &str) -> Result<
     if err.kind() == io::ErrorKind::NotFound {
         Ok(false)
     } else {
-        Err(err).with_context(|| {
-            format!(
-                "failed removing {}/{rel_dir}/{filename}",
-                base.display()
-            )
-        })
+        Err(err).with_context(|| format!("failed removing {}/{rel_dir}/{filename}", base.display()))
     }
 }
 
@@ -254,7 +249,10 @@ pub fn install_desktop_entry_for(
     write_file_owned_in_dir(&icon_dirfd, DESKTOP_ICON_NAME, SVG_ICON, uid, gid)?;
     write_file_owned_in_dir(&app_dirfd, DESKTOP_ENTRY_NAME, &desktop, uid, gid)?;
 
-    Ok((app_dir.join(DESKTOP_ENTRY_NAME), icon_dir.join(DESKTOP_ICON_NAME)))
+    Ok((
+        app_dir.join(DESKTOP_ENTRY_NAME),
+        icon_dir.join(DESKTOP_ICON_NAME),
+    ))
 }
 
 pub fn install_desktop_entry() -> Result<(PathBuf, PathBuf)> {
@@ -312,7 +310,8 @@ fn read_autostart_hidden_in_dir(dirfd: &OwnedFd, filename: &str) -> Result<Optio
 }
 
 pub fn is_tray_autostart_enabled_in(home: &Path, system_autostart_exists: bool) -> bool {
-    if let Ok(Some(dirfd)) = open_existing_dir_chain_with_anchor(home, Path::new(AUTOSTART_REL_DIR)) {
+    if let Ok(Some(dirfd)) = open_existing_dir_chain_with_anchor(home, Path::new(AUTOSTART_REL_DIR))
+    {
         if let Ok(Some(hidden)) = read_autostart_hidden_in_dir(&dirfd, TRAY_AUTOSTART_NAME) {
             return !hidden;
         }
@@ -371,7 +370,9 @@ pub fn uninstall_tray_autostart_in(
     system_autostart_exists: bool,
 ) -> Result<bool> {
     if system_autostart_exists {
-        if let Some(dirfd) = open_existing_dir_chain_with_anchor(home, Path::new(AUTOSTART_REL_DIR))? {
+        if let Some(dirfd) =
+            open_existing_dir_chain_with_anchor(home, Path::new(AUTOSTART_REL_DIR))?
+        {
             if read_autostart_hidden_in_dir(&dirfd, TRAY_AUTOSTART_NAME)? == Some(true) {
                 return Ok(false);
             }
@@ -1264,10 +1265,10 @@ mod tests {
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
             .collect();
-        assert!(envs.iter().any(|(k, v)| k == "PATH" && v == MINIMAL_USER_PATH));
         assert!(envs
             .iter()
-            .any(|(k, v)| k == "HOME" && v == "/home/alice"));
+            .any(|(k, v)| k == "PATH" && v == MINIMAL_USER_PATH));
+        assert!(envs.iter().any(|(k, v)| k == "HOME" && v == "/home/alice"));
         assert!(!envs.iter().any(|(k, _)| k.starts_with("SUDO_")));
         assert_eq!(cmd.get_program(), "/usr/bin/systemctl");
     }
@@ -1339,7 +1340,8 @@ mod tests {
         let gid = unsafe { libc::getgid() };
         let bin = Path::new("/usr/local/bin/rusty-vpnclient");
 
-        let (desktop_path, icon_path) = install_desktop_entry_for(&sym_home, uid, gid, bin).unwrap();
+        let (desktop_path, icon_path) =
+            install_desktop_entry_for(&sym_home, uid, gid, bin).unwrap();
         assert!(desktop_path.exists() && icon_path.exists());
         let autostart_path = install_tray_autostart_for(&sym_home, uid, gid, bin).unwrap();
         assert!(autostart_path.exists());

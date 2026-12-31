@@ -1,7 +1,9 @@
 mod policy;
 mod render;
 
-pub use policy::{collect_captured_dns_ips, nft_ct_zone, nft_table_name, NftConfig, NFT_TABLE_NAME};
+pub use policy::{
+    collect_captured_dns_ips, nft_ct_zone, nft_table_name, NftConfig, NFT_TABLE_NAME,
+};
 pub(crate) use render::run_command_with_stdin;
 pub use render::{
     apply_ruleset, delete_table, delete_table_for_iface, nft_table_exists_for_iface,
@@ -95,8 +97,9 @@ mod tests {
         assert!(!filter_sec.contains("ct status dnat ip daddr 127.0.0.1"));
 
         // invalid/untracked packets dropped outside loopback/bypass.
-        assert!(filter_sec
-            .contains("socket cgroupv2 level 1 \"rusty-vpnclient\" ct state invalid,untracked drop"));
+        assert!(filter_sec.contains(
+            "socket cgroupv2 level 1 \"rusty-vpnclient\" ct state invalid,untracked drop"
+        ));
     }
 
     #[test]
@@ -153,7 +156,9 @@ mod tests {
         let s = render_ruleset(&cfg).unwrap();
         let route_sec = s.split("chain output_route").nth(1).unwrap();
         let bypass_pos = route_sec
-            .find("meta mark & 0x0000ffff == 0x5651 ct mark set ct mark & 0xffff0000 | 0x5651 return")
+            .find(
+                "meta mark & 0x0000ffff == 0x5651 ct mark set ct mark & 0xffff0000 | 0x5651 return",
+            )
             .unwrap();
         let lo_pos = route_sec.find("ip daddr 127.0.0.0/8 return").unwrap();
         let cidr_rule = "meta nfproto ipv4 ct state new ip daddr 10.10.0.0/16 meta mark set meta mark & 0xffff0000 | 0x5650 ct mark set ct mark & 0xffff0000 | 0x5650 return";
@@ -244,7 +249,9 @@ mod tests {
         assert!(filter_bypass_pos < filter_invalid_pos);
         assert!(filter_ts_pos < filter_invalid_pos);
         assert!(filter_invalid_pos < filter_v6_reject_pos);
-        assert!(!filter_sec.contains("meta nfproto ipv6 meta mark & 0x00ff0000 == 0x00080000 accept"));
+        assert!(
+            !filter_sec.contains("meta nfproto ipv6 meta mark & 0x00ff0000 == 0x00080000 accept")
+        );
         assert!(filter_sec.contains("ip6 daddr fd7a:115c:a1e0::/48 accept"));
 
         // Full-PC output_filter allows DNATed DNS and VPN cgroup, rejects direct un-DNATed local access,
@@ -254,7 +261,9 @@ mod tests {
         assert!(!s.contains("ip daddr 198.51.100.100 tcp dport 443"));
 
         let post_sec = s.split("chain postrouting_filter").nth(1).unwrap();
-        assert!(post_sec.contains("oifname != { \"lo\", \"rvpn0\" } ct state invalid,untracked drop"));
+        assert!(
+            post_sec.contains("oifname != { \"lo\", \"rvpn0\" } ct state invalid,untracked drop")
+        );
 
         // When bypass_tailscale == false, no Tailscale mark bypass is emitted.
         let no_ts_cfg = NftConfig {
@@ -282,7 +291,9 @@ mod tests {
             ..cfg
         };
         let wg_s = render_ruleset(&wg_cfg).unwrap();
-        assert!(wg_s.contains("meta mark & 0x0000ffff == 0x5651 ct mark set ct mark & 0xffff0000 | 0x5651 return"));
+        assert!(wg_s.contains(
+            "meta mark & 0x0000ffff == 0x5651 ct mark set ct mark & 0xffff0000 | 0x5651 return"
+        ));
         assert!(wg_s.contains("        meta mark & 0x0000ffff == 0x5651 accept\n"));
         assert!(!wg_s.contains("ip daddr 198.51.100.10 udp dport 51820"));
     }

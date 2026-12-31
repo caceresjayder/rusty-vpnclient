@@ -471,10 +471,7 @@ mod tests {
         assert_eq!(fields.get("ret").unwrap(), "3");
         assert_eq!(fields.get("new_flag").unwrap(), "1");
         assert_eq!(fields.get("reqid").unwrap(), "99");
-        assert_eq!(
-            fields.get("chal_msg").unwrap(),
-            "Enter OTP, approve=yes"
-        );
+        assert_eq!(fields.get("chal_msg").unwrap(), "Enter OTP, approve=yes");
         assert!(!fields.contains_key("approve"));
         assert_eq!(fields.get("magic").unwrap(), "3-abcd");
     }

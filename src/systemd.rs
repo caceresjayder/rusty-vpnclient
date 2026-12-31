@@ -381,7 +381,10 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
 
 fn rollback_pre_restore_actions(enable_attempted: bool) -> &'static [&'static [&'static str]] {
     if enable_attempted {
-        &[&["stop", SYSTEMD_UNIT_NAME], &["disable", SYSTEMD_UNIT_NAME]]
+        &[
+            &["stop", SYSTEMD_UNIT_NAME],
+            &["disable", SYSTEMD_UNIT_NAME],
+        ]
     } else {
         &[]
     }
@@ -489,13 +492,8 @@ fn stage_binary_copy_secure(src: &Path, dst: &Path) -> Result<()> {
     if let Err(e) = copy_res {
         drop(dst_file);
         let _ = fs::remove_file(&tmp_bin);
-        return Err(e).with_context(|| {
-            format!(
-                "failed copying {} to {}",
-                src.display(),
-                tmp_bin.display()
-            )
-        });
+        return Err(e)
+            .with_context(|| format!("failed copying {} to {}", src.display(), tmp_bin.display()));
     }
     drop(dst_file);
 
@@ -529,9 +527,8 @@ impl FileBackup {
                 });
             }
             Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("failed inspecting {} for backup", target.display())
-                });
+                return Err(e)
+                    .with_context(|| format!("failed inspecting {} for backup", target.display()));
             }
         };
         if meta.file_type().is_symlink() {
@@ -727,11 +724,9 @@ pub fn install_daemon(
         bail!("target binary {} does not exist", target_bin.display());
     }
 
-    if let Err(e) = write_file_atomic_secure(
-        Path::new(SYSTEMD_UNIT_PATH),
-        unit_content.as_bytes(),
-        0o644,
-    ) {
+    if let Err(e) =
+        write_file_atomic_secure(Path::new(SYSTEMD_UNIT_PATH), unit_content.as_bytes(), 0o644)
+    {
         rollback(&mut bin_backup, &mut unit_backup, &mut polkit_backup, false);
         return Err(e);
     }
@@ -744,9 +739,11 @@ pub fn install_daemon(
         match username_for_uid(allowed_uid) {
             Some(username) => match render_polkit_rule(&username) {
                 Ok(rule) => {
-                    if let Err(e) =
-                        write_file_atomic_secure(Path::new(POLKIT_RULE_PATH), rule.as_bytes(), 0o644)
-                    {
+                    if let Err(e) = write_file_atomic_secure(
+                        Path::new(POLKIT_RULE_PATH),
+                        rule.as_bytes(),
+                        0o644,
+                    ) {
                         warn!("failed installing polkit rule at {POLKIT_RULE_PATH}: {e:#}");
                     }
                 }
@@ -1060,7 +1057,10 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         bak.restore();
         assert_eq!(fs::read(&file).unwrap(), b"original-unit");
-        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
 
         // Dangling symlink: preserve symlink and target on rollback instead of deleting.
         let dangling = dir.join("dangling.link");

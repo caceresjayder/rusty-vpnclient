@@ -160,11 +160,10 @@ async fn evaluate_route_and_env_change(
 ) -> Option<(String, bool)> {
     if !gateway_is_udp {
         if let Some(gw_ip) = gateway_ip {
-            let new_route =
-                tokio::task::spawn_blocking(move || probe_gateway_route(gw_ip, bypass))
-                    .await
-                    .ok()
-                    .flatten();
+            let new_route = tokio::task::spawn_blocking(move || probe_gateway_route(gw_ip, bypass))
+                .await
+                .ok()
+                .flatten();
             if route_diverged(initial_route, &new_route, session_local_ip) {
                 let detail = match &new_route {
                     Some(r) => format!(
@@ -676,13 +675,8 @@ pub(crate) async fn run_managed_session(
         mgr.push_log(format!("Tunnel dropped: {drop_reason}")).await;
 
         if !cfg.auto_reconnect {
-            teardown_guard_preserving_procs(
-                &mgr,
-                session_id,
-                &cfg.profile.cgroup,
-                &mut net_guard,
-            )
-            .await;
+            teardown_guard_preserving_procs(&mgr, session_id, &cfg.profile.cgroup, &mut net_guard)
+                .await;
             mgr.set_phase_if_current(
                 session_id,
                 ConnectionPhase::Error {

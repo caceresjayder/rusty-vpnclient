@@ -175,10 +175,7 @@ pub fn validate_http_request_parts(
 ) -> Result<()> {
     validate_http_token(method, "HTTP method")?;
     validate_http_header_value(path, "HTTP request path")?;
-    if path.is_empty()
-        || !path.starts_with('/')
-        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
+    if path.is_empty() || !path.starts_with('/') || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         bail!("invalid HTTP request path: must start with '/' and contain no whitespace or control characters");
     }
     validate_http_header_value(host_header, "Host header")?;
@@ -706,16 +703,9 @@ mod tests {
         )
         .is_ok());
 
-        assert!(validate_http_request_parts(
-            "GET\r\nX: 1",
-            "/",
-            "h",
-            "ua",
-            None,
-            None,
-            &[],
-        )
-        .is_err());
+        assert!(
+            validate_http_request_parts("GET\r\nX: 1", "/", "h", "ua", None, None, &[],).is_err()
+        );
         assert!(validate_http_request_parts(
             "GET",
             "/ok\r\nInjected: 1",
@@ -726,26 +716,13 @@ mod tests {
             &[],
         )
         .is_err());
-        assert!(validate_http_request_parts(
-            "GET",
-            "/",
-            "evil.com\r\nX: 1",
-            "ua",
-            None,
-            None,
-            &[],
-        )
-        .is_err());
-        assert!(validate_http_request_parts(
-            "GET",
-            "/",
-            "h",
-            "ua\nX: 1",
-            None,
-            None,
-            &[],
-        )
-        .is_err());
+        assert!(
+            validate_http_request_parts("GET", "/", "evil.com\r\nX: 1", "ua", None, None, &[],)
+                .is_err()
+        );
+        assert!(
+            validate_http_request_parts("GET", "/", "h", "ua\nX: 1", None, None, &[],).is_err()
+        );
         assert!(validate_http_request_parts(
             "GET",
             "/",
@@ -809,11 +786,9 @@ mod tests {
 
         // Huge hex chunk size (would overflow cursor + chunk_len + 2) rejected
         let (mut c3, mut s3) = duplex(1024);
-        s3.write_all(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n",
-        )
-        .await
-        .unwrap();
+        s3.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n")
+            .await
+            .unwrap();
         s3.shutdown().await.unwrap();
         let err3 = read_http_response_from(&mut c3).await.unwrap_err();
         assert!(

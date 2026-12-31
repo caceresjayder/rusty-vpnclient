@@ -92,10 +92,7 @@ pub async fn run_unix_ipc_loop<F, Fut>(
     // Finish draining decoupled lifecycle handlers outside the 3s socket client abort window.
     let pending: Vec<JoinHandle<()>> = {
         let mut guard = lifecycle_tasks.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .drain(..)
-            .filter(|h| !h.is_finished())
-            .collect()
+        guard.drain(..).filter(|h| !h.is_finished()).collect()
     };
     if !pending.is_empty() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
@@ -190,10 +187,16 @@ pub async fn run_ipc_server(
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let allowed_uid = ctx.allowed_uid;
-    run_unix_ipc_loop(listener, allowed_uid, shutdown_rx, "IPC", move |req, cred| {
-        let ctx_c = ctx.clone();
-        async move { dispatch_foreground_request(req, cred, ctx_c).await }
-    })
+    run_unix_ipc_loop(
+        listener,
+        allowed_uid,
+        shutdown_rx,
+        "IPC",
+        move |req, cred| {
+            let ctx_c = ctx.clone();
+            async move { dispatch_foreground_request(req, cred, ctx_c).await }
+        },
+    )
     .await;
 }
 

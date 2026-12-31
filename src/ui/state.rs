@@ -476,13 +476,14 @@ impl RustyVpnClientApp {
                 .filter(|s| !s.is_empty())
                 .collect();
             let ka_trimmed = self.draft_wg_keepalive_str.trim();
-            self.draft.wireguard.persistent_keepalive = if ka_trimmed.is_empty() {
-                None
-            } else {
-                Some(ka_trimmed.parse::<u16>().map_err(|_| {
-                    "Persistent keepalive must be an integer (seconds)".to_string()
-                })?)
-            };
+            self.draft.wireguard.persistent_keepalive =
+                if ka_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(ka_trimmed.parse::<u16>().map_err(|_| {
+                        "Persistent keepalive must be an integer (seconds)".to_string()
+                    })?)
+                };
         }
 
         self.draft.validate().map_err(|e| format!("{e:#}"))?;
@@ -507,7 +508,8 @@ impl RustyVpnClientApp {
             || self.draft_realm_str != saved.realm.as_deref().unwrap_or("")
             || self.draft_trusted_cert_str != saved.trusted_cert.as_deref().unwrap_or("")
             || self.draft_wg_address_str != saved.wireguard.address.as_deref().unwrap_or("")
-            || self.draft_wg_peer_pub_str != saved.wireguard.peer_public_key.as_deref().unwrap_or("")
+            || self.draft_wg_peer_pub_str
+                != saved.wireguard.peer_public_key.as_deref().unwrap_or("")
             || self.draft_port_str.trim() != saved.port.to_string()
             || self.draft_table_str.trim() != saved.table.to_string()
             || self.draft_fwmark_str.trim() != format!("0x{:x}", saved.fwmark)
@@ -910,7 +912,10 @@ impl RustyVpnClientApp {
         wg_preshared_key_action: SecretAction,
     ) {
         if let Err(msg) = self.apply_strings_to_draft() {
-            self.notice = Some((true, format!("Fix invalid field before clearing keyring: {msg}")));
+            self.notice = Some((
+                true,
+                format!("Fix invalid field before clearing keyring: {msg}"),
+            ));
             return;
         }
         self.sync_strings_from_draft();
@@ -1278,7 +1283,10 @@ mod tests {
         }
         app.drain_events();
 
-        assert!(matches!(app.conn_state, ConnectionUiState::Connecting { .. }));
+        assert!(matches!(
+            app.conn_state,
+            ConnectionUiState::Connecting { .. }
+        ));
         assert!(app.otp_modal.is_some());
         assert_eq!(
             app.notice.as_ref().map(|(e, t)| (*e, t.as_str())),

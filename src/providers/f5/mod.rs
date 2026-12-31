@@ -335,8 +335,7 @@ impl F5Session {
                 step1_mrh
             };
 
-            let tok =
-                mrh.context("F5 login failed: server did not issue MRHSession cookie")?;
+            let tok = mrh.context("F5 login failed: server did not issue MRHSession cookie")?;
             validate_http_header_value(&tok, "F5 MRHSession")?;
             Zeroizing::new(tok)
         };
@@ -371,10 +370,9 @@ impl F5Session {
             "/myvpn?sess={}&hdlc_framing={framing_param}&ipv4=1&ipv6=0&Z=none&hostname=rusty-vpnclient",
             percent_encode_form(&mrh_session)
         );
-        let mut stream =
-            send_http_upgrade_request(&ep, "GET", &myvpn_path, Some(&cookie_hdr), &[])
-                .await
-                .context("failed opening F5 /myvpn tunnel")?;
+        let mut stream = send_http_upgrade_request(&ep, "GET", &myvpn_path, Some(&cookie_hdr), &[])
+            .await
+            .context("failed opening F5 /myvpn tunnel")?;
 
         let (status, _hdrs, leftover) = tokio::time::timeout(
             Duration::from_secs(15),
@@ -401,8 +399,8 @@ impl F5Session {
                 writer: tx,
                 mode: framing_mode,
             };
-            let params = negotiate_ppp(&mut transport, &mut ppp, "F5", Duration::from_secs(30))
-                .await?;
+            let params =
+                negotiate_ppp(&mut transport, &mut ppp, "F5", Duration::from_secs(30)).await?;
             let (_, rem) = transport.reader.into_parts();
             (params, rem)
         };

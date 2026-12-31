@@ -30,8 +30,13 @@ fn resolve_lock_dir() -> Result<OwnedFd> {
     let home = user_home.context(
         "XDG_RUNTIME_DIR is unavailable/unsafe and could not resolve user home directory for tray lock",
     )?;
-    let dirfd = ensure_dir_chain_nofollow(&home, Path::new(".local/state/rusty-vpnclient"), 0o700, None)
-        .context("failed creating private tray lock directory")?;
+    let dirfd = ensure_dir_chain_nofollow(
+        &home,
+        Path::new(".local/state/rusty-vpnclient"),
+        0o700,
+        None,
+    )
+    .context("failed creating private tray lock directory")?;
     let st = fstat_fd(&dirfd)?;
     if st.st_uid != euid {
         bail!("tray lock directory is not owned by the current user");
