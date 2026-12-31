@@ -131,6 +131,22 @@ jobs:
           rm -f release-assets/SHA256SUMS-*.txt
           ls -la release-assets
 
+      - name: Sign SHA256SUMS.txt (optional Ed25519)
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -n "$RELEASE_SIGNING_KEY" ]; then
+            KEY_FILE="$(mktemp)"
+            trap 'rm -f "$KEY_FILE"' EXIT INT TERM HUP
+            chmod 0600 "$KEY_FILE"
+            printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY_FILE"
+            openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin \
+              -in release-assets/SHA256SUMS.txt \
+              -out release-assets/SHA256SUMS.txt.sig
+          else
+            echo "RELEASE_SIGNING_KEY secret not configured; skipping detached Ed25519 signature."
+          fi
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -138,6 +154,7 @@ jobs:
             release-assets/rusty-vpnclient-*.tar.gz
             release-assets/rusty-vpnclient-*-linux-gnu
             release-assets/rusty-vpnclient_*.deb
+            release-assets/SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
@@ -148,5 +165,5 @@ jobs:
             release-assets/rusty-vpnclient-*.tar.gz
             release-assets/rusty-vpnclient-*-linux-gnu
             release-assets/rusty-vpnclient_*.deb
-            release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt*
             release-assets/install.sh

@@ -1,0 +1,1036 @@
+use std::ffi::CString;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use rand::RngCore;
+use tracing::warn;
+
+use crate::config::{invoking_user_identity, user_home_for_uid, DEFAULT_SOCKET_PATH};
+use crate::systemd::{stop_running_daemon, SYSTEMD_UNIT_NAME, SYSTEMD_UNIT_PATH};
+use crate::ui::desktop::{
+    install_desktop_entry_for, install_tray_autostart_for, restart_user_tray_session,
+    stop_user_tray_session, stop_user_ui_sessions,
+};
+use crate::updater::http::MAX_DOWNLOAD_BYTES;
+use crate::updater::manifest::validate_expected_sha256;
+use crate::updater::semver::{ensure_not_downgrade, SemVer};
+use crate::updater::{ApplyReport, ArchTarget, CURRENT_VERSION, ElevationMethod, InstallMethod, StagedUpdate};
+
+pub const DPKG_QUERY_BIN: &str = "/usr/bin/dpkg-query";
+pub const DPKG_DEB_BIN: &str = "/usr/bin/dpkg-deb";
+pub const APT_GET_BIN: &str = "/usr/bin/apt-get";
+pub const DPKG_BIN: &str = "/usr/bin/dpkg";
+pub const SYSTEMCTL_BIN: &str = "/usr/bin/systemctl";
+pub const SUDO_BIN: &str = "/usr/bin/sudo";
+pub const PKEXEC_BIN: &str = "/usr/bin/pkexec";
+
+const UPDATED_BY_UPDATER_ENV: &str = "RUSTY_VPNCLIENT_UPDATED_BY_UPDATER";
+const COPY_BUF_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct ApplyOptions {
+    pub allow_downgrade: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DebControlInfo {
+    pub package: Option<String>,
+    pub architecture: Option<String>,
+    pub version: Option<String>,
+}
+
+/// Parses `ExecStart=<bin> ...` from a systemd unit file to recover the managed binary path.
+pub fn parse_systemd_exec_binary(unit_text: &str) -> Option<PathBuf> {
+    for raw_line in unit_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("ExecStart=") {
+            let trimmed = rest.trim_start();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(after_quote) = trimmed.strip_prefix('"') {
+                if let Some((quoted, _)) = after_quote.split_once('"') {
+                    if !quoted.is_empty() {
+                        return Some(PathBuf::from(quoted));
+                    }
+                }
+            } else if let Some(first_tok) = trimmed.split_whitespace().next() {
+                // Ignore systemd prefix characters like '-' or '@' if present
+                let clean = first_tok.trim_start_matches(['-', '@', '+', '!']);
+                if !clean.is_empty() {
+                    return Some(PathBuf::from(clean));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn canonicalize_exe_path(raw: PathBuf) -> PathBuf {
+    let raw_str = raw.to_string_lossy();
+    if let Some(stripped) = raw_str.strip_suffix(" (deleted)") {
+        let p = PathBuf::from(stripped);
+        if p.exists() {
+            return fs::canonicalize(&p).unwrap_or(p);
+        }
+        return p;
+    }
+    fs::canonicalize(&raw).unwrap_or(raw)
+}
+
+fn is_dir_writable_by_current_user(dir: &Path) -> bool {
+    let Ok(c_path) = CString::new(dir.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
+}
+
+fn is_dpkg_package_installed(pkg: &str) -> bool {
+    let out = Command::new(DPKG_QUERY_BIN)
+        .args(["-W", "-f=${Status}", pkg])
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            String::from_utf8_lossy(&o.stdout).trim() == "install ok installed"
+        }
+        _ => false,
+    }
+}
+
+pub fn detect_install_method() -> Result<InstallMethod> {
+    let current =
+        std::env::current_exe().context("failed locating current rusty-vpnclient executable")?;
+    let exe = canonicalize_exe_path(current);
+
+    let deb_paths = [
+        Path::new("/usr/bin/rusty-vpnclient"),
+        Path::new("/bin/rusty-vpnclient"),
+    ];
+    if deb_paths.iter().any(|p| p == &exe.as_path()) && is_dpkg_package_installed("rusty-vpnclient")
+    {
+        return Ok(InstallMethod::DebianPackage { binary_path: exe });
+    }
+
+    if let Ok(unit_text) = fs::read_to_string(SYSTEMD_UNIT_PATH) {
+        if let Some(unit_bin) = parse_systemd_exec_binary(&unit_text) {
+            let unit_canon = fs::canonicalize(&unit_bin).unwrap_or(unit_bin);
+            if unit_canon == exe {
+                return Ok(InstallMethod::SystemInstall {
+                    binary_path: exe,
+                    daemon_installed: true,
+                });
+            }
+        }
+    }
+
+    let parent = exe.parent().unwrap_or_else(|| Path::new("/"));
+    if (unsafe { libc::geteuid() } != 0 && !is_dir_writable_by_current_user(parent))
+        || exe.starts_with("/usr/")
+    {
+        Ok(InstallMethod::SystemInstall {
+            binary_path: exe,
+            daemon_installed: false,
+        })
+    } else {
+        Ok(InstallMethod::UserBinary { binary_path: exe })
+    }
+}
+
+/// Returns the parent directory for private staging directories. When running as root,
+/// `TMPDIR` is ignored so an attacker cannot redirect root staging to a controlled location.
+pub(crate) fn private_temp_base_dir(is_root: bool) -> PathBuf {
+    if is_root {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct TempDirGuard {
+    pub(crate) path: PathBuf,
+}
+
+impl TempDirGuard {
+    pub(crate) fn create_private(prefix: &str) -> Result<Self> {
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let base = private_temp_base_dir(is_root);
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        for _ in 0..16 {
+            let mut rand_bytes = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut rand_bytes);
+            let dir = base.join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                hex::encode(rand_bytes)
+            ));
+            match builder.create(&dir) {
+                Ok(()) => {
+                    // Enforce exact 0700 regardless of umask
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).with_context(
+                        || format!("failed setting 0700 permissions on {}", dir.display()),
+                    )?;
+                    return Ok(Self { path: dir });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("failed creating temp dir {}", dir.display()));
+                }
+            }
+        }
+        bail!("failed creating unique staging directory after 16 attempts")
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn check_magic_bytes(magic: &[u8], install_method: &InstallMethod, label: &Path) -> Result<()> {
+    match install_method {
+        InstallMethod::DebianPackage { .. } => {
+            if magic.len() < 8 || &magic[..8] != b"!<arch>\n" {
+                bail!(
+                    "staged Debian package {} does not have valid ar/deb magic header",
+                    label.display()
+                );
+            }
+        }
+        InstallMethod::SystemInstall { .. } | InstallMethod::UserBinary { .. } => {
+            if magic.len() < 4 || &magic[..4] != b"\x7fELF" {
+                bail!(
+                    "staged binary {} is not a valid Linux ELF executable",
+                    label.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks only the leading 8-byte magic header (ELF or ar/deb) without re-reading the file.
+pub(crate) fn verify_file_magic(path: &Path, install_method: &InstallMethod) -> Result<()> {
+    let mut file = open_staged_regular_file(path, MAX_DOWNLOAD_BYTES as u64)?.0;
+    let mut magic = [0u8; 8];
+    let n = file
+        .read(&mut magic)
+        .with_context(|| format!("failed reading header from {}", path.display()))?;
+    check_magic_bytes(&magic[..n], install_method, path)
+}
+
+/// Opens a staged artifact safely without following symlinks or blocking on FIFOs,
+/// verifying it is a regular file within `max_bytes`.
+pub(crate) fn open_staged_regular_file(path: &Path, max_bytes: u64) -> Result<(File, u64)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("failed opening {} without following symlinks", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed inspecting metadata of {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("staged artifact {} is not a regular file", path.display());
+    }
+    let len = meta.len();
+    if len > max_bytes {
+        bail!(
+            "staged artifact {} ({len} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    Ok((file, len))
+}
+
+fn copy_and_hash_from_fd(
+    src: &mut File,
+    src_path: &Path,
+    dest: Option<&mut File>,
+    max_bytes: usize,
+    install_method: &InstallMethod,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; COPY_BUF_BYTES];
+    let mut magic = [0u8; 8];
+    let mut magic_len = 0usize;
+    let mut total = 0usize;
+    let mut dest = dest;
+
+    loop {
+        let n = src
+            .read(&mut buf)
+            .with_context(|| format!("failed reading staged file {}", src_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n)
+            .filter(|&t| t <= max_bytes)
+            .with_context(|| {
+                format!(
+                    "staged artifact {} exceeded maximum allowed size ({max_bytes} bytes)",
+                    src_path.display()
+                )
+            })?;
+        if magic_len < magic.len() {
+            let take = (magic.len() - magic_len).min(n);
+            magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+            magic_len += take;
+        }
+        hasher.update(&buf[..n]);
+        if let Some(ref mut out) = dest {
+            out.write_all(&buf[..n])
+                .context("failed writing staged artifact copy")?;
+        }
+    }
+
+    check_magic_bytes(&magic[..magic_len], install_method, src_path)?;
+    if let Some(out) = dest {
+        out.sync_all()
+            .context("failed fsyncing staged artifact copy")?;
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn fsync_dir(dir: &Path) {
+    if let Ok(d) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+    {
+        let _ = d.sync_all();
+    }
+}
+
+fn create_unique_sibling_file(dest: &Path, tag: &str, mode: u32) -> Result<(PathBuf, File)> {
+    let parent = dest
+        .parent()
+        .with_context(|| format!("binary path {} has no parent directory", dest.display()))?;
+    for _ in 0..16 {
+        let mut rand_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut rand_bytes);
+        let candidate =
+            parent.join(format!(".rusty-vpnclient.{tag}.{}", hex::encode(rand_bytes)));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                if let Err(e) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed setting mode {mode:o} on {}",
+                            candidate.display()
+                        )
+                    });
+                }
+                return Ok((candidate, file));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed creating temp file {}", candidate.display()));
+            }
+        }
+    }
+    bail!(
+        "failed creating unique sibling file for {} after 16 attempts",
+        dest.display()
+    )
+}
+
+fn copy_fd_and_atomic_replace_binary(src: &mut File, dest: &Path) -> Result<()> {
+    let parent = dest
+        .parent()
+        .with_context(|| format!("binary path {} has no parent directory", dest.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("failed creating {}", parent.display()))?;
+    src.seek(SeekFrom::Start(0))
+        .context("failed rewinding staged binary file descriptor")?;
+
+    let (tmp_dest, mut tmp_file) = create_unique_sibling_file(dest, "new", 0o755)?;
+    let write_res = (|| -> Result<()> {
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            tmp_file.write_all(&buf[..n])?;
+        }
+        tmp_file.sync_all()?;
+        tmp_file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(e).with_context(|| format!("failed writing {}", tmp_dest.display()));
+    }
+    if let Err(e) = fs::rename(&tmp_dest, dest) {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(e).with_context(|| format!("failed replacing binary {}", dest.display()));
+    }
+    fsync_dir(parent);
+    Ok(())
+}
+
+fn backup_existing_binary(binary_path: &Path) -> Result<Option<PathBuf>> {
+    let Ok((mut src, _)) = open_staged_regular_file(binary_path, MAX_DOWNLOAD_BYTES as u64) else {
+        if binary_path.exists() || binary_path.symlink_metadata().is_ok() {
+            bail!(
+                "existing target binary {} is not a regular file",
+                binary_path.display()
+            );
+        }
+        return Ok(None);
+    };
+
+    let (backup_path, mut backup_file) = create_unique_sibling_file(binary_path, "bak", 0o755)?;
+    let copy_res = (|| -> Result<()> {
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            backup_file.write_all(&buf[..n])?;
+        }
+        backup_file.sync_all()?;
+        backup_file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    })();
+    drop(backup_file);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&backup_path);
+        return Err(e)
+            .with_context(|| format!("failed backing up existing {}", binary_path.display()));
+    }
+    Ok(Some(backup_path))
+}
+
+/// Ensures privileged `--target-bin` matches either the running executable or the systemd
+/// unit's `ExecStart` binary path.
+pub(crate) fn verify_pinned_target_bin(
+    target_bin: &Path,
+    current_exe: &Path,
+    unit_text: Option<&str>,
+) -> Result<()> {
+    let target_canon = fs::canonicalize(target_bin).unwrap_or_else(|_| target_bin.to_path_buf());
+    let exe_canon = canonicalize_exe_path(current_exe.to_path_buf());
+    if target_canon == exe_canon {
+        return Ok(());
+    }
+    if let Some(text) = unit_text {
+        if let Some(unit_bin) = parse_systemd_exec_binary(text) {
+            let unit_canon = fs::canonicalize(&unit_bin).unwrap_or(unit_bin);
+            if target_canon == unit_canon {
+                return Ok(());
+            }
+        }
+    }
+    bail!(
+        "refusing unpinned --target-bin '{}' (must match running binary '{}' or systemd ExecStart)",
+        target_bin.display(),
+        exe_canon.display()
+    );
+}
+
+pub(crate) fn parse_deb_control_fields(output: &str) -> DebControlInfo {
+    let mut package = None;
+    let mut architecture = None;
+    let mut version = None;
+    for line in output.lines() {
+        if let Some(v) = line.strip_prefix("Package:") {
+            package = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("Architecture:") {
+            architecture = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("Version:") {
+            version = Some(v.trim().to_string());
+        }
+    }
+    DebControlInfo {
+        package,
+        architecture,
+        version,
+    }
+}
+
+pub(crate) fn validate_deb_control_info(
+    info: &DebControlInfo,
+    expected_arch: &str,
+    current_version: &SemVer,
+    allow_downgrade: bool,
+) -> Result<()> {
+    match info.package.as_deref() {
+        Some("rusty-vpnclient") => {}
+        other => bail!(
+            "refusing .deb package {:?} (expected 'rusty-vpnclient')",
+            other
+        ),
+    }
+    match info.architecture.as_deref() {
+        Some(arch) if arch == expected_arch => {}
+        other => bail!(
+            "refusing .deb architecture {:?} (expected '{expected_arch}')",
+            other
+        ),
+    }
+    let ver_str = info
+        .version
+        .as_deref()
+        .context(".deb control metadata missing Version field")?;
+    let target_sv = SemVer::parse(ver_str)
+        .with_context(|| format!("invalid SemVer version '{ver_str}' in .deb metadata"))?;
+    ensure_not_downgrade(&target_sv, current_version, allow_downgrade)?;
+    Ok(())
+}
+
+fn validate_deb_file(deb_path: &Path, allow_downgrade: bool) -> Result<()> {
+    let out = Command::new(DPKG_DEB_BIN)
+        .args(["-f"])
+        .arg(deb_path)
+        .args(["Package", "Architecture", "Version"])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed executing `/usr/bin/dpkg-deb -f` to inspect .deb package")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "`/usr/bin/dpkg-deb -f` failed ({}): {}",
+            out.status,
+            stderr.trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let info = parse_deb_control_fields(&stdout);
+    let arch = ArchTarget::current()?;
+    let current_sv = SemVer::parse(CURRENT_VERSION)?;
+    validate_deb_control_info(&info, arch.deb_arch(), &current_sv, allow_downgrade)
+}
+
+fn wait_for_daemon_socket(socket_path: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if socket_path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn restart_daemon_best_effort() -> bool {
+    if !Path::new(SYSTEMD_UNIT_PATH).exists() {
+        return false;
+    }
+    let _ = Command::new(SYSTEMCTL_BIN).arg("daemon-reload").output();
+    if let Ok(o) = Command::new(SYSTEMCTL_BIN)
+        .args(["restart", SYSTEMD_UNIT_NAME])
+        .output()
+    {
+        if o.status.success() {
+            let _ = wait_for_daemon_socket(Path::new(DEFAULT_SOCKET_PATH));
+            return true;
+        }
+    }
+    false
+}
+
+fn restart_tray_best_effort(binary_path: &Path, target_uid: u32, target_gid: u32) -> bool {
+    user_home_for_uid(target_uid)
+        .map(|home| {
+            restart_user_tray_session(binary_path, target_uid, target_gid, &home).unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+fn refresh_user_launchers_if_present(
+    bin_path: &Path,
+    target_uid: u32,
+    target_gid: u32,
+    home: &Path,
+) -> bool {
+    let desktop_entry = home.join(".local/share/applications/rusty-vpnclient.desktop");
+    if desktop_entry.exists() {
+        let _ = install_desktop_entry_for(home, target_uid, target_gid, bin_path);
+    }
+    let autostart_entry = home.join(".config/autostart/rusty-vpnclient-tray.desktop");
+    if autostart_entry.exists() {
+        let _ = install_tray_autostart_for(home, target_uid, target_gid, bin_path);
+    }
+    restart_user_tray_session(bin_path, target_uid, target_gid, home).unwrap_or(false)
+}
+
+pub fn apply_staged_update(
+    staged_path: &Path,
+    expected_sha256: &str,
+    install_method: &InstallMethod,
+    target_uid: u32,
+    target_gid: u32,
+) -> Result<ApplyReport> {
+    apply_staged_update_with_options(
+        staged_path,
+        expected_sha256,
+        install_method,
+        target_uid,
+        target_gid,
+        &ApplyOptions::default(),
+    )
+}
+
+pub fn apply_staged_update_with_options(
+    staged_path: &Path,
+    expected_sha256: &str,
+    install_method: &InstallMethod,
+    target_uid: u32,
+    target_gid: u32,
+    options: &ApplyOptions,
+) -> Result<ApplyReport> {
+    let expected = validate_expected_sha256(expected_sha256)?;
+    let bin_path = install_method.binary_path();
+    if !bin_path.is_absolute() {
+        bail!("target binary path {} must be absolute", bin_path.display());
+    }
+
+    match install_method {
+        InstallMethod::UserBinary { binary_path } => {
+            let (mut staged_fd, _) =
+                open_staged_regular_file(staged_path, MAX_DOWNLOAD_BYTES as u64)?;
+            let actual = copy_and_hash_from_fd(
+                &mut staged_fd,
+                staged_path,
+                None,
+                MAX_DOWNLOAD_BYTES,
+                install_method,
+            )?;
+            if actual != expected {
+                bail!(
+                    "SHA-256 verification failed for {} (expected {expected}, got {actual})",
+                    staged_path.display()
+                );
+            }
+            if let Some(home) = user_home_for_uid(target_uid) {
+                stop_user_tray_session(target_uid, target_gid, &home);
+                stop_user_ui_sessions(target_uid);
+            }
+            copy_fd_and_atomic_replace_binary(&mut staged_fd, binary_path)?;
+            let restarted_tray = user_home_for_uid(target_uid)
+                .map(|home| {
+                    refresh_user_launchers_if_present(binary_path, target_uid, target_gid, &home)
+                })
+                .unwrap_or(false);
+            Ok(ApplyReport {
+                restarted_daemon: false,
+                restarted_tray,
+            })
+        }
+        InstallMethod::SystemInstall {
+            binary_path,
+            daemon_installed,
+        } => {
+            if unsafe { libc::geteuid() } != 0 {
+                bail!("system self-update requires root privileges");
+            }
+            let current_exe = std::env::current_exe()
+                .context("failed locating current rusty-vpnclient executable")?;
+            let unit_text = fs::read_to_string(SYSTEMD_UNIT_PATH).ok();
+            verify_pinned_target_bin(binary_path, &current_exe, unit_text.as_deref())?;
+
+            // Open staged artifact with O_NOFOLLOW|O_NONBLOCK, verify regular file + cap, and copy+hash from fd
+            let (mut staged_fd, _) =
+                open_staged_regular_file(staged_path, MAX_DOWNLOAD_BYTES as u64)?;
+            let root_stage = TempDirGuard::create_private("rusty-vpnclient-root-stage")?;
+            let root_bin_copy = root_stage.path.join("rusty-vpnclient");
+            let mut copy_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&root_bin_copy)
+                .with_context(|| {
+                    format!("failed creating root stage copy {}", root_bin_copy.display())
+                })?;
+
+            let actual = copy_and_hash_from_fd(
+                &mut staged_fd,
+                staged_path,
+                Some(&mut copy_file),
+                MAX_DOWNLOAD_BYTES,
+                install_method,
+            )?;
+            drop(staged_fd);
+            if actual != expected {
+                bail!(
+                    "SHA-256 verification failed for {} (expected {expected}, got {actual})",
+                    staged_path.display()
+                );
+            }
+
+            let backup_path = backup_existing_binary(binary_path)?;
+
+            if let Some(home) = user_home_for_uid(target_uid) {
+                stop_user_tray_session(target_uid, target_gid, &home);
+                stop_user_ui_sessions(target_uid);
+            }
+            if *daemon_installed {
+                stop_running_daemon();
+            }
+
+            if let Err(e) = copy_fd_and_atomic_replace_binary(&mut copy_file, binary_path) {
+                if let Some(ref bp) = backup_path {
+                    let _ = fs::remove_file(bp);
+                }
+                if *daemon_installed {
+                    let _ = restart_daemon_best_effort();
+                }
+                let _ = restart_tray_best_effort(binary_path, target_uid, target_gid);
+                return Err(e);
+            }
+            drop(copy_file);
+
+            if *daemon_installed {
+                // Invoke newly placed binary from its final filesystem path (never from /tmp which may be noexec)
+                let out = Command::new(binary_path)
+                    .args(["install", "--binary"])
+                    .arg(binary_path)
+                    .arg("--no-copy-binary")
+                    .arg("--user")
+                    .arg(target_uid.to_string())
+                    .output()
+                    .with_context(|| {
+                        format!("failed running updated `{}` install", binary_path.display())
+                    });
+
+                match out {
+                    Ok(o) if o.status.success() => {
+                        if let Some(ref bp) = backup_path {
+                            let _ = fs::remove_file(bp);
+                            if let Some(parent) = binary_path.parent() {
+                                fsync_dir(parent);
+                            }
+                        }
+                        let tray_running =
+                            String::from_utf8_lossy(&o.stdout).contains("Top-bar tray   : running");
+                        Ok(ApplyReport {
+                            restarted_daemon: true,
+                            restarted_tray: tray_running,
+                        })
+                    }
+                    Ok(o) => {
+                        let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        if let Some(ref bp) = backup_path {
+                            let _ = fs::rename(bp, binary_path);
+                            if let Some(parent) = binary_path.parent() {
+                                fsync_dir(parent);
+                            }
+                        }
+                        let daemon_restored = restart_daemon_best_effort();
+                        let tray_restored =
+                            restart_tray_best_effort(binary_path, target_uid, target_gid);
+                        bail!(
+                            "new binary install failed ({}); rolled back previous binary (daemon restored: {daemon_restored}, tray restored: {tray_restored}): {stderr}",
+                            o.status
+                        );
+                    }
+                    Err(e) => {
+                        if let Some(ref bp) = backup_path {
+                            let _ = fs::rename(bp, binary_path);
+                            if let Some(parent) = binary_path.parent() {
+                                fsync_dir(parent);
+                            }
+                        }
+                        let daemon_restored = restart_daemon_best_effort();
+                        let tray_restored =
+                            restart_tray_best_effort(binary_path, target_uid, target_gid);
+                        Err(e).with_context(|| {
+                            format!(
+                                "rolled back previous binary after execution failure (daemon restored: {daemon_restored}, tray restored: {tray_restored})"
+                            )
+                        })
+                    }
+                }
+            } else {
+                if let Some(ref bp) = backup_path {
+                    let _ = fs::remove_file(bp);
+                }
+                let restarted_tray = user_home_for_uid(target_uid)
+                    .map(|home| {
+                        refresh_user_launchers_if_present(
+                            binary_path,
+                            target_uid,
+                            target_gid,
+                            &home,
+                        )
+                    })
+                    .unwrap_or(false);
+                Ok(ApplyReport {
+                    restarted_daemon: false,
+                    restarted_tray,
+                })
+            }
+        }
+        InstallMethod::DebianPackage { binary_path } => {
+            if unsafe { libc::geteuid() } != 0 {
+                bail!("Debian package self-update requires root privileges");
+            }
+            let current_exe = std::env::current_exe()
+                .context("failed locating current rusty-vpnclient executable")?;
+            let unit_text = fs::read_to_string(SYSTEMD_UNIT_PATH).ok();
+            verify_pinned_target_bin(binary_path, &current_exe, unit_text.as_deref())?;
+            if binary_path != Path::new("/usr/bin/rusty-vpnclient")
+                && binary_path != Path::new("/bin/rusty-vpnclient")
+            {
+                bail!(
+                    "refusing Debian package update targeting unexpected path '{}'",
+                    binary_path.display()
+                );
+            }
+
+            let (mut staged_fd, _) =
+                open_staged_regular_file(staged_path, MAX_DOWNLOAD_BYTES as u64)?;
+            let root_stage = TempDirGuard::create_private("rusty-vpnclient-deb-stage")?;
+            let deb_filename = staged_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| n.ends_with(".deb") && !n.contains('/'))
+                .unwrap_or("rusty-vpnclient.deb");
+            let root_deb_copy = root_stage.path.join(deb_filename);
+            let mut copy_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&root_deb_copy)
+                .with_context(|| {
+                    format!("failed creating root stage copy {}", root_deb_copy.display())
+                })?;
+
+            let actual = copy_and_hash_from_fd(
+                &mut staged_fd,
+                staged_path,
+                Some(&mut copy_file),
+                MAX_DOWNLOAD_BYTES,
+                install_method,
+            )?;
+            drop(staged_fd);
+            drop(copy_file);
+            if actual != expected {
+                bail!(
+                    "SHA-256 verification failed for {} (expected {expected}, got {actual})",
+                    staged_path.display()
+                );
+            }
+
+            // Validate .deb metadata while still in private 0700/0600 root stage
+            validate_deb_file(&root_deb_copy, options.allow_downgrade)?;
+
+            // Make root-owned stage readable by unprivileged `_apt` user without granting write access
+            fs::set_permissions(&root_stage.path, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(&root_deb_copy, fs::Permissions::from_mode(0o644))?;
+
+            if let Some(home) = user_home_for_uid(target_uid) {
+                stop_user_tray_session(target_uid, target_gid, &home);
+                stop_user_ui_sessions(target_uid);
+            }
+            stop_running_daemon();
+
+            let apt_available = Path::new(APT_GET_BIN).is_file()
+                && Command::new(APT_GET_BIN)
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+
+            let install_res = if apt_available {
+                Command::new(APT_GET_BIN)
+                    .env("DEBIAN_FRONTEND", "noninteractive")
+                    .env(UPDATED_BY_UPDATER_ENV, "1")
+                    .args(["install", "-y", "--"])
+                    .arg(&root_deb_copy)
+                    .output()
+                    .context("failed executing `/usr/bin/apt-get install` for .deb update")
+            } else {
+                Command::new(DPKG_BIN)
+                    .env(UPDATED_BY_UPDATER_ENV, "1")
+                    .arg("-i")
+                    .arg(&root_deb_copy)
+                    .output()
+                    .context("failed executing `/usr/bin/dpkg -i` for .deb update")
+            };
+
+            let install_out = match install_res {
+                Ok(out) => out,
+                Err(e) => {
+                    let _ = restart_daemon_best_effort();
+                    let _ = restart_tray_best_effort(binary_path, target_uid, target_gid);
+                    return Err(e);
+                }
+            };
+
+            if !install_out.status.success() {
+                let stderr = String::from_utf8_lossy(&install_out.stderr);
+                let stdout = String::from_utf8_lossy(&install_out.stdout);
+                let daemon_restored = restart_daemon_best_effort();
+                let tray_restored =
+                    restart_tray_best_effort(binary_path, target_uid, target_gid);
+                bail!(
+                    ".deb installation failed ({}; daemon restored: {daemon_restored}, tray restored: {tray_restored}): {} {}",
+                    install_out.status,
+                    stderr.trim(),
+                    stdout.trim()
+                );
+            }
+
+            let restarted_daemon = restart_daemon_best_effort();
+            let restarted_tray = restart_tray_best_effort(binary_path, target_uid, target_gid);
+
+            Ok(ApplyReport {
+                restarted_daemon,
+                restarted_tray,
+            })
+        }
+    }
+}
+
+/// Parses actual `restarted_daemon` and `restarted_tray` values from helper stdout
+/// (`Applied update to ... (daemon restarted: <bool>, tray restarted: <bool>).`).
+pub(crate) fn parse_apply_report_output(stdout: &str) -> ApplyReport {
+    let parse_bool_after = |needle: &str| -> Option<bool> {
+        let idx = stdout.find(needle)?;
+        let rest = &stdout[idx + needle.len()..];
+        if rest.starts_with("true") {
+            Some(true)
+        } else if rest.starts_with("false") {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let restarted_daemon = parse_bool_after("daemon restarted: ").unwrap_or(false);
+    let restarted_tray = parse_bool_after("tray restarted: ").unwrap_or(false);
+    ApplyReport {
+        restarted_daemon,
+        restarted_tray,
+    }
+}
+
+pub fn apply_staged_with_privilege(
+    staged: &StagedUpdate,
+    elevation: ElevationMethod,
+    target_uid: u32,
+    target_gid: u32,
+) -> Result<ApplyReport> {
+    let euid = unsafe { libc::geteuid() };
+    if !staged.install_method.needs_root() || euid == 0 || elevation == ElevationMethod::Direct {
+        return apply_staged_update(
+            &staged.staged_path,
+            &staged.sha256,
+            &staged.install_method,
+            target_uid,
+            target_gid,
+        );
+    }
+
+    let current_exe =
+        std::env::current_exe().context("failed locating current rusty-vpnclient binary")?;
+    let current_exe = canonicalize_exe_path(current_exe);
+    let slug = staged.install_method.cli_slug();
+    let target_bin = staged.install_method.binary_path().to_string_lossy();
+    let uid_str = target_uid.to_string();
+
+    let helper_args = [
+        "self-update",
+        "--apply-staged",
+        &staged.staged_path.to_string_lossy(),
+        "--expected-sha256",
+        &staged.sha256,
+        "--install-method",
+        slug,
+        "--target-bin",
+        target_bin.as_ref(),
+        "--user",
+        &uid_str,
+    ];
+
+    match elevation {
+        ElevationMethod::Sudo => {
+            // Preserve inherited stdin/stderr for sudo password prompts while capturing stdout
+            let child = Command::new(SUDO_BIN)
+                .arg(&current_exe)
+                .args(helper_args)
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .stdout(Stdio::piped())
+                .spawn()
+                .context(
+                    "failed running `/usr/bin/sudo rusty-vpnclient self-update --apply-staged`",
+                )?;
+            let out = child.wait_with_output().context(
+                "failed waiting for `/usr/bin/sudo rusty-vpnclient self-update --apply-staged`",
+            )?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if !stdout.is_empty() {
+                print!("{stdout}");
+            }
+            if !out.status.success() {
+                bail!("privileged self-update via sudo failed ({})", out.status);
+            }
+            if !stdout.contains("daemon restarted:") {
+                warn!("privileged sudo helper output did not report restart status");
+            }
+            Ok(parse_apply_report_output(&stdout))
+        }
+        ElevationMethod::Pkexec => {
+            let out = Command::new(PKEXEC_BIN)
+                .arg(&current_exe)
+                .args(helper_args)
+                .output()
+                .context(
+                    "failed running `/usr/bin/pkexec rusty-vpnclient self-update --apply-staged`",
+                )?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() {
+                let code = out.status.code();
+                if code == Some(126) || code == Some(127) {
+                    bail!("Administrator authentication was cancelled or denied.");
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                bail!(
+                    "privileged self-update via pkexec failed ({}): {}",
+                    out.status,
+                    stderr.trim()
+                );
+            }
+            Ok(parse_apply_report_output(&stdout))
+        }
+        ElevationMethod::Direct => unreachable!(),
+    }
+}
+
+pub fn default_target_user_ids() -> (u32, u32) {
+    let (uid, gid, _) = invoking_user_identity();
+    (uid, gid)
+}
