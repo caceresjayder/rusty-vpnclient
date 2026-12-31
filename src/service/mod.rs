@@ -390,7 +390,9 @@ impl ServiceManager {
         self.drain_stopping_sessions().await;
     }
 
-    pub(crate) async fn status_info(&self) -> std::result::Result<StatusInfo, ConnectionPhase> {
+    pub(crate) async fn status_info(
+        &self,
+    ) -> std::result::Result<StatusInfo, Box<ConnectionPhase>> {
         let (phase, active_cgroup, metrics) = {
             let guard = self.state.lock().await;
             let (cg, metrics) = match guard.active_session.as_ref() {
@@ -420,7 +422,7 @@ impl ServiceManager {
                 s.proc_count = proc_count;
                 Ok(s)
             }
-            other => Err(other),
+            other => Err(Box::new(other)),
         }
     }
 

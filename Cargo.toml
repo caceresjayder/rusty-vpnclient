@@ -6,7 +6,6 @@ description = "Pure-Rust multi-provider Linux VPN client (FortiGate, WireGuard, 
 license = "MIT"
 rust-version = "1.88"
 repository = "https://github.com/caceresjayder/rusty-vpnclient"
-homepage = "https://github.com/caceresjayder/rusty-vpnclient"
 readme = "README.md"
 keywords = ["vpn", "linux", "wireguard", "fortinet", "split-tunnel"]
 categories = ["network-programming", "command-line-utilities"]
